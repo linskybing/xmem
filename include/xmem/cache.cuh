@@ -76,21 +76,25 @@ __device__ inline bool try_ref(const cache& c, uint32_t i, uint64_t p)
 
 __device__ inline void unref(const cache& c, uint32_t i) { atomicAdd(&c.l1_state[i], ~0ull); }
 
-// All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound).
+// All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound), and
+// each load instruction covers consecutive 16-byte pieces across the lanes, so over PCIe it becomes whole
+// 128-byte requests rather than one 32-byte sector per lane (EMOGI's merged vs strided pattern).
 // sys: the SSD will read dst (a dirty page in host RAM), so the copy must be visible system-wide.
 __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, unsigned mask, bool sys)
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
     const uint4* s = (const uint4*) src;
     uint4* d = (uint4*) dst;
-    for (unsigned k = r * 8; k < PAGE / 16; k += n * 8) {
+    for (unsigned k = r; k < PAGE / 16; k += n * 8) {
         uint4 v[8];
 #pragma unroll
         for (int u = 0; u < 8; u++)
-            v[u] = __ldcg(s + k + u);
+            if (k + u * n < PAGE / 16)
+                v[u] = __ldcg(s + k + u * n);
 #pragma unroll
         for (int u = 0; u < 8; u++)
-            __stcg(d + k + u, v[u]);
+            if (k + u * n < PAGE / 16)
+                __stcg(d + k + u * n, v[u]);
     }
     sys ? __threadfence_system() : __threadfence();
     __syncwarp(mask);
@@ -101,14 +105,16 @@ __device__ inline void swap_pages(uint8_t* a, uint8_t* b, unsigned mask, bool sy
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
     uint4 *x = (uint4*) a, *y = (uint4*) b;
-    for (unsigned k = r * 8; k < PAGE / 16; k += n * 8) {
+    for (unsigned k = r; k < PAGE / 16; k += n * 8) {  // lanes interleaved as in copy_page
         uint4 u[8], v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++)
-            u[i] = __ldcg(x + k + i), v[i] = __ldcg(y + k + i);
+            if (k + i * n < PAGE / 16)
+                u[i] = __ldcg(x + k + i * n), v[i] = __ldcg(y + k + i * n);
 #pragma unroll
         for (int i = 0; i < 8; i++)
-            __stcg(x + k + i, v[i]), __stcg(y + k + i, u[i]);
+            if (k + i * n < PAGE / 16)
+                __stcg(x + k + i * n, v[i]), __stcg(y + k + i * n, u[i]);
     }
     sys ? __threadfence_system() : __threadfence();
     __syncwarp(mask);
