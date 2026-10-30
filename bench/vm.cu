@@ -3,9 +3,11 @@
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
-//   vm same|lane L1 L2 WS THREADS READS QUEUES LAT_NS REPS
+//   vm same|lane|mix|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
+//     mix: every lane its own page, 50% from L1/2 hot pages, 30% from (L1 + L2/2) warm pages, 20% uniform;
 //     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
+//     IOPS: ceiling of the emulated SSD (0: none)
 // One CSV row per repetition:
 //   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error
 #include <cstdio>
@@ -41,16 +43,17 @@ __global__ void warm(xmem::cache c, uint64_t ws, unsigned long long* wrong)
             atomicAdd(wrong, 1ull);
 }
 
-template <bool LANE> __global__ void work(xmem::cache c, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
+template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= threads)
         return;
-    uint64_t x = (LANE ? t : t / 32) * 0x9E3779B97F4A7C15ull + seed;
+    uint64_t x = (MODE ? t : t / 32) * 0x9E3779B97F4A7C15ull + seed;  // MODE 0 same, 1 lane, 2 mix
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
-        const uint64_t p = (x >> 8) % ws;
-        const unsigned w = LANE ? (x >> 40) % WORDS : xmem::lane_id();
+        const unsigned kind = x % 10;
+        const uint64_t p = (x >> 8) % (MODE == 2 && kind < 5 ? c.n1 / 2 : MODE == 2 && kind < 8 ? c.n1 + c.n2 / 2 : ws);
+        const unsigned w = MODE ? (x >> 40) % WORDS : xmem::lane_id();
         if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
             atomicAdd(wrong, 1ull);
     }
@@ -75,11 +78,17 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // kernels launch while the controller kernel runs
-    if (argc < 10 || (strcmp(argv[1], "same") && strcmp(argv[1], "lane") && strcmp(argv[1], "io"))) {
-        fprintf(stderr, "usage: vm same|lane|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS\n");
+    const char* modes[] = {"same", "lane", "mix", "io"};
+    int mode = -1;
+    for (int m = 0; m < 4 && argc > 1; m++)
+        if (!strcmp(argv[1], modes[m]))
+            mode = m;
+    if (argc < 10 || mode < 0) {
+        fprintf(stderr, "usage: vm same|lane|mix|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]\n");
         return 2;
     }
-    const bool lane = !strcmp(argv[1], "lane"), io = !strcmp(argv[1], "io");
+    const bool io = mode == 3;
+    const uint64_t iops = argc > 10 ? atoll(argv[10]) : 0;
     const uint32_t n1 = atoi(argv[2]), n2 = atoi(argv[3]), nq = atoi(argv[7]), reps = atoi(argv[9]);
     const uint64_t ws = atoll(argv[4]), lat = atoll(argv[8]);
     const unsigned threads = atoi(argv[5]), reads = atoi(argv[6]);
@@ -95,7 +104,7 @@ int main(int argc, char** argv)
         if (fits)
             preload<<<256, 128, 0, s>>>(d.c, d.disk, ws);
         else {
-            d.start(lat);
+            d.start(lat, iops);
             if (!io)
                 warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
         }
@@ -108,10 +117,12 @@ int main(int argc, char** argv)
             cudaEventRecord(t0, s);
             if (io)
                 work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else if (lane)
-                work<true><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            else if (mode == 1)
+                work<1><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            else if (mode == 2)
+                work<2><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             else
-                work<false><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+                work<0><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             cudaEventRecord(t1, s);
             if (cudaError_t e = cudaEventSynchronize(t1)) {
                 fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));

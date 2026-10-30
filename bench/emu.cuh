@@ -1,7 +1,8 @@
 // An NVMe controller played by the GPU itself, for benchmarks on machines without an SSD: one warp per
 // queue fetches submission entries from host RAM, moves the data between a disk image in VRAM and the
-// PRP address (a device pointer in this mode) and completes each command lat_ns after it arrived, in
-// arrival order. It shows what the GPU side of xmem sustains; it says nothing about an SSD.
+// PRP address (a device pointer in this mode) and completes each command lat_ns after it arrived and no
+// sooner than gap_ns after the queue's previous completion (an IOPS ceiling of nq * 1e9 / gap_ns), in arrival
+// order. It shows what the GPU side of xmem sustains under an SSD-like latency and rate; it is not an SSD.
 #pragma once
 #include <cstring>
 #include <stdexcept>
@@ -11,13 +12,15 @@
 
 struct emu_queue { const uint4* sq; const volatile uint32_t* sq_db; volatile uint32_t* cq; };
 
-__global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint64_t lat_ns, const volatile int* stop)
+__global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint64_t lat_ns, uint64_t gap_ns,
+                         const volatile int* stop)
 {
     __shared__ unsigned id[xmem::QD];
     __shared__ uint64_t due[xmem::QD];
     const emu_queue q = qs[blockIdx.x];  // one warp per block, one block per queue
     const unsigned lane = threadIdx.x;
     unsigned head = 0, done = 0, arrived = 0;
+    uint64_t last = 0;  // due time of the latest arrival
     while (!*stop) {
         const unsigned tail = *q.sq_db, ready = (tail - head) % xmem::QD;
         for (unsigned b = 0; b < ready; b += 8) {  // up to 8 entries per round, 4 lanes each
@@ -41,8 +44,10 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
                         __stcg(dst + i + u, x[u]);
                 }
                 if (lane % 4 == 0)
-                    id[(arrived + k) % xmem::QD] = dw0 >> 16, due[(arrived + k) % xmem::QD] = xmem::now() + lat_ns;
+                    id[(arrived + k) % xmem::QD] = dw0 >> 16;
             }
+            for (unsigned k = 0; k < min(8u, ready - b); k++)  // every lane keeps `last`
+                last = max(xmem::now() + lat_ns, last + gap_ns), due[(arrived + k) % xmem::QD] = last;
             arrived += min(8u, ready - b);
         }
         head = tail;
@@ -101,10 +106,10 @@ struct emu_device {
     }
 
     // Starts the controller; returns when it is stopped by stop_controller().
-    void start(uint64_t lat_ns)
+    void start(uint64_t lat_ns, uint64_t iops)
     {
         cudaMemset(stop, 0, 4);
-        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::PAGE, lat_ns, stop);
+        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::PAGE, lat_ns, iops ? c.nq * 1000000000ull / iops : 0, stop);
     }
     void stop_controller()
     {
