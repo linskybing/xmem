@@ -1,0 +1,38 @@
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -273,6 +273,12 @@
+ module_param_cb(poll_queues, &io_queue_count_ops, &poll_queues, 0644);
+ MODULE_PARM_DESC(poll_queues, "Number of queues to use for polled IO.");
+ 
++static unsigned int reserved_queues;
++module_param(reserved_queues, uint, 0444);
++MODULE_PARM_DESC(reserved_queues,
++	"Number of I/O queues to reserve on the controller for a peer device "
++	"(e.g. a GPU); Linux does not create them.");
++
+ static bool noacpi;
+ module_param(noacpi, bool, 0444);
+ MODULE_PARM_DESC(noacpi, "disable acpi bios quirks");
+@@ -2961,7 +2967,7 @@
+ {
+ 	struct nvme_queue *adminq = &dev->queues[0];
+ 	struct pci_dev *pdev = to_pci_dev(dev->dev);
+-	unsigned int nr_io_queues;
++	unsigned int nr_io_queues, nr_granted;
+ 	unsigned long size;
+ 	int result;
+ 
+@@ -2991,9 +2997,12 @@
+ 	 */
+ 	nr_io_queues = min(nvme_max_io_queues(dev),
+ 			   dev->nr_allocated_queues - 1);
+-	result = nvme_set_queue_count(&dev->ctrl, &nr_io_queues);
++	nr_granted = nr_io_queues + reserved_queues;
++	result = nvme_set_queue_count(&dev->ctrl, &nr_granted);
+ 	if (result < 0)
+ 		return result;
++	/* Linux takes the low queue IDs; the granted IDs above them stay free. */
++	nr_io_queues = min(nr_io_queues, nr_granted);
+ 
+ 	if (nr_io_queues == 0)
+ 		return 0;
