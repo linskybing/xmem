@@ -18,9 +18,12 @@ RAM when useful, revoke, handle errors.
 
 ## Why this works on GeForce
 
-`nvidia_p2p_get_pages` fails on GeForce: RM finds no third-party P2P object for CUDA allocations there (the CUDA
-user-space driver creates none). Vulkan exposes VRAM through BAR1 ("device local + host visible"), CUDA imports that
-memory, and `xmem.ko` reports its bus addresses, so a peer device can write into VRAM (`tests/vram_bar.cu`).
+`nvidia_p2p_get_pages_persistent` finds memory by GPU virtual address through a third-party P2P object in the
+owning client; the CUDA user-space driver creates none on GeForce, so the call fails with -EINVAL.
+`0002-nvidia-p2p-get-pages-fd.patch` adds `nvidia_p2p_get_pages_fd`: it takes the fd from
+`cuMemExportToShareableHandle` (or a Vulkan OPAQUE_FD export), imports the memory into the GPU's internal RM client
+and maps it through the BAR1 P2P object RM already keeps per GPU. `xmem.ko` pins that way and returns the bus
+addresses, so a peer device can write into VRAM (`tests/vram_pin.cu`).
 Linux keeps the SSD: `0001-nvme-pci-reserve-io-queues.patch` asks the controller for `reserved_queues` extra I/O
 queues that Linux never creates; the GPU gets those queue IDs.
 
@@ -28,21 +31,25 @@ queues that Linux never creates; the GPU gets those queue IDs.
 
 | Dir | Contents |
 |---|---|
-| `kernel/` | `xmem.c` (bus addresses of BAR1-mapped VRAM), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `Makefile` |
-| `tests/` | `vram_bar.cu` (writes at the bus addresses reach CUDA, and back) |
+| `kernel/` | `xmem.c` (pin exported VRAM, return BAR1 bus addresses), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
+| `tests/` | `vram_pin.cu` (writes at the bus addresses reach CUDA, and back; bad fds and ranges refused) |
 
 ## Build and run
 
 ```sh
-make -C kernel                                    # xmem.ko
+# NVSRC = open-gpu-kernel-modules 595.112.07, same version as the installed driver
+patch -d $NVSRC -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C $NVSRC modules -j
+sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
+sudo insmod $NVSRC/kernel-open/nvidia.ko && sudo insmod $NVSRC/kernel-open/nvidia-uvm.ko
+make -C kernel NVSRC=$NVSRC                       # xmem.ko
 make -C kernel nvme KSRC=/path/to/linux-7.3       # patched nvme modules; load nvme with reserved_queues=N
-nvcc -O2 -arch=native tests/vram_bar.cu -lvulkan -o vram_bar
-sudo insmod kernel/xmem.ko && sudo ./vram_bar 64  # MiB of VRAM to test
+nvcc -O2 -arch=native tests/vram_pin.cu -lcuda -o vram_pin
+sudo insmod kernel/xmem.ko && sudo ./vram_pin 64  # MiB of VRAM to test
 ```
 
 ## Limits
 
-- VRAM reachable by peers = the device-local host-visible heap (BAR1); Resizable BAR makes it all of VRAM.
-- Bus address = physical address only with the IOMMU off or in passthrough; otherwise the range must be mapped for
-  the SSD (`dma_map_resource`), not done yet.
+- Pinned VRAM at any time is bounded by BAR1 (256 MiB without Resizable BAR; all of VRAM with it).
+- Bus address = physical address only with the IOMMU off or in passthrough; otherwise the pages must be mapped for
+  the SSD with `nvidia_p2p_dma_map_pages`, not done yet.
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.

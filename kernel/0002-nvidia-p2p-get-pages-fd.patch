@@ -1,0 +1,363 @@
+nvidia: pin video memory exported as a POSIX fd for third-party P2P
+
+Against open-gpu-kernel-modules 595.112.07. Apply in the source root with patch -p1.
+
+nvidia_p2p_get_pages_persistent() finds memory by GPU virtual address through a
+third-party P2P object in the owning client. The CUDA user-space driver creates that
+object only on GPUs where it allows GPUDirect RDMA, so on GeForce the call fails with
+-EINVAL. nvidia_p2p_get_pages_fd() instead takes an fd from
+cuMemExportToShareableHandle(POSIX_FILE_DESCRIPTOR) or a Vulkan OPAQUE_FD export,
+imports the exported memory object into the GPU's internal client and maps it
+through the internal BAR1 third-party P2P object that RM already keeps per GPU.
+Release is nvidia_p2p_put_pages_persistent(); the import is freed with the mapping.
+
+diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
+index 6a776a5..9ccc01d 100644
+--- a/kernel-open/common/inc/nv.h
++++ b/kernel-open/common/inc/nv.h
+@@ -1236,6 +1236,7 @@ NV_STATUS  NV_API_CALL  rm_p2p_get_pages_persistent (nvidia_stack_t *,  NvU64, N
+ NV_STATUS  NV_API_CALL  rm_p2p_register_callback  (nvidia_stack_t *, NvU64, NvU64, NvU64, void *, void (*)(void *), void *);
+ NV_STATUS  NV_API_CALL  rm_p2p_put_pages          (nvidia_stack_t *, NvU64, NvU32, NvU64, void *);
+ NV_STATUS  NV_API_CALL  rm_p2p_put_pages_persistent(nvidia_stack_t *, void *, void *, void *);
++NV_STATUS  NV_API_CALL  rm_p2p_get_pages_fd (nvidia_stack_t *, NvS32, NvU64, NvU64, NvU8 **, void **, NvU64 *, NvU32 *, void *, NvBool *);
+ NV_STATUS  NV_API_CALL  rm_p2p_dma_map_pages      (nvidia_stack_t *, nv_dma_device_t *, NvU8 *, NvU64, NvU32, NvU64 *, void **);
+ NV_STATUS  NV_API_CALL  rm_dma_buf_dup_mem_handle (nvidia_stack_t *, nv_state_t *, NvHandle, NvHandle, NvHandle,
+                                                    NvHandle, void *, NvHandle, NvU64, NvU64, NvHandle *, void **,
+diff --git a/kernel-open/nvidia/nv-p2p.c b/kernel-open/nvidia/nv-p2p.c
+index bc4ff36..176719a 100644
+--- a/kernel-open/nvidia/nv-p2p.c
++++ b/kernel-open/nvidia/nv-p2p.c
+@@ -394,7 +394,8 @@ static int nv_p2p_get_pages(
+     uint8_t  flags,
+     struct nvidia_p2p_page_table **page_table,
+     void (*free_callback)(void * data),
+-    void *data
++    void *data,
++    int fd
+ )
+ {
+     NV_STATUS status;
+@@ -497,8 +498,18 @@ static int nv_p2p_get_pages(
+             goto failed;
+         }
+ 
+-        status = rm_p2p_get_gpu_info(sp, virtual_address, length,
+-                                     &gpu_uuid, &gpu_info);
++        if (fd >= 0)
++        {
++            status = rm_p2p_get_pages_fd(sp, fd, virtual_address, length, &gpu_uuid,
++                                         &mem_info->private, physical_addresses,
++                                         &entries, *page_table, &cpu_cacheable);
++            bGetPages = (status == NV_OK);
++        }
++        else
++        {
++            status = rm_p2p_get_gpu_info(sp, virtual_address, length,
++                                         &gpu_uuid, &gpu_info);
++        }
+         if (status != NV_OK)
+         {
+             goto failed;
+@@ -517,11 +528,14 @@ static int nv_p2p_get_pages(
+ 
+         bGetUuid = NV_TRUE;
+ 
+-        status = rm_p2p_get_pages_persistent(sp, virtual_address, length,
+-                                             &mem_info->private,
+-                                             physical_addresses, &entries,
+-                                             force_pcie, *page_table, gpu_info,
+-                                             &mem_info->mig_info, &cpu_cacheable);
++        if (fd < 0)
++        {
++            status = rm_p2p_get_pages_persistent(sp, virtual_address, length,
++                                                 &mem_info->private,
++                                                 physical_addresses, &entries,
++                                                 force_pcie, *page_table, gpu_info,
++                                                 &mem_info->mig_info, &cpu_cacheable);
++        }
+         if (status != NV_OK)
+         {
+             goto failed;
+@@ -665,7 +679,7 @@ int nvidia_p2p_get_pages(
+     return nv_p2p_get_pages(NV_P2P_PAGE_TABLE_TYPE_NON_PERSISTENT,
+                             p2p_token, va_space, virtual_address,
+                             length, NVIDIA_P2P_FLAGS_DEFAULT,
+-                            page_table, free_callback, data);
++                            page_table, free_callback, data, -1);
+ }
+ NV_EXPORT_SYMBOL(nvidia_p2p_get_pages);
+ 
+@@ -678,10 +692,28 @@ int nvidia_p2p_get_pages_persistent(
+ {
+     return nv_p2p_get_pages(NV_P2P_PAGE_TABLE_TYPE_PERSISTENT, 0, 0,
+                             virtual_address, length, flags, page_table,
+-                            NULL, NULL);
++                            NULL, NULL, -1);
+ }
+ NV_EXPORT_SYMBOL(nvidia_p2p_get_pages_persistent);
+ 
++int nvidia_p2p_get_pages_fd(
++    int fd,
++    uint64_t offset,
++    uint64_t length,
++    struct nvidia_p2p_page_table **page_table
++)
++{
++    if (fd < 0)
++    {
++        return -EINVAL;
++    }
++
++    return nv_p2p_get_pages(NV_P2P_PAGE_TABLE_TYPE_PERSISTENT, 0, 0,
++                            offset, length, NVIDIA_P2P_FLAGS_DEFAULT,
++                            page_table, NULL, NULL, fd);
++}
++NV_EXPORT_SYMBOL(nvidia_p2p_get_pages_fd);
++
+ /*
+  * This function is a no-op, but is left in place (for now), in order to allow
+  * third-party callers to build and run without errors or warnings. This is OK,
+diff --git a/kernel-open/nvidia/nv-p2p.h b/kernel-open/nvidia/nv-p2p.h
+index e9e62c0..3a81ac6 100644
+--- a/kernel-open/nvidia/nv-p2p.h
++++ b/kernel-open/nvidia/nv-p2p.h
+@@ -243,6 +243,21 @@ int nvidia_p2p_get_pages_persistent(uint64_t virtual_address,
+         struct nvidia_p2p_page_table **page_table,
+         uint32_t flags);
+ 
++/*
++ * @brief
++ *   Like nvidia_p2p_get_pages_persistent(), for video memory exported as a
++ *   POSIX fd (cuMemExportToShareableHandle); works without a third-party P2P
++ *   object in the exporting client. Release with
++ *   nvidia_p2p_put_pages_persistent().
++ *
++ * @param[in]     fd
++ *   The exported fd, valid in the calling process.
++ * @param[in]     offset, length
++ *   The range within the allocation, aligned to 64 KiB.
++ */
++int nvidia_p2p_get_pages_fd(int fd, uint64_t offset, uint64_t length,
++        struct nvidia_p2p_page_table **page_table);
++
+ #define NVIDIA_P2P_DMA_MAPPING_VERSION   0x00020003
+ 
+ #define NVIDIA_P2P_DMA_MAPPING_VERSION_COMPATIBLE(p) \
+diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+index 8ca7fa5..50bce8b 100644
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
+@@ -1234,6 +1234,7 @@ NV_STATUS  NV_API_CALL  rm_p2p_get_pages_persistent (nvidia_stack_t *,  NvU64, N
+ NV_STATUS  NV_API_CALL  rm_p2p_register_callback  (nvidia_stack_t *, NvU64, NvU64, NvU64, void *, void (*)(void *), void *);
+ NV_STATUS  NV_API_CALL  rm_p2p_put_pages          (nvidia_stack_t *, NvU64, NvU32, NvU64, void *);
+ NV_STATUS  NV_API_CALL  rm_p2p_put_pages_persistent(nvidia_stack_t *, void *, void *, void *);
++NV_STATUS  NV_API_CALL  rm_p2p_get_pages_fd (nvidia_stack_t *, NvS32, NvU64, NvU64, NvU8 **, void **, NvU64 *, NvU32 *, void *, NvBool *);
+ NV_STATUS  NV_API_CALL  rm_p2p_dma_map_pages      (nvidia_stack_t *, nv_dma_device_t *, NvU8 *, NvU64, NvU32, NvU64 *, void **);
+ NV_STATUS  NV_API_CALL  rm_dma_buf_dup_mem_handle (nvidia_stack_t *, nv_state_t *, NvHandle, NvHandle, NvHandle,
+                                                    NvHandle, void *, NvHandle, NvU64, NvU64, NvHandle *, void **,
+diff --git a/src/nvidia/arch/nvalloc/unix/src/osapi.c b/src/nvidia/arch/nvalloc/unix/src/osapi.c
+index e68fdbb..cee28e1 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/osapi.c
++++ b/src/nvidia/arch/nvalloc/unix/src/osapi.c
+@@ -4784,6 +4784,83 @@ NV_STATUS NV_API_CALL rm_p2p_get_pages_persistent(
+     return rmStatus;
+ }
+ 
++NV_STATUS NV_API_CALL rm_p2p_get_pages_fd(
++    nvidia_stack_t *sp,
++    NvS32           fd,
++    NvU64           offset,
++    NvU64           length,
++    NvU8          **ppGpuUuid,
++    void          **p2pObject,
++    NvU64          *pPhysicalAddresses,
++    NvU32          *pEntries,
++    void           *pPlatformData,
++    NvBool         *pMemCpuCacheable
++)
++{
++    THREAD_STATE_NODE threadState;
++    nv_file_private_t *nvfp;
++    void *priv = NULL;
++    NV_STATUS rmStatus = NV_ERR_INVALID_ARGUMENT;
++    void *fp;
++
++    NV_ENTER_RM_RUNTIME(sp,fp);
++    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
++
++    nvfp = nv_get_file_private(fd, NV_TRUE, &priv);
++    // LOCK: acquire API lock
++    if ((nvfp != NULL) && (nvfp->handles != NULL) && (nvfp->maxHandles != 0) &&
++        ((rmStatus = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_P2P)) == NV_OK))
++    {
++        NvU32 gpuMask, gpuInstance = 0;
++        OBJGPU *pGpu;
++
++        rmStatus = NV_ERR_OBJECT_NOT_FOUND;
++        (void)gpumgrGetGpuAttachInfo(NULL, &gpuMask);
++        while ((rmStatus == NV_ERR_OBJECT_NOT_FOUND) &&
++               ((pGpu = gpumgrGetNextGpu(gpuMask, &gpuInstance)) != NULL))
++        {
++            MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
++            const NvU8 *pGid;
++            NvHandle hMemory = 0;
++
++            if (RmImportObject(pMemoryManager->hClient, pMemoryManager->hDevice,
++                               &hMemory, nvfp->handles[0], NULL) != NV_OK)
++            {
++                continue;
++            }
++            rmStatus = RmP2PGetPagesFromHandle(pGpu, hMemory, offset, length, p2pObject,
++                                               pPhysicalAddresses, pEntries,
++                                               pMemCpuCacheable, pPlatformData);
++            if (rmStatus != NV_OK)
++            {
++                continue;
++            }
++            pGid = RmGetGpuUuidRaw(NV_GET_NV_STATE(pGpu));
++            rmStatus = (pGid == NULL) ? NV_ERR_GPU_UUID_NOT_FOUND :
++                       os_alloc_mem((void **)ppGpuUuid, GPU_UUID_LEN);
++            if (rmStatus == NV_OK)
++            {
++                os_mem_copy(*ppGpuUuid, pGid, GPU_UUID_LEN);
++            }
++            else
++            {
++                RmP2PPutPagesPersistent(*p2pObject, pPlatformData, NULL);
++            }
++        }
++        // UNLOCK: release API lock
++        rmapiLockRelease();
++    }
++    if (priv != NULL)
++    {
++        nv_put_file_private(priv);
++    }
++
++    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
++    NV_EXIT_RM_RUNTIME(sp,fp);
++
++    return rmStatus;
++}
++
+ NV_STATUS NV_API_CALL rm_p2p_get_pages(
+     nvidia_stack_t *sp,
+     NvU64       p2pToken,
+diff --git a/src/nvidia/exports_link_command.txt b/src/nvidia/exports_link_command.txt
+index 03530a6..b343dfe 100644
+--- a/src/nvidia/exports_link_command.txt
++++ b/src/nvidia/exports_link_command.txt
+@@ -54,6 +54,7 @@
+ --undefined=pNVRM_ID
+ --undefined=rm_p2p_get_pages
+ --undefined=rm_p2p_get_pages_persistent
++--undefined=rm_p2p_get_pages_fd
+ --undefined=rm_p2p_get_gpu_info
+ --undefined=rm_p2p_register_callback
+ --undefined=rm_p2p_put_pages
+diff --git a/src/nvidia/inc/kernel/mem_mgr/p2p.h b/src/nvidia/inc/kernel/mem_mgr/p2p.h
+index 2b087b7..d138ccb 100644
+--- a/src/nvidia/inc/kernel/mem_mgr/p2p.h
++++ b/src/nvidia/inc/kernel/mem_mgr/p2p.h
+@@ -33,5 +33,6 @@ NV_STATUS  RmP2PRegisterCallback    (NvU64, NvU64, NvU64, void *, void (*)(void
+ NV_STATUS  RmP2PPutPages            (NvU64, NvU32, NvU64, void *);
+ NV_STATUS  RmP2PGetGpuByAddress     (NvU64, NvU64, OBJGPU **);
+ NV_STATUS  RmP2PPutPagesPersistent  (void *, void *, void *);
++NV_STATUS  RmP2PGetPagesFromHandle  (OBJGPU *, NvHandle, NvU64, NvU64, void **, NvU64 *, NvU32 *, NvBool *, void *);
+ 
+ #endif
+diff --git a/src/nvidia/src/kernel/gpu/bus/p2p.c b/src/nvidia/src/kernel/gpu/bus/p2p.c
+index 2c5fe4f..c508abc 100644
+--- a/src/nvidia/src/kernel/gpu/bus/p2p.c
++++ b/src/nvidia/src/kernel/gpu/bus/p2p.c
+@@ -1502,6 +1502,90 @@ failed:
+     return status;
+ }
+ 
++//
++// Pins hMemory, a vidmem handle in pGpu's internal client, for third-party P2P
++// and consumes it. Used for memory exported by fd, which works on GPUs whose
++// user clients have no third-party P2P object (GeForce).
++//
++NV_STATUS RmP2PGetPagesFromHandle(
++    OBJGPU     *pGpu,
++    NvHandle    hMemory,
++    NvU64       offset,
++    NvU64       length,
++    void      **p2pObject,
++    NvU64      *pPhysicalAddresses,
++    NvU32      *pEntries,
++    NvBool     *pbMemCpuCacheable,
++    void       *pPlatformData
++)
++{
++    RM_API *pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
++    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
++    NvU64 key = NVBIT64(63) | hMemory;  // above every user VidmemInfo ID
++    CLI_THIRD_PARTY_P2P_VIDMEM_INFO *pVidmemInfo;
++    ThirdPartyP2P *pThirdPartyP2P;
++    RsResourceRef *pResourceRef;
++    RsClient *pClient;
++    Memory *pMemory;
++    NV_STATUS status;
++
++    if (gpuIsApmFeatureEnabled(pGpu) ||
++        (pMemoryManager->hThirdPartyP2P == NV01_NULL_OBJECT))
++    {
++        status = NV_ERR_NOT_SUPPORTED;
++        goto failed;
++    }
++
++    status = serverGetClientUnderLock(&g_resServ, pMemoryManager->hClient, &pClient);
++    if (status == NV_OK)
++        status = memGetByHandleAndDevice(pClient, hMemory, pMemoryManager->hDevice, &pMemory);
++    if ((status == NV_OK) && (pMemory->pGpu != pGpu))
++    {
++        status = NV_ERR_OBJECT_NOT_FOUND;  // the caller tries the next GPU
++    }
++    if ((status == NV_OK) &&
++        ((memdescGetAddressSpace(pMemory->pMemDesc) != ADDR_FBMEM) ||
++         !NV_IS_ALIGNED64(offset, NVRM_P2P_PAGESIZE_BIG_64K) ||
++         !NV_IS_ALIGNED64(length, NVRM_P2P_PAGESIZE_BIG_64K) ||
++         (length == 0) || (offset + length < offset) ||
++         (offset + length > memdescGetSize(pMemory->pMemDesc))))
++    {
++        status = NV_ERR_INVALID_ARGUMENT;
++    }
++    if (status == NV_OK)
++        status = serverutilGetResourceRef(pMemoryManager->hClient,
++                                          pMemoryManager->hThirdPartyP2P, &pResourceRef);
++    if (status != NV_OK)
++        goto failed;
++    pThirdPartyP2P = dynamicCast(pResourceRef->pResource, ThirdPartyP2P);
++
++    status = CliAddThirdPartyP2PVidmemInfo(pThirdPartyP2P, hMemory, key, 1, 0, pMemory);
++    if (status == NV_OK)
++        status = CliGetThirdPartyP2PVidmemInfoFromId(pThirdPartyP2P, key, &pVidmemInfo);
++    if (status != NV_OK)
++        goto failed;
++
++    // The offset doubles as the address: extents are tracked per VidmemInfo.
++    status = RmP2PGetPagesUsingVidmemInfo(offset, length, offset, NV_FALSE, pThirdPartyP2P,
++                                          &pPhysicalAddresses, NULL, NULL,
++                                          pEntries, pbMemCpuCacheable, pPlatformData,
++                                          NULL, NULL, pGpu, pThirdPartyP2P->pSubdevice,
++                                          NULL, pThirdPartyP2P, pVidmemInfo);
++    if (status != NV_OK)
++    {
++        thirdpartyp2pDelMappingInfoByKey(pThirdPartyP2P, pPlatformData);
++        CliDelThirdPartyP2PVidmemInfoPersistent(pThirdPartyP2P, pVidmemInfo);
++        return status;
++    }
++
++    *p2pObject = (void *) pThirdPartyP2P;
++    return NV_OK;
++
++failed:
++    pRmApi->Free(pRmApi, pMemoryManager->hClient, hMemory);
++    return status;
++}
++
+ NV_STATUS RmP2PGetPages(
+     NvU64       p2pToken,
+     NvU32       vaSpaceToken,

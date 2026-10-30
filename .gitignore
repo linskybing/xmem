@@ -6,4 +6,4 @@ Module.symvers
 modules.order
 *.log
 kernel/nvme/
-tests/vram_bar
+tests/vram_pin
