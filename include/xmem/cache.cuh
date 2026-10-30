@@ -10,8 +10,8 @@ namespace xmem {
 
 constexpr unsigned PAGE = 4096;  // shortcut: one PRP per command; larger pages need PRP lists for L2 slots
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
-constexpr unsigned SHARDS = 128;
-constexpr uint8_t PROMOTE = 4;    // L2 hits read in place before the page moves to L1  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
+constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
+constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1 (EXP-opt-vm promote sweep)
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
