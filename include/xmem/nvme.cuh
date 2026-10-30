@@ -90,18 +90,20 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
     __threadfence_system();
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
-        if (atomicCAS(&q.sq_lock, 0, 1) == 0) {
+        if (!vload(q.sq_lock) && atomicCAS(&q.sq_lock, 0, 1) == 0) {  // test, then test-and-set
             nvme_publish(q);
             atomicExch(&q.sq_lock, 0);
-        }
+        } else
+            __nanosleep(64);
         if (now() - t0 > TIMEOUT_NS)
             return TIMEOUT;
     }
     while (vload(q.done[id]) != gen + 1) {
-        if (atomicCAS(&q.cq_lock, 0, 1) == 0) {
+        if (!vload(q.cq_lock) && atomicCAS(&q.cq_lock, 0, 1) == 0) {
             nvme_reap(q);
             atomicExch(&q.cq_lock, 0);
-        }
+        } else
+            __nanosleep(128);
         if (now() - t0 > TIMEOUT_NS)
             return TIMEOUT;
     }
