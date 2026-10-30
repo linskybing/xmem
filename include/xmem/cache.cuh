@@ -288,8 +288,10 @@ template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint
 
 // Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
 // once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
-// once) and keeps several SSD reads in flight together.
-template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
+// once) and keeps several SSD reads in flight together. KEEP (for cursor): the references stay taken, one
+// per page, held by the page's head lane; slot and owner say which.
+template <class T, bool KEEP = false>
+__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, bool& owner)
 {
     const uint64_t byte = idx * sizeof(T), p = byte / PAGE;
     const unsigned mask = __activemask(), lane = lane_id();
@@ -315,7 +317,7 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
     else if (i != CLAIMED)
         v = early;
     __syncwarp(mask);
-    if (lane == head && i != CLAIMED)
+    if (!KEEP && lane == head && i != CLAIMED)
         unref(c, i);
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
@@ -328,7 +330,7 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
                 if (head == h)
                     touch(c, s, byte, v, store);
                 __syncwarp(mask);
-                if (lane == h)
+                if (!KEEP && lane == h)
                     unref(c, s);
                 got |= 1u << h;
             } else if (r == CLAIMED_FOR_READ)
@@ -343,22 +345,62 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
         if (reads >> head & 1)
             touch(c, s, byte, v, store);
         __syncwarp(mask);
-        if (reads >> lane & 1)
+        if (!KEEP && reads >> lane & 1)
             unref(c, i);
         miss &= ~(got | reads);
         if (miss && !(got | reads))
             __nanosleep(256);
     }
+    slot = __shfl_sync(mask, i, head);
+    owner = lane == head;
 }
 
 template <class T> __device__ inline T read(const cache& c, uint64_t idx)
 {
     T v;
-    access(c, idx, v, false);
+    uint32_t slot;
+    bool owner;
+    access(c, idx, v, false, slot, owner);
     return v;
 }
 
-template <class T> __device__ inline void write(const cache& c, uint64_t idx, T v) { access(c, idx, v, true); }
+template <class T> __device__ inline void write(const cache& c, uint64_t idx, T v)
+{
+    uint32_t slot;
+    bool owner;
+    access(c, idx, v, true, slot, owner);
+}
+
+// A warp's hold on the pages its lanes last read through it, so reading them again needs no lookup and no
+// atomics (BaM's reference reuse). One reference per distinct page of the last read stays taken until a lane
+// group moves to another page or the cursor ends: L1 needs more slots than that times the warps holding cursors.
+class cursor {
+public:
+    __device__ explicit cursor(const cache& c) : c_(c) {}
+    __device__ ~cursor()
+    {
+        if (owner_)
+            unref(c_, slot_);
+    }
+    template <class T> __device__ T read(uint64_t idx)
+    {
+        const uint64_t byte = idx * sizeof(T);
+        if (__all_sync(__activemask(), byte / PAGE == page_))
+            return *(volatile T*) (c_.l1 + (size_t) slot_ * PAGE + byte % PAGE);
+        if (owner_)
+            unref(c_, slot_);
+        T v;
+        access<T, true>(c_, idx, v, false, slot_, owner_);
+        page_ = byte / PAGE;
+        return v;
+    }
+
+private:
+    const cache& c_;
+    uint64_t page_ = ~0ull;
+    uint32_t slot_ = CLAIMED;
+    bool owner_ = false;
+};
 
 // Dirty L1 pages move to L2 (or straight to the SSD without a host tier); one warp per slot.
 __global__ void flush_l1(cache c)

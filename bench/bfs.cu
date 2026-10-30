@@ -4,8 +4,7 @@
 // Levels are checked against a CPU BFS.
 //   bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS=1024 of 128 threads]
 // One CSV row per repetition: scale,degree,edges,pages,l1,l2,lat_ns,iops,rep,us,edges_per_s,l1_hits,l2_hits,ssd_reads,wrong
-#include <thrust/execution_policy.h>
-#include <thrust/scan.h>
+#include <cub/device/device_scan.cuh>
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +16,9 @@
 constexpr uint32_t UNSEEN = ~0u;
 
 constexpr uint32_t CHUNK = xmem::PAGE / 4;  // neighbors per chunk
+#ifndef USE_CURSOR
+#define USE_CURSOR 1  // 0: plain xmem::read per element, for comparison
+#endif
 
 __global__ void chunks(const uint64_t* off, const uint32_t* in, uint32_t n_in, uint32_t* count)
 {
@@ -36,8 +38,9 @@ __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const 
         }
         const uint32_t u = in[lo];
         const uint64_t begin = off[u] + (uint64_t) (k - first[lo]) * CHUNK, end = min(begin + CHUNK, off[u + 1]);
+        xmem::cursor cur(c);  // a chunk spans at most two pages: keep them while the lanes walk it
         for (uint64_t e = begin + lane; e < end; e += 32) {  // lanes read consecutive neighbors
-            const uint32_t v = xmem::read<uint32_t>(c, e);
+            const uint32_t v = USE_CURSOR ? cur.read<uint32_t>(e) : xmem::read<uint32_t>(c, e);
             if (atomicCAS(&level[v], UNSEEN, depth + 1) == UNSEEN)
                 out[atomicAdd(n_out, 1u)] = v;
         }
@@ -108,6 +111,10 @@ int main(int argc, char** argv)
         const uint32_t zero = 0;
         cudaMalloc(&doff, (n + 1) * 8), cudaMalloc(&level, n * 4), cudaMalloc(&fa, n * 4), cudaMalloc(&fb, n * 4);
         cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (n + 1) * 4);
+        size_t scratch_len = 0;  // allocated before the controller runs: cudaFree would wait for it
+        void* scratch = nullptr;
+        cub::DeviceScan::ExclusiveSum(scratch, scratch_len, first, first, n + 1);
+        cudaMalloc(&scratch, scratch_len);
         cudaMemcpy(doff, off.data(), (n + 1) * 8, cudaMemcpyHostToDevice);
         cudaStream_t s;
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
@@ -128,7 +135,7 @@ int main(int argc, char** argv)
                 const uint32_t* in = depth % 2 ? fb : fa;
                 chunks<<<256, 256, 0, s>>>(doff, in, n_in, first);
                 cudaMemsetAsync(first + n_in, 0, 4, s);
-                thrust::exclusive_scan(thrust::cuda::par.on(s), first, first + n_in + 1, first);  // first[n_in] = total
+                cub::DeviceScan::ExclusiveSum(scratch, scratch_len, first, first, n_in + 1, s);  // first[n_in] = total
                 cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
                 cudaStreamSynchronize(s);
                 cudaMemsetAsync(count, 0, 4, s);
