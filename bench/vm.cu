@@ -33,7 +33,7 @@ __global__ void preload(xmem::cache c, const uint8_t* disk, uint64_t ws)
         for (unsigned k = xmem::lane_id(); k < xmem::PAGE / 16; k += 32)
             ((uint4*) (c.l1 + p * xmem::PAGE))[k] = ((const uint4*) (disk + p * xmem::PAGE))[k];
         if (xmem::lane_id() == 0)
-            c.where[p] = xmem::L1 | p, c.l1_state[p] = (p + 1) << 32;
+            c.where[p] = xmem::L1 | p, c.l1_owner[p] = p + 1;
     }
 }
 
