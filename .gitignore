@@ -7,3 +7,4 @@ modules.order
 *.log
 kernel/nvme/
 tests/vram_pin
+tests/nvme_soft

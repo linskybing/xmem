@@ -1,0 +1,114 @@
+// GPU-built NVMe I/O: any GPU thread submits a command on a queue pair and waits for it.
+// SQ: one 4 KiB page of host RAM (the SSD fetches it); CQ: VRAM (the SSD writes it, the GPU
+// polls locally); doorbells: NVMe BAR0 mapped into the GPU.
+#pragma once
+#include <cstdint>
+
+namespace xmem {
+
+constexpr unsigned QD = 64;        // entries per queue: one 4 KiB SQ page
+constexpr unsigned IDS = QD - 1;   // command ids; QD - 1 in flight keeps the ring from filling
+constexpr unsigned TIMEOUT = ~0u;
+constexpr uint64_t TIMEOUT_NS = 10'000'000'000ull;
+enum : uint8_t { NVME_WRITE = 0x01, NVME_READ = 0x02 };
+
+struct nvme_queue {                // in VRAM; zero everything but the pointers
+    uint4* sq;                     // QD x 64 B, host RAM mapped into the GPU
+    const volatile uint32_t* cq;   // QD x 16 B
+    volatile uint32_t* sq_db;
+    volatile uint32_t* cq_db;
+    unsigned long long ticket;     // next SQ position
+    unsigned long long tail;       // next position to publish to the SSD
+    unsigned long long ready[QD];  // position + 1 once its entry is written
+    unsigned cq_head;              // completions consumed
+    int sq_lock, cq_lock;
+    unsigned done[IDS];            // completions per id: generation + 1 once done
+    unsigned status[IDS];
+    unsigned free[IDS];            // generation allowed to use the id next
+};
+
+template <class T> __device__ inline T vload(const T& x) { return *(const volatile T*) &x; }
+
+__device__ inline uint64_t now()
+{
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+// Takes every new completion; caller holds cq_lock.
+__device__ inline void nvme_reap(nvme_queue& q)
+{
+    unsigned h = vload(q.cq_head), n = 0;
+    for (;; h++, n++) {
+        const uint32_t dw3 = q.cq[h % QD * 4 + 3];
+        if ((dw3 >> 16 & 1) == (h / QD & 1))  // phase still from the previous pass
+            break;
+        const unsigned id = dw3 & 0xffff;
+        *(volatile unsigned*) &q.status[id] = dw3 >> 17;
+        __threadfence();
+        *(volatile unsigned*) &q.done[id] = vload(q.done[id]) + 1;
+    }
+    if (n) {
+        *(volatile unsigned*) &q.cq_head = h;
+        __threadfence_system();
+        *q.cq_db = h % QD;
+    }
+    __threadfence();
+}
+
+// Publishes every contiguously written entry; caller holds sq_lock.
+__device__ inline void nvme_publish(nvme_queue& q)
+{
+    unsigned long long t = vload(q.tail);
+    while (vload(q.ready[t % QD]) == t + 1)
+        t++;
+    if (t != vload(q.tail)) {
+        *(volatile unsigned long long*) &q.tail = t;
+        __threadfence_system();
+        *q.sq_db = t % QD;
+    }
+    __threadfence();
+}
+
+// One command (nblocks in LBA units, at most 65536); returns the NVMe status (0 = success) or TIMEOUT.
+__device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
+                                   uint64_t prp1, uint64_t prp2)
+{
+    const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
+    const unsigned id = pos % IDS, gen = pos / IDS;
+    const uint64_t t0 = now();
+    while (vload(q.free[id]) != gen)  // the id's previous command has been consumed
+        if (now() - t0 > TIMEOUT_NS)
+            return TIMEOUT;
+
+    uint4* e = q.sq + pos % QD * 4;
+    e[0] = make_uint4(op | id << 16, nsid, 0, 0);
+    e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
+    e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
+    e[3] = make_uint4(nblocks - 1, 0, 0, 0);
+    __threadfence_system();
+    atomicExch(&q.ready[pos % QD], pos + 1);
+    while ((long long) (vload(q.tail) - pos) <= 0) {
+        if (atomicCAS(&q.sq_lock, 0, 1) == 0) {
+            nvme_publish(q);
+            atomicExch(&q.sq_lock, 0);
+        }
+        if (now() - t0 > TIMEOUT_NS)
+            return TIMEOUT;
+    }
+    while (vload(q.done[id]) != gen + 1) {
+        if (atomicCAS(&q.cq_lock, 0, 1) == 0) {
+            nvme_reap(q);
+            atomicExch(&q.cq_lock, 0);
+        }
+        if (now() - t0 > TIMEOUT_NS)
+            return TIMEOUT;
+    }
+    const unsigned s = vload(q.status[id]);
+    __threadfence();
+    atomicExch(&q.free[id], gen + 1);
+    return s;
+}
+
+}  // namespace xmem

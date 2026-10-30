@@ -1,0 +1,112 @@
+// A CPU thread that plays the NVMe controller behind xmem::nvme_queue on machines without an
+// NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
+// serves READ/WRITE (PRP1/PRP2 only) from a file, writes data and completions with cuMemcpy and
+// completes each batch in shuffled order. For correctness tests only; timings mean nothing.
+#pragma once
+#include <cuda.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "xmem/nvme.cuh"
+
+struct soft_region { uint64_t bus, len; uint8_t* host; CUdeviceptr dev; };  // host == nullptr: VRAM at dev
+
+class soft_nvme {
+public:
+    struct queue { const uint32_t* sq; CUdeviceptr cq; const volatile uint32_t* sq_db; unsigned head = 0, cq_tail = 0; };
+
+    soft_nvme(int fd, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues)
+        : fd_(fd), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues))
+    {
+        cuCtxGetCurrent(&ctx_);
+        cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
+        thread_ = std::thread([this] { run(); });
+    }
+    ~soft_nvme()
+    {
+        stop_ = true;
+        thread_.join();
+        cuStreamDestroy(stream_);
+    }
+
+private:
+    enum : unsigned { OK = 0, INVALID_FIELD = 0x2, DATA_ERROR = 0x4 };
+
+    bool copy(uint64_t bus, uint8_t* buf, size_t len, bool to_bus)
+    {
+        for (const soft_region& r : regions_)
+            if (bus >= r.bus && bus + len <= r.bus + r.len) {
+                const uint64_t off = bus - r.bus;
+                if (r.host)
+                    to_bus ? memcpy(r.host + off, buf, len) : memcpy(buf, r.host + off, len);
+                else if (to_bus)
+                    cuMemcpyHtoDAsync(r.dev + off, buf, len, stream_);
+                else
+                    cuMemcpyDtoHAsync(buf, r.dev + off, len, stream_);
+                return cuStreamSynchronize(stream_) == CUDA_SUCCESS;
+            }
+        return false;
+    }
+
+    unsigned exec(const uint32_t* e)
+    {
+        const unsigned op = e[0] & 0xff;
+        const uint64_t prp1 = e[6] | (uint64_t) e[7] << 32, prp2 = e[8] | (uint64_t) e[9] << 32;
+        const uint64_t lba = e[10] | (uint64_t) e[11] << 32;
+        const size_t len = ((e[12] & 0xffff) + 1) * (size_t) blk_, first = std::min<size_t>(len, 4096 - prp1 % 4096);
+        if ((op != xmem::NVME_READ && op != xmem::NVME_WRITE) || len - first > 4096)  // no PRP lists
+            return INVALID_FIELD;
+        buf_.resize(len);
+        if (op == xmem::NVME_WRITE && !(copy(prp1, buf_.data(), first, false) &&
+                                        (len == first || copy(prp2, buf_.data() + first, len - first, false))))
+            return DATA_ERROR;
+        if ((op == xmem::NVME_READ ? pread(fd_, buf_.data(), len, lba * blk_) : pwrite(fd_, buf_.data(), len, lba * blk_)) != (ssize_t) len)
+            return DATA_ERROR;
+        if (op == xmem::NVME_READ && !(copy(prp1, buf_.data(), first, true) &&
+                                       (len == first || copy(prp2, buf_.data() + first, len - first, true))))
+            return DATA_ERROR;
+        return OK;
+    }
+
+    void run()
+    {
+        cuCtxSetCurrent(ctx_);
+        std::mt19937 rng(1);
+        std::vector<std::pair<unsigned, unsigned>> batch;  // id, status
+        while (!stop_)
+            for (size_t qid = 0; qid < queues_.size(); qid++) {
+                queue& q = queues_[qid];
+                batch.clear();
+                const unsigned tail = *q.sq_db % xmem::QD;
+                std::atomic_thread_fence(std::memory_order_acquire);  // entries are read after the doorbell
+                for (; q.head != tail; q.head = (q.head + 1) % xmem::QD) {
+                    const uint32_t* e = q.sq + q.head * 16;
+                    batch.emplace_back(e[0] >> 16, exec(e));
+                }
+                std::shuffle(batch.begin(), batch.end(), rng);
+                for (auto [id, status] : batch) {
+                    const unsigned phase = (q.cq_tail / xmem::QD & 1) ^ 1;
+                    const uint32_t c[4] = {0, 0, q.head | (unsigned) (qid + 1) << 16, id | phase << 16 | status << 17};
+                    cuMemcpyHtoDAsync(q.cq + q.cq_tail++ % xmem::QD * 16, c, sizeof(c), stream_);
+                }
+                cuStreamSynchronize(stream_);
+            }
+    }
+
+    int fd_;
+    unsigned blk_;
+    std::vector<soft_region> regions_;
+    std::vector<queue> queues_;
+    std::vector<uint8_t> buf_;
+    CUcontext ctx_;
+    CUstream stream_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
