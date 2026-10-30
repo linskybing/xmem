@@ -52,9 +52,18 @@ __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
 }
 
+// Queue for the calling warp: its SM and warp slot together, so small grids (which the block scheduler
+// places on every other SM first) still use every queue.
+__device__ inline nvme_queue& queue(const cache& c)
+{
+    unsigned w;
+    asm("mov.u32 %0, %%warpid;" : "=r"(w));
+    return c.q[((sm_id() * 0x9E3779B1u + w * 0x85EBCA77u) >> 16) % c.nq];
+}
+
 __device__ inline void io(const cache& c, uint8_t op, uint64_t page, uint64_t bus)
 {
-    const unsigned s = nvme_io(c.q[sm_id() % c.nq], c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, 0);
+    const unsigned s = nvme_io(queue(c), c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, 0);
     if (s)
         atomicCAS(c.error, 0, s);
 }
