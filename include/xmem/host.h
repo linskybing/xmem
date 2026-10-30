@@ -28,8 +28,8 @@
 
 namespace xmem {
 
-struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; };
-struct xmem_host { uint64_t va, len, out; };
+struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; };  // pci: DMA device
+struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
 #define XMEM_HOST _IOW('x', 3, xmem::xmem_host)
@@ -55,6 +55,7 @@ public:
         unsigned dom, bus, dev, fn;
         if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
+        const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
         const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
         c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = PAGE / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
@@ -93,7 +94,7 @@ public:
         cuck(cuMemSetAccess(vram_, vram_len_, &access, 1), "VRAM access");
         cuck(cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0), "export VRAM");
         std::vector<uint64_t> vbus(vram_len_ >> 16);
-        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data()};
+        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data(), dma_dev, 0};
         if (ioctl(fd_, XMEM_PIN, &pin))
             fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
         close(vfd);
@@ -105,7 +106,7 @@ public:
         ck(cudaHostAlloc(&host, host_len, cudaHostAllocMapped), "host RAM");
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
         std::vector<uint64_t> hbus(host_len / PAGE);
-        xmem_host hp{(uint64_t) host, host_len, (uint64_t) hbus.data()};
+        xmem_host hp{(uint64_t) host, host_len, (uint64_t) hbus.data(), dma_dev, 0};
         if (ioctl(fd_, XMEM_HOST, &hp))
             fail("pin host RAM");
 
@@ -113,7 +114,7 @@ public:
         std::vector<nvme_queue> q(c_.nq);
         for (uint32_t k = 0; k < c_.nq; k++) {
             const uint16_t qid = qid0 + k;
-            xmem_queue x{dom << 16 | bus << 8 | dev << 3 | fn, qid, QD, hbus[k], vbus[0] + k * QD * 16};
+            xmem_queue x{dma_dev, qid, QD, hbus[k], vbus[0] + k * QD * 16};
             if (ioctl(fd_, XMEM_QUEUE, &x))
                 fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
             memset(&q[k], 0, sizeof(q[k]));

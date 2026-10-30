@@ -1,8 +1,11 @@
 // xmem: lets a GPU drive NVMe I/O queues that Linux reserved for it (0001 patch), with data
 // landing in VRAM. Per open file it pins VRAM exported as a POSIX fd (0002 patch) and host
 // pages, returns their bus addresses, and creates queue pairs whose rings lie in that pinned
-// memory. Closing the file deletes the queues before unpinning anything. /dev/xmem is root-only;
+// memory. Addresses are mapped for the device named in the request (the SSD; with the IOMMU on these are
+// IOVAs), or physical when none is named. Closing the file deletes the queues before unpinning anything.
+// /dev/xmem is root-only;
 // XMEM_RW is a single MMIO access used by tests to stand in for a peer device.
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
@@ -19,9 +22,10 @@ MODULE_DESCRIPTION("NVMe queues driven by a GPU, with data in VRAM");
 
 int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
 
-struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; };    // out: len / 64 KiB bus addresses
-struct xmem_host { __u64 va, len, out; };                       // out: len / 4 KiB bus addresses
-struct xmem_queue { __u32 pci; __u16 qid, depth; __u64 sq, cq; };  // pci: domain << 16 | bus << 8 | devfn
+// pci: domain << 16 | bus << 8 | devfn of the device that will DMA (0: physical addresses)
+struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; };  // out: len / 64 KiB addresses
+struct xmem_host { __u64 va, len, out; __u32 pci, pad; };                     // out: len / 4 KiB addresses
+struct xmem_queue { __u32 pci; __u16 qid, depth; __u64 sq, cq; };  // pci: the controller
 struct xmem_rw { __u64 pa, val; __u32 write; };
 #define XMEM_PIN _IOWR('x', 1, struct xmem_pin)
 #define XMEM_RW _IOWR('x', 2, struct xmem_rw)
@@ -30,20 +34,45 @@ struct xmem_rw { __u64 pa, val; __u32 write; };
 #define VRAM_PAGE (64 << 10)
 
 struct res { struct list_head link; void (*release)(struct res *); };  // released newest first
-struct vram { struct res r; struct nvidia_p2p_page_table *pt; };
-struct host { struct res r; unsigned long n; struct page *pages[]; };
+struct vram { struct res r; struct nvidia_p2p_page_table *pt; struct pci_dev *peer; struct nvidia_p2p_dma_mapping *map; };
+struct host { struct res r; unsigned long n; struct pci_dev *peer; dma_addr_t *dma; struct page *pages[]; };
 struct queue { struct res r; struct pci_dev *pdev; u16 qid, depth; };
 struct file_state { struct mutex lock; struct list_head res; };
 
+static struct pci_dev *peer_of(u32 pci)
+{
+	return pci_get_domain_bus_and_slot(pci >> 16, pci >> 8 & 0xff, pci & 0xff);
+}
+
+static u64 vram_addr(struct vram *v, u32 i)
+{
+	return v->map ? v->map->dma_addresses[i] : v->pt->pages[i]->physical_address;
+}
+
+static u64 host_addr(struct host *h, unsigned long i)
+{
+	return h->dma ? h->dma[i] : page_to_phys(h->pages[i]);
+}
+
 static void vram_release(struct res *r)
 {
-	nvidia_p2p_put_pages_persistent(0, container_of(r, struct vram, r)->pt, 0);
+	struct vram *v = container_of(r, struct vram, r);
+
+	if (v->map)
+		nvidia_p2p_dma_unmap_pages(v->peer, v->pt, v->map);
+	pci_dev_put(v->peer);
+	nvidia_p2p_put_pages_persistent(0, v->pt, 0);
 }
 
 static void host_release(struct res *r)
 {
 	struct host *h = container_of(r, struct host, r);
+	unsigned long i;
 
+	for (i = 0; h->dma && i < h->n && h->dma[i]; i++)  // 0: not mapped (a mapping failed there)
+		dma_unmap_page(&h->peer->dev, h->dma[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
+	kvfree(h->dma);
+	pci_dev_put(h->peer);
 	unpin_user_pages(h->pages, h->n);
 }
 
@@ -71,10 +100,10 @@ static bool pinned(struct file_state *s, u64 addr, u64 len)
 
 	list_for_each_entry(r, &s->res, link) {
 		if (r->release == vram_release) {
-			struct nvidia_p2p_page_table *pt = container_of(r, struct vram, r)->pt;
+			struct vram *v = container_of(r, struct vram, r);
 
-			for (i = 0; i < pt->entries; i++) {
-				base = pt->pages[i]->physical_address;
+			for (i = 0; i < v->pt->entries; i++) {
+				base = vram_addr(v, i);
 				if (addr >= base && addr + len <= base + VRAM_PAGE)
 					return true;
 			}
@@ -82,7 +111,7 @@ static bool pinned(struct file_state *s, u64 addr, u64 len)
 			struct host *h = container_of(r, struct host, r);
 
 			for (i = 0; i < h->n; i++) {
-				base = page_to_phys(h->pages[i]);
+				base = host_addr(h, i);
 				if (addr >= base && addr + len <= base + PAGE_SIZE)
 					return true;
 			}
@@ -135,8 +164,16 @@ static long xmem_pin(struct file_state *s, struct xmem_pin __user *arg)
 	}
 	if (!NVIDIA_P2P_PAGE_TABLE_VERSION_COMPATIBLE(v->pt) || v->pt->page_size != NVIDIA_P2P_PAGE_SIZE_64KB)
 		rc = -EOPNOTSUPP;
+	if (!rc && x.pci) {
+		v->peer = peer_of(x.pci);
+		rc = v->peer ? nvidia_p2p_dma_map_pages(v->peer, v->pt, &v->map) : -ENODEV;
+		if (rc)
+			v->map = NULL;
+		else if (v->map->entries != v->pt->entries)  // one address per 64 KiB page is what callers index
+			rc = -EOPNOTSUPP;
+	}
 	for (i = 0; !rc && i < v->pt->entries; i++)
-		if (put_user(v->pt->pages[i]->physical_address, (u64 __user *)x.out + i))
+		if (put_user(vram_addr(v, i), (u64 __user *)x.out + i))
 			rc = -EFAULT;
 	x.entries = v->pt->entries;
 	if (!rc && copy_to_user(arg, &x, sizeof(x)))
@@ -170,10 +207,26 @@ static long xmem_host(struct file_state *s, struct xmem_host __user *arg)
 		kvfree(h);
 		return got < 0 ? got : -EFAULT;
 	}
-	// shortcut: physical address = DMA address only with the IOMMU off or in passthrough; dma_map_page
-	// for the attached controller when the IOMMU must stay on.
+	if (x.pci) {
+		h->peer = peer_of(x.pci);
+		h->dma = h->peer ? kvcalloc(h->n, sizeof(*h->dma), GFP_KERNEL) : NULL;
+		for (i = 0; h->dma && i < h->n; i++) {
+			dma_addr_t a = dma_map_page(&h->peer->dev, h->pages[i], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+
+			if (dma_mapping_error(&h->peer->dev, a))
+				break;
+			h->dma[i] = a;
+		}
+		if (!h->dma || i < h->n) {
+			const int rc = h->peer ? -ENOMEM : -ENODEV;
+
+			host_release(&h->r);
+			kvfree(h);
+			return rc;
+		}
+	}
 	for (i = 0; i < h->n; i++)
-		if (put_user(page_to_phys(h->pages[i]), (u64 __user *)x.out + i)) {
+		if (put_user(host_addr(h, i), (u64 __user *)x.out + i)) {
 			host_release(&h->r);
 			kvfree(h);
 			return -EFAULT;

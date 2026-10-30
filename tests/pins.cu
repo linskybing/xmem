@@ -5,6 +5,7 @@
 // queues on a device that is not an NVMe controller. Run as root. Usage: pins [MiB]
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -15,8 +16,8 @@
 #include <cstdlib>
 #include <vector>
 
-struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; };
-struct xmem_host { uint64_t va, len, out; };
+struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; };  // pci 0: physical
+struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
@@ -120,7 +121,39 @@ int main(int argc, char** argv)
     const bool refused = ioctl(x, XMEM_QUEUE, &unpinned) != 0 && errno == EINVAL &&
                          ioctl(x, XMEM_QUEUE, &not_nvme) != 0 && errno == ENODEV;
     printf("queue refused: rings outside pinned memory, device not an NVMe controller: %s\n", refused ? "yes" : "NO");
-    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused;
+    // 5. the same memory mapped for a DMA device (the GPU's own PCI function stands in for the SSD); a device that
+    //    is not there is refused. Without an IOMMU the mapped addresses are bus addresses: writes through them
+    //    must reach CUDA, and host pages map to their physical addresses. With an IOMMU they are IOVAs.
+    const size_t part = std::min<size_t>(size, 2 << 20), parts = part / PAGE;  // BAR1 holds the first pin already
+    std::vector<uint64_t> dpa(parts + 16), dhpa(4), back(part / 8);
+    xmem_pin dpin{fd, 0, part, (uint64_t) dpa.data(), gpu, 0};
+    xmem_host dhp{(uint64_t) host, 4 * 4096, (uint64_t) dhpa.data(), gpu, 0};
+    const bool mapped = ioctl(x, XMEM_PIN, &dpin) == 0 && ioctl(x, XMEM_HOST, &dhp) == 0;
+    DIR* groups = opendir("/sys/kernel/iommu_groups");
+    unsigned n_groups = 0;
+    while (groups && readdir(groups))
+        n_groups++;
+    const bool iommu = n_groups > 2;  // . and ..
+    size_t mwrong = 0;
+    if (mapped && !iommu) {
+        for (size_t i = 0; i < parts; i++) {
+            xmem_rw w{dpa[i] + 8 * ((i + 2) % WORDS), 0xD0D0000000000000ULL | i, 1};
+            CK(ioctl(x, XMEM_RW, &w) == 0);
+        }
+        CK(cuMemcpyDtoH(back.data(), va, part) == CUDA_SUCCESS);
+        for (size_t i = 0; i < parts; i++)
+            mwrong += back[i * WORDS + (i + 2) % WORDS] != (0xD0D0000000000000ULL | i);
+        for (int i = 0; i < 4; i++)
+            mwrong += dhpa[i] != hpa[i];
+    }
+    if (groups)
+        closedir(groups);
+    xmem_host absent{(uint64_t) host, 4096, (uint64_t) dhpa.data(), 0xffff0000u, 0};
+    const bool absent_refused = ioctl(x, XMEM_HOST, &absent) != 0 && errno == ENODEV;
+    printf("mapped for %s: %s (%s), %zu of %zu checks wrong; absent device refused: %s\n", id, mapped ? "yes" : "NO",
+           iommu ? "IOMMU: IOVAs, not checked by MMIO" : "no IOMMU", mwrong, iommu ? 0 : parts + 4,
+           absent_refused ? "yes" : "NO");
+    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused;
     printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
 }

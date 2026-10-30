@@ -78,8 +78,8 @@ sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # with
 ## Limits
 
 - Pinned VRAM at any time is bounded by BAR1 (256 MiB without Resizable BAR; all of VRAM with it).
-- Bus address = physical address only with the IOMMU off or in passthrough (`iommu=pt`); otherwise the pages must be
-  mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), not done yet.
+- Addresses are mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), so the IOMMU may stay on; checked on
+  the dev VM only without an IOMMU (there they equal the bus addresses).
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
 - Pages are 4 KiB (one PRP entry); L1 needs more slots than resident warps that access the cache.
 - The page table is in VRAM, 8 bytes per 4 KiB page of the array (2 GiB for 1 TiB).
