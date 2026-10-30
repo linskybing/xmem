@@ -5,7 +5,7 @@
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
 //   vm same|lane|mix|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
-//     mix: every lane its own page, 50% from L1/2 hot pages, 30% from (L1 + L2/2) warm pages, 20% uniform;
+//     mix: every lane its own page, 50% from the first WS/128 pages, 30% from the first WS/16, 20% uniform;
 //     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
 //     IOPS: ceiling of the emulated SSD (0: none)
 // One CSV row per repetition:
@@ -52,7 +52,7 @@ template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned th
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const unsigned kind = x % 10;
-        const uint64_t p = (x >> 8) % (MODE == 2 && kind < 5 ? c.n1 / 2 : MODE == 2 && kind < 8 ? c.n1 + c.n2 / 2 : ws);
+        const uint64_t p = (x >> 8) % (MODE == 2 && kind < 5 ? ws / 128 : MODE == 2 && kind < 8 ? ws / 16 : ws);
         const unsigned w = MODE ? (x >> 40) % WORDS : xmem::lane_id();
         if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
             atomicAdd(wrong, 1ull);
