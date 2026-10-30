@@ -25,7 +25,7 @@ struct cache {                 // passed by value to kernels
     uint32_t* where;           // per page: tier | slot
     unsigned long long* l1_state; // per slot: owner << 32 | references; owner = page + 1, 0 free, CLAIMED
     uint8_t* l1_used;          // second chance for the clock
-    uint8_t* l1_dirty;
+    uint8_t* l1_dirty;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
     uint32_t* l2_owner;        // per slot: page + 1, 0 free, CLAIMED
     uint8_t* l2_dirty;
     unsigned long long* hand;  // [2] clock hands
@@ -149,7 +149,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
             else if (o != CLAIMED && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
-                if (c.l2_dirty[j]) {
+                if (vload(c.l2_dirty[j])) {
                     io(c, NVME_WRITE, o - 1, c.l2_bus[j]);
                     count(c, SSD_WRITES);
                 }
@@ -170,13 +170,13 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     uint32_t to = SSD;
     if (c.n2) {
         const uint32_t j = l2_victim(c, mask, leader);
-        copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, c.l1_dirty[i]);
+        copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, vload(c.l1_dirty[i]));
         to = L2 | j;
         if (lane_id() == leader) {
-            c.l2_dirty[j] = c.l1_dirty[i];
+            c.l2_dirty[j] = vload(c.l1_dirty[i]);
             c.l2_owner[j] = q + 1;
         }
-    } else if (lane_id() == leader && c.l1_dirty[i]) {
+    } else if (lane_id() == leader && vload(c.l1_dirty[i])) {
         io(c, NVME_WRITE, q, c.l1_bus[i]);
         count(c, SSD_WRITES);
     }
@@ -255,13 +255,13 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
         return CLAIMED_FOR_READ;
     }
     if (q != CLAIMED)  // the victim takes the L2 slot p leaves
-        swap_pages(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, c.l1_dirty[slot]);
+        swap_pages(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, vload(c.l1_dirty[slot]));
     else
         copy_page(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, false);
     if (lane == h) {
-        const uint8_t d = c.l2_dirty[j];
+        const uint8_t d = vload(c.l2_dirty[j]);
         if (q != CLAIMED) {
-            c.l2_dirty[j] = c.l1_dirty[slot];
+            c.l2_dirty[j] = vload(c.l1_dirty[slot]);
             c.l2_owner[j] = q + 1;
             __threadfence();
             atomicExch(&c.where[q], L2 | j);
@@ -365,7 +365,7 @@ __global__ void flush_l1(cache c)
         const unsigned long long s = vload(c.l1_state[i]);
         const uint32_t o = s >> 32;
         uint32_t got = 0;
-        if (lane_id() == 0 && o && o != CLAIMED && c.l1_dirty[i] && (uint32_t) s == 0)
+        if (lane_id() == 0 && o && o != CLAIMED && vload(c.l1_dirty[i]) && (uint32_t) s == 0)
             got = atomicCAS(&c.l1_state[i], s, (unsigned long long) CLAIMED << 32) == s;
         if (__shfl_sync(~0u, got, 0)) {
             evict_l1(c, i, o - 1, ~0u, 0);
@@ -380,7 +380,7 @@ __global__ void flush_l2(cache c)
 {
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < c.n2; j += gridDim.x * blockDim.x) {
         const uint32_t o = vload(c.l2_owner[j]);
-        if (o && o != CLAIMED && c.l2_dirty[j] && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
+        if (o && o != CLAIMED && vload(c.l2_dirty[j]) && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
             io(c, NVME_WRITE, o - 1, c.l2_bus[j]);
             count(c, SSD_WRITES);
             c.l2_dirty[j] = 0;
