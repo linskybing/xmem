@@ -55,9 +55,10 @@ template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned th
         const unsigned kind = x % 10;
         const uint64_t p = (x >> 8) % (MODE >= 2 && kind < 5 ? ws / 128 : MODE >= 2 && kind < 8 ? ws / 16 : ws);
         const unsigned w = MODE ? (x >> 40) % WORDS : xmem::lane_id();
-        if (MODE == 3 && (x >> 50) % 5 == 0)
-            xmem::write<uint64_t>(c, p * WORDS + w, word(p, w));
-        else if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
+        uint64_t v = word(p, w);
+        const bool store = MODE == 3 && (x >> 50) % 5 == 0;
+        xmem::access<uint64_t>(c, p * WORDS + w, v, store);  // one call for readers and writers
+        if (!store && v != word(p, w))
             atomicAdd(wrong, 1ull);
     }
 }

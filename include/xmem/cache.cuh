@@ -138,17 +138,19 @@ __device__ inline void swap_pages(uint8_t* a, uint8_t* b, unsigned mask, bool sy
     __syncwarp(mask);
 }
 
-// A free L2 slot; a dirty victim is written to the SSD first.
+// A free L2 slot. Clean victims come first: a dirty one costs a synchronous SSD write, so it is taken only
+// after 64 steps of the hand found nothing clean.
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader)
 {
-    for (;;) {
+    for (uint32_t step = 0;; step++) {
         uint32_t j = 0, got = 0;
         if (lane_id() == leader) {
             j = atomicAdd(&c.hand[1], 1ull) % c.n2;
             const uint32_t o = vload(c.l2_owner[j]);
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
-            else if (o != CLAIMED && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
+            else if (o != CLAIMED && (step >= 64 || !vload(c.l2_dirty[j])) &&
+                     atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
                 if (vload(c.l2_dirty[j])) {
                     io(c, NVME_WRITE, o - 1, c.l2_bus[j]);
                     count(c, SSD_WRITES);
@@ -300,9 +302,6 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
     const uint32_t s = __shfl_sync(mask, lane == head ? vload(c.where[p]) : 0, head);
     uint32_t i = CLAIMED;
-    T early{};
-    if (!store && (s & TIER) == L1)  // read while the head takes the reference; kept only if that succeeds
-        early = *(volatile T*) (c.l1 + (size_t) (s & ~TIER) * PAGE + byte % PAGE);
     if (lane == head && (s & TIER) == L1 && try_ref(c, s & ~TIER, p)) {
         i = s & ~TIER;
         if (!c.l1_used[i])
@@ -312,10 +311,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned hits = __ballot_sync(mask, lane == head && i != CLAIMED);
     if (lane == __ffs(mask) - 1 && hits)
         count(c, L1_HITS, __popc(hits));
-    if (i != CLAIMED && store)
+    if (i != CLAIMED)
         touch(c, i, byte, v, store);
-    else if (i != CLAIMED)
-        v = early;
     __syncwarp(mask);
     if (!KEEP && lane == head && i != CLAIMED)
         unref(c, i);
@@ -353,6 +350,16 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     }
     slot = __shfl_sync(mask, i, head);
     owner = lane == head;
+}
+
+// Reads (store false) or writes (store true) element idx, chosen per lane, in one warp-wide call. Prefer this
+// to lanes that diverge into separate read and write calls: each group then copies pages with only its own
+// lanes and waits apart (mixed reads and writes on the VM ran 4.5x slower that way).
+template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
+{
+    uint32_t slot;
+    bool owner;
+    access(c, idx, v, store, slot, owner);
 }
 
 template <class T> __device__ inline T read(const cache& c, uint64_t idx)

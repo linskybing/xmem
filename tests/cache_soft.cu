@@ -37,6 +37,24 @@ __global__ void reads(xmem::cache c, uint64_t pages, unsigned reads, unsigned wr
     }
 }
 
+// Every lane reads or writes (the value already there) a random page, in one call: writes keep pages dirty and
+// moving while reads check that no lane ever sees another page's data.
+__global__ void mixed(xmem::cache c, uint64_t pages, unsigned reads, unsigned writers, unsigned long long* wrong)
+{
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t x = t * 0x2545F4914F6CDD1Dull + 3;
+    for (unsigned r = 0; r < reads; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t p = (x >> 8) % (x % 4 ? c.n1 + c.n2 / 2 : pages);
+        const unsigned w = (x >> 40) % WORDS;
+        uint64_t v = expect(p, w, writers, true);
+        const bool store = (x >> 50) % 3 == 0;
+        xmem::access<uint64_t>(c, p * WORDS + w, v, store);
+        if (!store && v != expect(p, w, writers, true))
+            atomicAdd(wrong, 1ull);
+    }
+}
+
 __global__ void writes(xmem::cache c, unsigned writers)
 {
     const unsigned p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -92,6 +110,7 @@ int main(int argc, char** argv)
     reads<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, false, wrong);
     writes<<<(writers + 127) / 128, 128, 0, s>>>(c, writers);
     reads<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, true, wrong + 1);
+    mixed<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, wrong + 1);
     xmem::flush(c, s);
     CK(cudaStreamSynchronize(s) == cudaSuccess);
     unsigned long long n[4];
