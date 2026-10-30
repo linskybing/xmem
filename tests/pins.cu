@@ -1,8 +1,11 @@
-// VRAM from cuMemCreate, exported as a POSIX fd and pinned through /dev/xmem, has BAR1 bus
-// addresses. A write to those addresses (standing in for an NVMe DMA) must appear in CUDA's
-// view, and CUDA's writes must be readable there; fds that are not exported VRAM and ranges
-// past the allocation must be refused. Run as root. Usage: vram_pin [MiB]
+// /dev/xmem pins: VRAM from cuMemCreate, exported as a POSIX fd, has BAR1 bus addresses; a write
+// to them (standing in for an NVMe DMA) must appear in CUDA's view and CUDA's writes must be
+// readable there. Host pages pinned the same way report their physical addresses. Refused:
+// fds that are not exported VRAM, ranges past the allocation, queue rings outside pinned memory,
+// queues on a device that is not an NVMe controller. Run as root. Usage: pins [MiB]
 #include <cuda.h>
+#include <cuda_runtime.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -13,9 +16,13 @@
 #include <vector>
 
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; };
+struct xmem_host { uint64_t va, len, out; };
+struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
 #define XMEM_RW _IOWR('x', 2, xmem_rw)
+#define XMEM_HOST _IOW('x', 3, xmem_host)
+#define XMEM_QUEUE _IOW('x', 4, xmem_queue)
 #define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 static const uint64_t PAGE = 64 << 10, WORDS = PAGE / 8;  // one probed word per 64 KiB P2P page
@@ -89,7 +96,31 @@ int main(int argc, char** argv)
         wrong += r.val != (0xF00D000000000000ULL | i);
     }
     printf("CUDA writes read at the bus address: %zu of %zu pages wrong\n", wrong, pages);
-    bool ok = h_bad == 0 && wrong == 0;
-    printf("%s\n", ok ? "VRAM PIN OK" : "VRAM PIN FAILED");
+
+    // 3. host pages: the bus addresses are the pages' physical addresses (IOMMU off or passthrough)
+    uint64_t *host, hpa[4];
+    CK(cudaHostAlloc(&host, 4 * 4096, cudaHostAllocMapped) == cudaSuccess);
+    xmem_host hp{(uint64_t) host, 4 * 4096, (uint64_t) hpa};
+    CK(ioctl(x, XMEM_HOST, &hp) == 0);
+    const int pm = open("/proc/self/pagemap", O_RDONLY);
+    size_t hwrong = 0;
+    for (int i = 0; i < 4; i++) {
+        uint64_t e = 0;
+        CK(pread(pm, &e, 8, ((uint64_t) host / 4096 + i) * 8) == 8);
+        hwrong += (e & ((1ULL << 55) - 1)) * 4096 != hpa[i];
+    }
+    printf("host pages pinned: %zu of 4 addresses differ from pagemap\n", hwrong);
+
+    // 4. queue requests the module must refuse before reaching any controller
+    int bus, devno, dom;
+    char id[32];
+    CK(cuDeviceGetPCIBusId(id, sizeof(id), dev) == CUDA_SUCCESS && sscanf(id, "%x:%x:%x", &dom, &bus, &devno) == 3);
+    const uint32_t gpu = dom << 16 | bus << 8 | devno << 3;
+    xmem_queue unpinned{gpu, 100, 64, 0, pa[0]}, not_nvme{gpu, 100, 64, hpa[0], pa[0]};
+    const bool refused = ioctl(x, XMEM_QUEUE, &unpinned) != 0 && errno == EINVAL &&
+                         ioctl(x, XMEM_QUEUE, &not_nvme) != 0 && errno == ENODEV;
+    printf("queue refused: rings outside pinned memory, device not an NVMe controller: %s\n", refused ? "yes" : "NO");
+    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused;
+    printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
 }

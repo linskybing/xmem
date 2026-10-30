@@ -6,5 +6,5 @@ Module.symvers
 modules.order
 *.log
 kernel/nvme/
-tests/vram_pin
+tests/pins
 tests/nvme_soft

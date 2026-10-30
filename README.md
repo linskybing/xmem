@@ -9,12 +9,13 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 |---|---|
 | VRAM hit (L1) | GPU memory |
 | VRAM miss, RAM hit (L2) | a warp copies the page from pinned host RAM |
-| RAM miss | the GPU writes an NVMe read into its own queue (in host RAM) and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address |
+| RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
 | VRAM eviction | the page goes to RAM (exclusive victim tier); dirty RAM pages are written to the SSD from RAM |
 
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
-while peer writes into BAR1 are the common case. CPU role: reserve queues, map memory, create queues, prefetch into
-RAM when useful, revoke, handle errors.
+while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
+RAM (the SSD reads it) and each completion queue is in VRAM (the SSD writes it). CPU role: reserve queues, pin memory,
+create queues, prefetch into RAM when useful, revoke, handle errors.
 
 ## Why this works on GeForce
 
@@ -23,33 +24,41 @@ owning client; the CUDA user-space driver creates none on GeForce, so the call f
 `0002-nvidia-p2p-get-pages-fd.patch` adds `nvidia_p2p_get_pages_fd`: it takes the fd from
 `cuMemExportToShareableHandle` (or a Vulkan OPAQUE_FD export), imports the memory into the GPU's internal RM client
 and maps it through the BAR1 P2P object RM already keeps per GPU. `xmem.ko` pins that way and returns the bus
-addresses, so a peer device can write into VRAM (`tests/vram_pin.cu`).
+addresses, so a peer device can write into VRAM (`tests/pins.cu`).
 Linux keeps the SSD: `0001-nvme-pci-reserve-io-queues.patch` asks the controller for `reserved_queues` extra I/O
-queues that Linux never creates; the GPU gets those queue IDs.
+queues that Linux never creates, and `nvme_pci_peer_queue()` creates a pair on one of those IDs with interrupts off.
+`xmem.ko` calls it only for rings inside memory the same open file pinned, and deletes the queues before unpinning
+when the file is closed (also when the process dies).
 
 ## Layout
 
 | Dir | Contents |
 |---|---|
-| `kernel/` | `xmem.c` (pin exported VRAM, return BAR1 bus addresses), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
-| `tests/` | `vram_pin.cu` (writes at the bus addresses reach CUDA, and back; bad fds and ranges refused) |
+| `kernel/` | `xmem.c` (pin VRAM and host pages, create GPU queues), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
+| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them) |
+| `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu` + `softnvme.h` (queue protocol against a CPU-emulated controller, for machines without an SSD) |
 
 ## Build and run
 
 ```sh
 # NVSRC = open-gpu-kernel-modules 595.112.07, same version as the installed driver
 patch -d $NVSRC -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C $NVSRC modules -j
+make -C kernel NVSRC=$NVSRC KSRC=/path/to/linux-7.3   # kernel/nvme/*.ko and kernel/xmem.ko
 sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
 sudo insmod $NVSRC/kernel-open/nvidia.ko && sudo insmod $NVSRC/kernel-open/nvidia-uvm.ko
-make -C kernel NVSRC=$NVSRC                       # xmem.ko
-make -C kernel nvme KSRC=/path/to/linux-7.3       # patched nvme modules; load nvme with reserved_queues=N
-nvcc -O2 -arch=native tests/vram_pin.cu -lcuda -o vram_pin
-sudo insmod kernel/xmem.ko && sudo ./vram_pin 64  # MiB of VRAM to test
+sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved_queues=8   # after modprobe nvme_auth
+sudo insmod kernel/xmem.ko
+nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
+nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
 ```
+
+If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
+boot with `nvme.reserved_queues=N`.
 
 ## Limits
 
 - Pinned VRAM at any time is bounded by BAR1 (256 MiB without Resizable BAR; all of VRAM with it).
-- Bus address = physical address only with the IOMMU off or in passthrough; otherwise the pages must be mapped for
-  the SSD with `nvidia_p2p_dma_map_pages`, not done yet.
+- Bus address = physical address only with the IOMMU off or in passthrough (`iommu=pt`); otherwise the pages must be
+  mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), not done yet.
+- A controller reset deletes the GPU's queues; the GPU sees timeouts.
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.
