@@ -9,7 +9,6 @@ namespace xmem {
 
 constexpr unsigned PAGE = 4096;  // shortcut: one PRP per command; larger pages need PRP lists for L2 slots
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
-constexpr unsigned BATCH = 8;     // SSD reads a warp keeps in flight; more would hold too many claimed slots
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
@@ -280,12 +279,14 @@ template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint
 
 // Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
 // once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
-// once) and keeps up to BATCH SSD reads in flight together.
+// once) and keeps several SSD reads in flight together.
 template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
 {
     const uint64_t byte = idx * sizeof(T), p = byte / PAGE;
     const unsigned mask = __activemask(), lane = lane_id();
     const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
+    // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
+    const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
     uint32_t i = CLAIMED;
     if (lane == head) {
         const uint32_t s = vload(c.where[p]);
@@ -306,7 +307,7 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
         unref(c, i);
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
-        for (unsigned t = miss; t && __popc(reads) < BATCH; t &= t - 1) {
+        for (unsigned t = miss; t && __popc(reads) < batch; t &= t - 1) {
             const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i);
             if (r == NO_SLOT)
                 break;
