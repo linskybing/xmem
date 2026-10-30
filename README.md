@@ -8,9 +8,9 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 | Access | Path |
 |---|---|
 | VRAM hit (L1) | GPU memory |
-| VRAM miss, RAM hit (L2) | a warp copies the page from pinned host RAM |
+| VRAM miss, RAM hit (L2) | the lanes read the element from pinned host RAM over PCIe (in place); after 64 such reads the warp moves the page into VRAM |
 | RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
-| VRAM eviction | the page goes to RAM (exclusive victim tier); dirty RAM pages are written to the SSD from RAM |
+| VRAM eviction | the page goes to RAM (exclusive victim tier; on a move from RAM the two pages swap); dirty RAM pages are written to the SSD from RAM |
 
 Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
 whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps a warp's pages referenced
