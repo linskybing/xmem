@@ -9,6 +9,7 @@ namespace xmem {
 
 constexpr unsigned PAGE = 4096;  // shortcut: one PRP per command; larger pages need PRP lists for L2 slots
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
+constexpr unsigned BATCH = 8;     // SSD reads a warp keeps in flight; more would hold too many claimed slots
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
@@ -75,6 +76,15 @@ __device__ inline bool try_ref(const cache& c, uint32_t i, uint64_t p)
 }
 
 __device__ inline void unref(const cache& c, uint32_t i) { atomicAdd(&c.l1_state[i], ~0ull); }
+
+// Makes claimed slot i hold page p with one reference for the caller, then publishes where[p].
+__device__ inline void install(const cache& c, uint32_t i, uint64_t p)
+{
+    c.l1_used[i] = 1;
+    set_owner(c, i, CLAIMED, p + 1, 1);
+    __threadfence();
+    atomicExch(&c.where[p], L1 | i);
+}
 
 // All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound), and
 // each load instruction covers consecutive 16-byte pieces across the lanes, so over PCIe it becomes whole
@@ -170,11 +180,12 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     __syncwarp(mask);
 }
 
-// Claims an L1 slot by clock with second chance; q = the page still in it (readers of q now fail to take
-// a reference and wait for where[q] to change) or CLAIMED if the slot was free.
+// Claims an L1 slot by clock with second chance, within 2 * n1 steps of the hand; q = the page still in it
+// (readers of q now fail to take a reference and wait for where[q] to change) or CLAIMED if the slot was free.
+// Returns CLAIMED when no slot could be taken (all claimed or referenced), so a warp never waits holding claims.
 __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader, uint32_t& q)
 {
-    for (;;) {
+    for (uint32_t step = 0; step < 2 * c.n1; step++) {
         uint32_t i = 0, got = 0;
         q = CLAIMED;
         if (lane_id() == leader) {
@@ -193,62 +204,67 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
         if (__shfl_sync(mask, got, leader))
             return __shfl_sync(mask, i, leader);
     }
+    return CLAIMED;
 }
 
-// The L1 slot holding page p with one reference taken, filling it if needed; all lanes in mask call it.
-__device__ inline uint32_t acquire(const cache& c, uint64_t p, unsigned mask, unsigned leader)
+enum { BUSY_NOW, IN_L1, CLAIMED_FOR_READ, NO_SLOT };
+
+// One step of a warp's misses, for the page of head lane h (all lanes in mask call it): IN_L1 = the page is
+// in L1 with a reference taken (already there, or just moved from L2 by the warp); CLAIMED_FOR_READ = slot i
+// of head h is claimed and the page must be read from the SSD; BUSY_NOW = another warp is moving it;
+// NO_SLOT = nothing can be evicted right now. The head's slot is in its i.
+__device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i)
 {
-    for (;;) {
-        uint32_t s = 0, act = 0;  // 1: hit, 2: this warp fills the page
-        if (lane_id() == leader) {
-            s = vload(c.where[p]);
-            if ((s & TIER) == L1)
-                act = try_ref(c, s & ~TIER, p);
-            else if ((s & TIER) != BUSY && atomicCAS(&c.where[p], s, BUSY) == s)
-                act = 2;
-            if (act == 1)
-                count(c, L1_HITS);
-            else if (!act)
-                __nanosleep(256);
-        }
-        act = __shfl_sync(mask, act, leader);
-        s = __shfl_sync(mask, s, leader);
-        if (act == 1)
-            return s & ~TIER;
-        if (act == 2) {
-            uint32_t q;
-            const uint32_t i = l1_victim(c, mask, leader, q), j = s & ~TIER;
-            if ((s & TIER) == L2 && q != CLAIMED)  // the victim takes the L2 slot p leaves
-                swap_pages(c.l1 + (size_t) i * PAGE, c.l2 + (size_t) j * PAGE, mask, c.l1_dirty[i]);
-            else if ((s & TIER) == L2)
-                copy_page(c.l1 + (size_t) i * PAGE, c.l2 + (size_t) j * PAGE, mask, false);
-            else if (q != CLAIMED)
-                evict_l1(c, i, q, mask, leader);
-            if (lane_id() == leader) {
-                if ((s & TIER) == L2) {
-                    const uint8_t d = c.l2_dirty[j];
-                    if (q != CLAIMED) {
-                        c.l2_dirty[j] = c.l1_dirty[i];
-                        c.l2_owner[j] = q + 1;
-                        __threadfence();
-                        atomicExch(&c.where[q], L2 | j);
-                    } else
-                        atomicExch(&c.l2_owner[j], 0u);
-                    c.l1_dirty[i] = d;
-                    count(c, L2_HITS);
-                } else {
-                    io(c, NVME_READ, p, c.l1_bus[i]);
-                    count(c, SSD_READS);
-                }
-                c.l1_used[i] = 1;
-                set_owner(c, i, CLAIMED, p + 1, 1);
-                __threadfence();
-                atomicExch(&c.where[p], L1 | i);
-            }
-            __syncwarp(mask);
-            return i;
+    const unsigned lane = lane_id();
+    uint32_t s = 0, act = 0;  // 1: hit, 2: claimed for filling
+    if (lane == h) {
+        s = vload(c.where[p]);
+        if ((s & TIER) == L1)
+            act = try_ref(c, s & ~TIER, p);
+        else if ((s & TIER) != BUSY && atomicCAS(&c.where[p], s, BUSY) == s)
+            act = 2;
+        if (act == 1) {
+            i = s & ~TIER;
+            count(c, L1_HITS);
         }
     }
+    act = __shfl_sync(mask, act, h);
+    s = __shfl_sync(mask, s, h);
+    if (act != 2)
+        return act ? IN_L1 : BUSY_NOW;
+    uint32_t q;
+    const uint32_t slot = l1_victim(c, mask, h, q), j = s & ~TIER;
+    if (slot == CLAIMED) {  // give the page back; the warp retries later
+        if (lane == h)
+            atomicExch(&c.where[p], s);
+        return NO_SLOT;
+    }
+    if (lane == h)
+        i = slot;
+    if ((s & TIER) != L2) {
+        if (q != CLAIMED)
+            evict_l1(c, slot, q, mask, h);
+        return CLAIMED_FOR_READ;
+    }
+    if (q != CLAIMED)  // the victim takes the L2 slot p leaves
+        swap_pages(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, c.l1_dirty[slot]);
+    else
+        copy_page(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, false);
+    if (lane == h) {
+        const uint8_t d = c.l2_dirty[j];
+        if (q != CLAIMED) {
+            c.l2_dirty[j] = c.l1_dirty[slot];
+            c.l2_owner[j] = q + 1;
+            __threadfence();
+            atomicExch(&c.where[q], L2 | j);
+        } else
+            atomicExch(&c.l2_owner[j], 0u);
+        c.l1_dirty[slot] = d;
+        count(c, L2_HITS);
+        install(c, slot, p);
+    }
+    __syncwarp(mask);
+    return IN_L1;
 }
 
 template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store)
@@ -263,7 +279,8 @@ template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint
 }
 
 // Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
-// once and released before misses are filled one page at a time, so a warp waits holding one reference.
+// once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
+// once) and keeps up to BATCH SSD reads in flight together.
 template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
 {
     const uint64_t byte = idx * sizeof(T), p = byte / PAGE;
@@ -287,14 +304,37 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
     __syncwarp(mask);
     if (lane == head && i != CLAIMED)
         unref(c, i);
-    for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss; miss &= miss - 1) {
-        const unsigned leader = __ffs(miss) - 1;
-        const uint32_t got = acquire(c, __shfl_sync(mask, p, leader), mask, leader);
-        if (group >> leader & 1)
-            touch(c, got, byte, v, store);
+    for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
+        unsigned got = 0, reads = 0;
+        for (unsigned t = miss; t && __popc(reads) < BATCH; t &= t - 1) {
+            const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i);
+            if (r == NO_SLOT)
+                break;
+            if (r == IN_L1) {  // use it and let it go at once, so the warp never pins many slots
+                const uint32_t s = __shfl_sync(mask, i, h);
+                if (head == h)
+                    touch(c, s, byte, v, store);
+                __syncwarp(mask);
+                if (lane == h)
+                    unref(c, s);
+                got |= 1u << h;
+            } else if (r == CLAIMED_FOR_READ)
+                reads |= 1u << h;
+        }
+        if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
+            io(c, NVME_READ, p, c.l1_bus[i]);
+            count(c, SSD_READS);
+            install(c, i, p);
+        }
+        const uint32_t s = __shfl_sync(mask, i, head);
+        if (reads >> head & 1)
+            touch(c, s, byte, v, store);
         __syncwarp(mask);
-        if (lane == leader)
-            unref(c, got);
+        if (reads >> lane & 1)
+            unref(c, i);
+        miss &= ~(got | reads);
+        if (miss && !(got | reads))
+            __nanosleep(256);
     }
 }
 
