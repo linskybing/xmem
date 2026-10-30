@@ -12,6 +12,12 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 | RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
 | VRAM eviction | the page goes to RAM (exclusive victim tier); dirty RAM pages are written to the SSD from RAM |
 
+Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
+whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps a warp's pages referenced
+across consecutive reads (no lookup, no atomics while the lanes stay on their pages). Call `xmem::access(c, idx, v,
+store)` once for lanes that read and lanes that write: lanes split across separate read and write calls copy pages
+with fewer lanes and wait apart.
+
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
 while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
 RAM (the SSD reads it) and each completion queue is in VRAM (the SSD writes it). CPU role: reserve queues, pin memory,
@@ -35,8 +41,8 @@ when the file is closed (also when the process dies).
 | Dir | Contents |
 |---|---|
 | `kernel/` | `xmem.c` (pin VRAM and host pages, create GPU queues), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
-| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them), `cache.cuh` (L1/L2/SSD pages behind `xmem::read` / `xmem::write`, `xmem::flush`), `host.h` (`xmem::device`: pins, queues and doorbells for a partition) |
-| `bench/` | `ssd.cu` (fill / check / random reads on a real SSD) |
+| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them), `cache.cuh` (L1/L2/SSD pages behind `xmem::access` / `read` / `write` / `cursor`, `xmem::flush`), `host.h` (`xmem::device`: pins, queues and doorbells for a partition) |
+| `bench/` | `ssd.cu` (fill / check / random reads on a real SSD); `vm.cu`, `bfs.cu` + `emu.cuh` (tiers, queues and BFS against an NVMe controller played by the GPU, with a set latency and IOPS ceiling, for machines without an SSD) |
 | `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu`, `cache_soft.cu` + `softnvme.h` (queue protocol and the three tiers against a CPU-emulated controller, for machines without an SSD) |
 
 ## Build and run
@@ -52,6 +58,9 @@ sudo insmod kernel/xmem.ko
 nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
 nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
 nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
+nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress check (last field "wrong" must be 0):
+./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000         # 20% writes, 60 us, 1M IOPS
+nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2
 ```
 
 If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
