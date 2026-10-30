@@ -1,7 +1,8 @@
 // Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, an exclusive victim
 // tier) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
 // which one lane decides and the whole warp copies pages between tiers. Reads of a page in L2 are served
-// there, over PCIe, until it has been hit PROMOTE times; then it moves to L1. Dirty pages reach the SSD from
+// there, over PCIe, until it has been hit PROMOTE times; then it is copied to L1 and its L2 slot stays as a
+// shadow, so evicting it again costs nothing unless it was written. Dirty pages reach the SSD from
 // host RAM, never from VRAM (an SSD reading VRAM is a peer read that consumer root complexes may not route).
 #pragma once
 #include "xmem/nvme.cuh"
@@ -26,6 +27,7 @@ struct cache {                 // passed by value to kernels
     // GPU state, zeroed: every page starts on the SSD
     unsigned long long* where; // per page: references << 32 | tier | slot; one atomic finds a page and pins it
     uint32_t* l1_owner;        // per slot: page + 1, 0 free, CLAIMED
+    uint32_t* l1_shadow;       // per slot: L2 slot + 1 still holding the page's copy (it came from there), 0 none
     uint8_t* l1_used;          // second chance for the clock
     uint8_t* l1_dirty;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
     uint32_t* l2_owner;
@@ -125,26 +127,6 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, unsigned mask
     __syncwarp(mask);
 }
 
-// Exchanges an L1 page and an L2 page through registers, so an L2 hit needs no free slot; sys as for copy_page.
-__device__ inline void swap_pages(uint8_t* a, uint8_t* b, unsigned mask, bool sys)
-{
-    const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
-    uint4 *x = (uint4*) a, *y = (uint4*) b;
-    for (unsigned k = r; k < PAGE / 16; k += n * 4) {  // lanes interleaved as in copy_page; 4 + 4 loads in flight
-        uint4 u[4], v[4];
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            if (k + i * n < PAGE / 16)
-                u[i] = __ldcg(x + k + i * n), v[i] = __ldcg(y + k + i * n);
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            if (k + i * n < PAGE / 16)
-                __stcg(x + k + i * n, v[i]), __stcg(y + k + i * n, u[i]);
-    }
-    sys ? __threadfence_system() : __threadfence();
-    __syncwarp(mask);
-}
-
 // A free L2 slot. Clean victims come first: a dirty one costs a synchronous SSD write, so it is taken only
 // after 64 steps of the hand found nothing clean.
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader)
@@ -171,18 +153,25 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
     }
 }
 
-// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier.
+// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier. A shadow
+// (the L2 slot q was promoted from; no one else can take it while q is not there) is reused: written back
+// only if q is dirty.
 __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
     if (c.n2) {
-        const uint32_t j = l2_victim(c, mask, leader);
-        copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, vload(c.l1_dirty[i]));
+        const uint32_t shadow = vload(c.l1_shadow[i]);
+        const bool dirty = vload(c.l1_dirty[i]);
+        const uint32_t j = shadow ? shadow - 1 : l2_victim(c, mask, leader);
+        if (dirty || !shadow)
+            copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, dirty);
         to = L2 | j;
         if (lane_id() == leader) {
-            c.l2_dirty[j] = vload(c.l1_dirty[i]);
+            if (dirty || !shadow)
+                c.l2_dirty[j] = dirty;
             c.l2_hits[j] = 0;
             c.l2_owner[j] = q + 1;
+            c.l1_shadow[i] = 0;
         }
     } else if (lane_id() == leader && vload(c.l1_dirty[i])) {
         io(c, NVME_WRITE, q, c.l1_bus[i]);
@@ -259,25 +248,14 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
     }
     if (lane == h)
         i = slot;
-    if ((s & TIER) != L2) {
-        if (q != CLAIMED)
-            evict_l1(c, slot, q, mask, h);
+    if (q != CLAIMED)
+        evict_l1(c, slot, q, mask, h);
+    if ((s & TIER) != L2)
         return CLAIMED_FOR_READ;
-    }
-    if (q != CLAIMED)  // the victim takes the L2 slot p leaves
-        swap_pages(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, vload(c.l1_dirty[slot]));
-    else
-        copy_page(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, false);
+    copy_page(c.l1 + (size_t) slot * PAGE, c.l2 + (size_t) j * PAGE, mask, false);  // slot j stays as the shadow
     if (lane == h) {
-        const uint8_t d = vload(c.l2_dirty[j]);
-        c.l2_hits[j] = 0;
-        if (q != CLAIMED) {
-            c.l2_dirty[j] = vload(c.l1_dirty[slot]);
-            c.l2_owner[j] = q + 1;
-            publish(c, q, L2 | j);
-        } else
-            atomicExch(&c.l2_owner[j], 0u);
-        c.l1_dirty[slot] = d;
+        c.l1_dirty[slot] = vload(c.l2_dirty[j]);
+        c.l1_shadow[slot] = j + 1;
         count(c, L2_HITS);
         install(c, slot, p);
     }
@@ -486,17 +464,17 @@ inline cudaError_t counters(const cache& c, unsigned long long out[4])
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
-    void** field[] = {(void**) &c.where, (void**) &c.l1_owner, (void**) &c.l1_used, (void**) &c.l1_dirty,
-                      (void**) &c.l2_owner, (void**) &c.l2_dirty, (void**) &c.l2_hits, (void**) &c.hand,
-                      (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 8, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
+    void** field[] = {(void**) &c.where, (void**) &c.l1_owner, (void**) &c.l1_shadow, (void**) &c.l1_used,
+                      (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty, (void**) &c.l2_hits,
+                      (void**) &c.hand, (void**) &c.count, (void**) &c.error};
+    const size_t bytes[] = {pages * 8, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
     uint8_t* m;
     if (cudaError_t e = cudaMalloc(&m, total))
         return e;
-    for (int k = 0; k < 10; k++) {
+    for (int k = 0; k < 11; k++) {
         *field[k] = m;
         m += (bytes[k] + 15) / 16 * 16;
     }
