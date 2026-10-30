@@ -3,9 +3,10 @@
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
-//   vm same|lane|mix|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]
+//   vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
 //     mix: every lane its own page, 50% from the first WS/128 pages, 30% from the first WS/16, 20% uniform;
+//     mixw: mix with every 5th access a write (of the value already there, so reads stay checkable);
 //     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
 //     IOPS: ceiling of the emulated SSD (0: none)
 // One CSV row per repetition:
@@ -48,13 +49,15 @@ template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned th
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= threads)
         return;
-    uint64_t x = (MODE ? t : t / 32) * 0x9E3779B97F4A7C15ull + seed;  // MODE 0 same, 1 lane, 2 mix
+    uint64_t x = (MODE ? t : t / 32) * 0x9E3779B97F4A7C15ull + seed;  // MODE 0 same, 1 lane, 2 mix, 3 mixw
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const unsigned kind = x % 10;
-        const uint64_t p = (x >> 8) % (MODE == 2 && kind < 5 ? ws / 128 : MODE == 2 && kind < 8 ? ws / 16 : ws);
+        const uint64_t p = (x >> 8) % (MODE >= 2 && kind < 5 ? ws / 128 : MODE >= 2 && kind < 8 ? ws / 16 : ws);
         const unsigned w = MODE ? (x >> 40) % WORDS : xmem::lane_id();
-        if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
+        if (MODE == 3 && (x >> 50) % 5 == 0)
+            xmem::write<uint64_t>(c, p * WORDS + w, word(p, w));
+        else if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
             atomicAdd(wrong, 1ull);
     }
 }
@@ -78,16 +81,16 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // kernels launch while the controller kernel runs
-    const char* modes[] = {"same", "lane", "mix", "io"};
+    const char* modes[] = {"same", "lane", "mix", "mixw", "io"};
     int mode = -1;
-    for (int m = 0; m < 4 && argc > 1; m++)
+    for (int m = 0; m < 5 && argc > 1; m++)
         if (!strcmp(argv[1], modes[m]))
             mode = m;
     if (argc < 10 || mode < 0) {
-        fprintf(stderr, "usage: vm same|lane|mix|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]\n");
+        fprintf(stderr, "usage: vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]\n");
         return 2;
     }
-    const bool io = mode == 3;
+    const bool io = mode == 4;
     const uint64_t iops = argc > 10 ? atoll(argv[10]) : 0;
     const uint32_t n1 = atoi(argv[2]), n2 = atoi(argv[3]), nq = atoi(argv[7]), reps = atoi(argv[9]);
     const uint64_t ws = atoll(argv[4]), lat = atoll(argv[8]);
@@ -121,6 +124,8 @@ int main(int argc, char** argv)
                 work<1><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             else if (mode == 2)
                 work<2><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            else if (mode == 3)
+                work<3><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             else
                 work<0><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             cudaEventRecord(t1, s);
