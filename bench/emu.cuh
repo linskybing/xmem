@@ -20,21 +20,30 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
     unsigned head = 0, done = 0, arrived = 0;
     while (!*stop) {
         const unsigned tail = *q.sq_db, ready = (tail - head) % xmem::QD;
-        for (unsigned b = 0; b < ready; b += 8) {  // up to 8 entries per round, one 16-byte load per lane
-            const unsigned slot = (head + b + lane / 4) % xmem::QD;
-            const uint4 v = b + lane / 4 < ready ? __ldcv(q.sq + slot * 4 + lane % 4) : make_uint4(0, 0, 0, 0);
-            for (unsigned k = 0; k < 8 && b + k < ready; k++, arrived++) {
-                const unsigned dw0 = __shfl_sync(~0u, v.x, 4 * k), dw12 = __shfl_sync(~0u, v.x, 4 * k + 3);
-                const uint64_t prp = __shfl_sync(~0u, v.z, 4 * k + 1) | (uint64_t) __shfl_sync(~0u, v.w, 4 * k + 1) << 32;
-                const uint64_t lba = __shfl_sync(~0u, v.z, 4 * k + 2) | (uint64_t) __shfl_sync(~0u, v.w, 4 * k + 2) << 32;
+        for (unsigned b = 0; b < ready; b += 8) {  // up to 8 entries per round, 4 lanes each
+            const unsigned k = lane / 4, mine = b + k < ready;
+            const uint4 v = mine ? __ldcv(q.sq + (head + b + k) % xmem::QD * 4 + lane % 4) : make_uint4(0, 0, 0, 0);
+            const unsigned g = lane & ~3u;  // first lane of this entry's group
+            const unsigned dw0 = __shfl_sync(~0u, v.x, g), dw12 = __shfl_sync(~0u, v.x, g + 3);
+            const uint64_t prp = __shfl_sync(~0u, v.z, g + 1) | (uint64_t) __shfl_sync(~0u, v.w, g + 1) << 32;
+            const uint64_t lba = __shfl_sync(~0u, v.z, g + 2) | (uint64_t) __shfl_sync(~0u, v.w, g + 2) << 32;
+            if (mine) {
                 const unsigned n = ((dw12 & 0xffff) + 1) * blk;
                 const uint4* src = (const uint4*) ((dw0 & 0xff) == xmem::NVME_READ ? disk + lba * blk : (uint8_t*) prp);
                 uint4* dst = (uint4*) ((dw0 & 0xff) == xmem::NVME_READ ? (uint8_t*) prp : disk + lba * blk);
-                for (unsigned i = lane; i < n / 16; i += 32)
-                    __stcg(dst + i, __ldcg(src + i));
-                if (lane == 0)
-                    id[arrived % xmem::QD] = dw0 >> 16, due[arrived % xmem::QD] = xmem::now() + lat_ns;
+                for (unsigned i = lane % 4 * 8; i < n / 16; i += 32) {  // 8 loads in flight per lane
+                    uint4 x[8];
+#pragma unroll
+                    for (int u = 0; u < 8; u++)
+                        x[u] = __ldcg(src + i + u);
+#pragma unroll
+                    for (int u = 0; u < 8; u++)
+                        __stcg(dst + i + u, x[u]);
+                }
+                if (lane % 4 == 0)
+                    id[(arrived + k) % xmem::QD] = dw0 >> 16, due[(arrived + k) % xmem::QD] = xmem::now() + lat_ns;
             }
+            arrived += min(8u, ready - b);
         }
         head = tail;
         __syncwarp();
@@ -65,7 +74,7 @@ struct emu_device {
             cudaHostGetDevicePointer(&c.l2, l2, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
             cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-            cudaMalloc(&disk, pages * xmem::PAGE) || cudaHostAlloc(&stop, 4, cudaHostAllocMapped) ||
+            cudaMalloc(&disk, pages * xmem::PAGE) || cudaMalloc(&stop, 4) ||
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
             throw std::runtime_error("emu_device: CUDA allocation failed");
@@ -94,12 +103,12 @@ struct emu_device {
     // Starts the controller; returns when it is stopped by stop_controller().
     void start(uint64_t lat_ns)
     {
-        *stop = 0;
+        cudaMemset(stop, 0, 4);
         emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::PAGE, lat_ns, stop);
     }
     void stop_controller()
     {
-        *(volatile int*) stop = 1;
+        cudaMemset(stop, 1, 4);  // legacy stream: runs beside the controller's non-blocking stream
         cudaStreamSynchronize(stream);
     }
 };

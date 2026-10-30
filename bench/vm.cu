@@ -4,7 +4,8 @@
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
 //   vm same|lane L1 L2 WS THREADS READS QUEUES LAT_NS REPS
-//     same: a warp reads one page (lane = word); lane: every lane reads its own random page
+//     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
+//     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
 // One CSV row per repetition:
 //   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error
 #include <cstdio>
@@ -29,7 +30,7 @@ __global__ void preload(xmem::cache c, const uint8_t* disk, uint64_t ws)
         for (unsigned k = xmem::lane_id(); k < xmem::PAGE / 16; k += 32)
             ((uint4*) (c.l1 + p * xmem::PAGE))[k] = ((const uint4*) (disk + p * xmem::PAGE))[k];
         if (xmem::lane_id() == 0)
-            c.where[p] = xmem::L1 | p, c.l1_owner[p] = p + 1;
+            c.where[p] = xmem::L1 | p, c.l1_state[p] = (p + 1) << 32;
     }
 }
 
@@ -40,9 +41,11 @@ __global__ void warm(xmem::cache c, uint64_t ws, unsigned long long* wrong)
             atomicAdd(wrong, 1ull);
 }
 
-template <bool LANE> __global__ void work(xmem::cache c, uint64_t ws, unsigned reads, unsigned seed, unsigned long long* wrong)
+template <bool LANE> __global__ void work(xmem::cache c, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= threads)
+        return;
     uint64_t x = (LANE ? t : t / 32) * 0x9E3779B97F4A7C15ull + seed;
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
@@ -53,14 +56,30 @@ template <bool LANE> __global__ void work(xmem::cache c, uint64_t ws, unsigned r
     }
 }
 
+// The queue layer alone: each thread reads random pages into its own L1 slot (no cache), one command at a time.
+__global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
+{
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x, slot = t % c.n1;
+    if (t >= threads)
+        return;
+    uint64_t x = t * 0x9E3779B97F4A7C15ull + seed;
+    for (unsigned r = 0; r < reads; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t p = (x >> 8) % ws;
+        xmem::io(c, xmem::NVME_READ, p, c.l1_bus[slot]);
+        if (xmem::vload(((const uint64_t*) (c.l1 + (size_t) slot * xmem::PAGE))[1]) != word(p, 1))
+            atomicAdd(wrong, 1ull);
+    }
+}
+
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // kernels launch while the controller kernel runs
-    if (argc < 10 || (strcmp(argv[1], "same") && strcmp(argv[1], "lane"))) {
-        fprintf(stderr, "usage: vm same|lane L1 L2 WS THREADS READS QUEUES LAT_NS REPS\n");
+    if (argc < 10 || (strcmp(argv[1], "same") && strcmp(argv[1], "lane") && strcmp(argv[1], "io"))) {
+        fprintf(stderr, "usage: vm same|lane|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS\n");
         return 2;
     }
-    const bool lane = !strcmp(argv[1], "lane");
+    const bool lane = !strcmp(argv[1], "lane"), io = !strcmp(argv[1], "io");
     const uint32_t n1 = atoi(argv[2]), n2 = atoi(argv[3]), nq = atoi(argv[7]), reps = atoi(argv[9]);
     const uint64_t ws = atoll(argv[4]), lat = atoll(argv[8]);
     const unsigned threads = atoi(argv[5]), reads = atoi(argv[6]);
@@ -72,24 +91,27 @@ int main(int argc, char** argv)
         cudaDeviceSynchronize();
         cudaStream_t s;  // not the legacy stream: device-wide syncs would wait for the controller kernel
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-        const bool fits = ws <= n1;
+        const bool fits = ws <= n1 && !io;
         if (fits)
             preload<<<256, 128, 0, s>>>(d.c, d.disk, ws);
         else {
             d.start(lat);
-            warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
+            if (!io)
+                warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
         }
         cudaEvent_t t0, t1;
         cudaEventCreate(&t0), cudaEventCreate(&t1);
         for (uint32_t rep = 0; rep < reps; rep++) {
             unsigned long long a[4], b[4], bad;
             cudaStreamSynchronize(s);
-            cudaMemcpy(a, d.c.count, sizeof(a), cudaMemcpyDeviceToHost);
+            xmem::counters(d.c, a);
             cudaEventRecord(t0, s);
-            if (lane)
-                work<true><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, reads, rep + 1, wrong);
+            if (io)
+                work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            else if (lane)
+                work<true><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             else
-                work<false><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, reads, rep + 1, wrong);
+                work<false><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
             cudaEventRecord(t1, s);
             if (cudaError_t e = cudaEventSynchronize(t1)) {
                 fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));
@@ -98,7 +120,7 @@ int main(int argc, char** argv)
             float ms;
             unsigned err;
             cudaEventElapsedTime(&ms, t0, t1);
-            cudaMemcpy(b, d.c.count, sizeof(b), cudaMemcpyDeviceToHost);
+            xmem::counters(d.c, b);
             cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost);
             cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
             printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x\n", argv[1], n1, n2,

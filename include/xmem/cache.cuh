@@ -1,7 +1,7 @@
 // Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, an exclusive victim
-// tier) or on the SSD. Lanes that access the same page in a warp share one lookup: one lane decides,
-// the whole warp copies pages between tiers. Dirty pages reach the SSD from host RAM, never from VRAM
-// (an SSD reading VRAM is a peer read that consumer root complexes may not route).
+// tier) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
+// which one lane decides and the whole warp copies pages between tiers. Dirty pages reach the SSD from
+// host RAM, never from VRAM (an SSD reading VRAM is a peer read that consumer root complexes may not route).
 #pragma once
 #include "xmem/nvme.cuh"
 
@@ -9,6 +9,7 @@ namespace xmem {
 
 constexpr unsigned PAGE = 4096;  // shortcut: one PRP per command; larger pages need PRP lists for L2 slots
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
+constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
@@ -22,14 +23,13 @@ struct cache {                 // passed by value to kernels
     nvme_queue* q;
     // GPU state, zeroed: every page starts on the SSD
     uint32_t* where;           // per page: tier | slot
-    uint32_t* l1_owner;        // per slot: page + 1, 0 free, CLAIMED
-    uint32_t* l1_ref;          // warps using the slot
+    unsigned long long* l1_state; // per slot: owner << 32 | references; owner = page + 1, 0 free, CLAIMED
     uint8_t* l1_used;          // second chance for the clock
     uint8_t* l1_dirty;
-    uint32_t* l2_owner;
+    uint32_t* l2_owner;        // per slot: page + 1, 0 free, CLAIMED
     uint8_t* l2_dirty;
     unsigned long long* hand;  // [2] clock hands
-    unsigned long long* count; // [4] L1_HITS .. SSD_WRITES
+    unsigned long long* count; // [SHARDS][4] L1_HITS .. SSD_WRITES; sum with counters()
     unsigned* error;           // first NVMe status or TIMEOUT
 };
 
@@ -40,14 +40,41 @@ __device__ inline unsigned lane_id()
     return l;
 }
 
+__device__ inline unsigned sm_id()
+{
+    unsigned s;
+    asm("mov.u32 %0, %%smid;" : "=r"(s));
+    return s;
+}
+
+__device__ inline void count(const cache& c, int k, unsigned long long n = 1)
+{
+    atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
+}
+
 __device__ inline void io(const cache& c, uint8_t op, uint64_t page, uint64_t bus)
 {
-    unsigned sm;
-    asm("mov.u32 %0, %%smid;" : "=r"(sm));
-    const unsigned s = nvme_io(c.q[sm % c.nq], c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, 0);
+    const unsigned s = nvme_io(c.q[sm_id() % c.nq], c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, 0);
     if (s)
         atomicCAS(c.error, 0, s);
 }
+
+// Adds to the owner field of an L1 slot without touching references that readers hold for a moment.
+__device__ inline void set_owner(const cache& c, uint32_t i, uint32_t from, uint32_t to, unsigned refs)
+{
+    atomicAdd(&c.l1_state[i], (unsigned long long) (uint32_t) (to - from) << 32 | refs);
+}
+
+// One reference on slot i if it holds page p; the owner check makes a stale `where` harmless.
+__device__ inline bool try_ref(const cache& c, uint32_t i, uint64_t p)
+{
+    if (atomicAdd(&c.l1_state[i], 1ull) >> 32 == p + 1)
+        return true;
+    atomicAdd(&c.l1_state[i], ~0ull);
+    return false;
+}
+
+__device__ inline void unref(const cache& c, uint32_t i) { atomicAdd(&c.l1_state[i], ~0ull); }
 
 // All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound).
 // sys: the SSD will read dst (a dirty page in host RAM), so the copy must be visible system-wide.
@@ -100,7 +127,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             else if (o != CLAIMED && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
                 if (c.l2_dirty[j]) {
                     io(c, NVME_WRITE, o - 1, c.l2_bus[j]);
-                    atomicAdd(&c.count[SSD_WRITES], 1ull);
+                    count(c, SSD_WRITES);
                 }
                 c.l2_owner[j] = CLAIMED;
                 __threadfence();
@@ -113,7 +140,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
     }
 }
 
-// Moves page q out of L1 slot i (held BUSY, no references) to L2, or to the SSD without a host tier.
+// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier.
 __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
@@ -127,65 +154,55 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
         }
     } else if (lane_id() == leader && c.l1_dirty[i]) {
         io(c, NVME_WRITE, q, c.l1_bus[i]);
-        atomicAdd(&c.count[SSD_WRITES], 1ull);
+        count(c, SSD_WRITES);
     }
     if (lane_id() == leader) {
         c.l1_dirty[i] = 0;
-        c.l1_owner[i] = CLAIMED;
         __threadfence();
         atomicExch(&c.where[q], to);
     }
     __syncwarp(mask);
 }
 
-// An L1 slot by clock with second chance; q = the page still in it (held BUSY, no references) or CLAIMED if free.
+// Claims an L1 slot by clock with second chance; q = the page still in it (readers of q now fail to take
+// a reference and wait for where[q] to change) or CLAIMED if the slot was free.
 __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader, uint32_t& q)
 {
     for (;;) {
-        uint32_t i = 0, act = 0;  // 1: free slot, 2: slot holds page q
+        uint32_t i = 0, got = 0;
         q = CLAIMED;
         if (lane_id() == leader) {
             i = atomicAdd(&c.hand[0], 1ull) % c.n1;
-            const uint32_t o = vload(c.l1_owner[i]);
+            const unsigned long long s = vload(c.l1_state[i]);
+            const uint32_t o = s >> 32;
             if (o == 0)
-                act = atomicCAS(&c.l1_owner[i], 0, CLAIMED) == 0;
+                got = atomicCAS(&c.l1_state[i], s, (unsigned long long) CLAIMED << 32 | (uint32_t) s) == s;
             else if (o != CLAIMED && vload(c.l1_used[i]))
                 c.l1_used[i] = 0;
-            else if (o != CLAIMED && atomicCAS(&c.where[o - 1], L1 | i, BUSY) == (L1 | i)) {
-                __threadfence();
-                if (vload(c.l1_ref[i]) == 0)
-                    act = 2, q = o - 1;
-                else
-                    atomicExch(&c.where[o - 1], L1 | i);
-            }
+            else if (o != CLAIMED && (uint32_t) s == 0 &&
+                     atomicCAS(&c.l1_state[i], s, (unsigned long long) CLAIMED << 32) == s)
+                got = 1, q = o - 1;
         }
         q = __shfl_sync(mask, q, leader);
-        if (__shfl_sync(mask, act, leader))
+        if (__shfl_sync(mask, got, leader))
             return __shfl_sync(mask, i, leader);
     }
 }
 
-// The L1 slot holding page p, with one reference taken for the warp.
+// The L1 slot holding page p with one reference taken, filling it if needed; all lanes in mask call it.
 __device__ inline uint32_t acquire(const cache& c, uint64_t p, unsigned mask, unsigned leader)
 {
     for (;;) {
         uint32_t s = 0, act = 0;  // 1: hit, 2: this warp fills the page
         if (lane_id() == leader) {
             s = vload(c.where[p]);
-            if ((s & TIER) == L1) {
-                atomicAdd(&c.l1_ref[s & ~TIER], 1u);
-                __threadfence();
-                if (vload(c.where[p]) == s)
-                    act = 1;
-                else
-                    atomicSub(&c.l1_ref[s & ~TIER], 1u);
-            } else if ((s & TIER) != BUSY && atomicCAS(&c.where[p], s, BUSY) == s)
+            if ((s & TIER) == L1)
+                act = try_ref(c, s & ~TIER, p);
+            else if ((s & TIER) != BUSY && atomicCAS(&c.where[p], s, BUSY) == s)
                 act = 2;
-            if (act == 1) {
-                c.l1_used[s & ~TIER] = 1;
-                atomicAdd(&c.count[L1_HITS], 1ull);
-            }
-            if (!act)
+            if (act == 1)
+                count(c, L1_HITS);
+            else if (!act)
                 __nanosleep(256);
         }
         act = __shfl_sync(mask, act, leader);
@@ -212,14 +229,13 @@ __device__ inline uint32_t acquire(const cache& c, uint64_t p, unsigned mask, un
                     } else
                         atomicExch(&c.l2_owner[j], 0u);
                     c.l1_dirty[i] = d;
-                    atomicAdd(&c.count[L2_HITS], 1ull);
+                    count(c, L2_HITS);
                 } else {
                     io(c, NVME_READ, p, c.l1_bus[i]);
-                    atomicAdd(&c.count[SSD_READS], 1ull);
+                    count(c, SSD_READS);
                 }
                 c.l1_used[i] = 1;
-                c.l1_ref[i] = 1;
-                c.l1_owner[i] = p + 1;
+                set_owner(c, i, CLAIMED, p + 1, 1);
                 __threadfence();
                 atomicExch(&c.where[p], L1 | i);
             }
@@ -229,29 +245,50 @@ __device__ inline uint32_t acquire(const cache& c, uint64_t p, unsigned mask, un
     }
 }
 
-// Element idx of an array of scalar T; any subset of a warp may call. Needs more L1 slots than resident warps.
+template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store)
+{
+    volatile T* x = (volatile T*) (c.l1 + (size_t) i * PAGE + byte % PAGE);
+    if (store) {
+        *x = v;
+        c.l1_dirty[i] = 1;
+        __threadfence();  // the data before the reference goes: an evictor copies it next
+    } else
+        v = *x;
+}
+
+// Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
+// once and released before misses are filled one page at a time, so a warp waits holding one reference.
 template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
 {
     const uint64_t byte = idx * sizeof(T), p = byte / PAGE;
     const unsigned mask = __activemask(), lane = lane_id();
-    for (unsigned todo = mask; todo;) {
-        const unsigned leader = __ffs(todo) - 1;
-        const uint64_t lp = __shfl_sync(mask, p, leader);
-        const unsigned same = __ballot_sync(mask, p == lp) & todo;
-        const uint32_t i = acquire(c, lp, mask, leader);
-        if (same >> lane & 1) {
-            volatile T* x = (volatile T*) (c.l1 + (size_t) i * PAGE + byte % PAGE);
-            if (store) {
-                *x = v;
-                c.l1_dirty[i] = 1;
-                __threadfence();
-            } else
-                v = *x;
+    const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
+    uint32_t i = CLAIMED;
+    if (lane == head) {
+        const uint32_t s = vload(c.where[p]);
+        if ((s & TIER) == L1 && try_ref(c, s & ~TIER, p)) {
+            i = s & ~TIER;
+            if (!c.l1_used[i])
+                c.l1_used[i] = 1;
         }
+    }
+    i = __shfl_sync(mask, i, head);
+    const unsigned hits = __ballot_sync(mask, lane == head && i != CLAIMED);
+    if (lane == __ffs(mask) - 1 && hits)
+        count(c, L1_HITS, __popc(hits));
+    if (i != CLAIMED)
+        touch(c, i, byte, v, store);
+    __syncwarp(mask);
+    if (lane == head && i != CLAIMED)
+        unref(c, i);
+    for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss; miss &= miss - 1) {
+        const unsigned leader = __ffs(miss) - 1;
+        const uint32_t got = acquire(c, __shfl_sync(mask, p, leader), mask, leader);
+        if (group >> leader & 1)
+            touch(c, got, byte, v, store);
         __syncwarp(mask);
         if (lane == leader)
-            atomicSub(&c.l1_ref[i], 1u);
-        todo &= ~same;
+            unref(c, got);
     }
 }
 
@@ -269,14 +306,15 @@ __global__ void flush_l1(cache c)
 {
     const unsigned warps = gridDim.x * blockDim.x / 32;
     for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < c.n1; i += warps) {
-        const uint32_t o = vload(c.l1_owner[i]);
+        const unsigned long long s = vload(c.l1_state[i]);
+        const uint32_t o = s >> 32;
         uint32_t got = 0;
-        if (lane_id() == 0 && o && o != CLAIMED && c.l1_dirty[i])
-            got = atomicCAS(&c.where[o - 1], L1 | i, BUSY) == (L1 | i);
+        if (lane_id() == 0 && o && o != CLAIMED && c.l1_dirty[i] && (uint32_t) s == 0)
+            got = atomicCAS(&c.l1_state[i], s, (unsigned long long) CLAIMED << 32) == s;
         if (__shfl_sync(~0u, got, 0)) {
             evict_l1(c, i, o - 1, ~0u, 0);
             if (lane_id() == 0)
-                atomicExch(&c.l1_owner[i], 0u);
+                set_owner(c, i, CLAIMED, 0, 0);
         }
     }
 }
@@ -288,7 +326,7 @@ __global__ void flush_l2(cache c)
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && c.l2_dirty[j] && atomicCAS(&c.where[o - 1], L2 | j, BUSY) == (L2 | j)) {
             io(c, NVME_WRITE, o - 1, c.l2_bus[j]);
-            atomicAdd(&c.count[SSD_WRITES], 1ull);
+            count(c, SSD_WRITES);
             c.l2_dirty[j] = 0;
             __threadfence();
             atomicExch(&c.where[o - 1], L2 | j);
@@ -304,20 +342,32 @@ inline void flush(const cache& c, cudaStream_t s)
         flush_l2<<<(c.n2 + 255) / 256, 256, 0, s>>>(c);
 }
 
+// Totals of L1_HITS .. SSD_WRITES over the shards.
+inline cudaError_t counters(const cache& c, unsigned long long out[4])
+{
+    unsigned long long s[SHARDS * 4];
+    const cudaError_t e = cudaMemcpy(s, c.count, sizeof(s), cudaMemcpyDeviceToHost);
+    for (int k = 0; k < 4; k++) {
+        out[k] = 0;
+        for (unsigned h = 0; h < SHARDS; h++)
+            out[k] += s[h * 4 + k];
+    }
+    return e;
+}
+
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
-    void** field[] = {(void**) &c.where, (void**) &c.l1_owner, (void**) &c.l1_ref, (void**) &c.l1_used,
-                      (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty, (void**) &c.hand,
-                      (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 4, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, 16, 32, 4};
+    void** field[] = {(void**) &c.where, (void**) &c.l1_state, (void**) &c.l1_used, (void**) &c.l1_dirty,
+                      (void**) &c.l2_owner, (void**) &c.l2_dirty, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
+    const size_t bytes[] = {pages * 4, c.n1 * 8ull, c.n1, c.n1, c.n2 * 4ull, c.n2, 16, SHARDS * 32, 4};
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
     uint8_t* m;
     if (cudaError_t e = cudaMalloc(&m, total))
         return e;
-    for (int k = 0; k < 10; k++) {
+    for (int k = 0; k < 9; k++) {
         *field[k] = m;
         m += (bytes[k] + 15) / 16 * 16;
     }

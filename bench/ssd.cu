@@ -76,7 +76,7 @@ int main(int argc, char** argv)
         unsigned long long n[4];
         unsigned err;
         float ms;
-        cudaMemcpy(n, c.count, sizeof(n), cudaMemcpyDeviceToHost);
+        xmem::counters(c, n);
         cudaMemcpy(&err, c.error, sizeof(err), cudaMemcpyDeviceToHost);
         cudaEventElapsedTime(&ms, t0, t1);
         if (!strcmp(mode, "rand"))

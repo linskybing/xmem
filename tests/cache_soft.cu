@@ -96,7 +96,7 @@ int main(int argc, char** argv)
     CK(cudaStreamSynchronize(s) == cudaSuccess);
     unsigned long long n[4];
     unsigned err;
-    CK(cudaMemcpy(n, c.count, sizeof(n), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CK(xmem::counters(c, n) == cudaSuccess);
     CK(cudaMemcpy(&err, c.error, sizeof(err), cudaMemcpyDeviceToHost) == cudaSuccess);
     ctrl.reset();
 
