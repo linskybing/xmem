@@ -51,8 +51,7 @@ __device__ inline void nvme_reap(nvme_queue& q)
     }
     if (n) {
         *(volatile unsigned*) &q.cq_head = h;
-        __threadfence_system();
-        *q.cq_db = h % QD;
+        *q.cq_db = h % QD;  // the entries were read already: no fence needed before freeing them
     }
     __threadfence();
 }
@@ -87,7 +86,7 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    __threadfence_system();
+    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         if (!vload(q.sq_lock) && atomicCAS(&q.sq_lock, 0, 1) == 0) {  // test, then test-and-set
