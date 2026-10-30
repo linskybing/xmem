@@ -105,14 +105,14 @@ __device__ inline void swap_pages(uint8_t* a, uint8_t* b, unsigned mask, bool sy
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
     uint4 *x = (uint4*) a, *y = (uint4*) b;
-    for (unsigned k = r; k < PAGE / 16; k += n * 8) {  // lanes interleaved as in copy_page
-        uint4 u[8], v[8];
+    for (unsigned k = r; k < PAGE / 16; k += n * 4) {  // lanes interleaved as in copy_page; 4 + 4 loads in flight
+        uint4 u[4], v[4];
 #pragma unroll
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 4; i++)
             if (k + i * n < PAGE / 16)
                 u[i] = __ldcg(x + k + i * n), v[i] = __ldcg(y + k + i * n);
 #pragma unroll
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < 4; i++)
             if (k + i * n < PAGE / 16)
                 __stcg(x + k + i * n, v[i]), __stcg(y + k + i * n, u[i]);
     }
