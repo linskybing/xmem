@@ -296,21 +296,24 @@ template <class T> __device__ inline void access(const cache& c, uint64_t idx, T
     const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
     // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
     const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
+    const uint32_t s = __shfl_sync(mask, lane == head ? vload(c.where[p]) : 0, head);
     uint32_t i = CLAIMED;
-    if (lane == head) {
-        const uint32_t s = vload(c.where[p]);
-        if ((s & TIER) == L1 && try_ref(c, s & ~TIER, p)) {
-            i = s & ~TIER;
-            if (!c.l1_used[i])
-                c.l1_used[i] = 1;
-        }
+    T early{};
+    if (!store && (s & TIER) == L1)  // read while the head takes the reference; kept only if that succeeds
+        early = *(volatile T*) (c.l1 + (size_t) (s & ~TIER) * PAGE + byte % PAGE);
+    if (lane == head && (s & TIER) == L1 && try_ref(c, s & ~TIER, p)) {
+        i = s & ~TIER;
+        if (!c.l1_used[i])
+            c.l1_used[i] = 1;
     }
     i = __shfl_sync(mask, i, head);
     const unsigned hits = __ballot_sync(mask, lane == head && i != CLAIMED);
     if (lane == __ffs(mask) - 1 && hits)
         count(c, L1_HITS, __popc(hits));
-    if (i != CLAIMED)
+    if (i != CLAIMED && store)
         touch(c, i, byte, v, store);
+    else if (i != CLAIMED)
+        v = early;
     __syncwarp(mask);
     if (lane == head && i != CLAIMED)
         unref(c, i);
