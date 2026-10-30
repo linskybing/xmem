@@ -82,4 +82,5 @@ sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # with
   mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), not done yet.
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
 - Pages are 4 KiB (one PRP entry); L1 needs more slots than resident warps that access the cache.
+- The page table is in VRAM, 8 bytes per 4 KiB page of the array (2 GiB for 1 TiB).
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.
