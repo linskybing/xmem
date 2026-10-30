@@ -1,9 +1,11 @@
 // BFS over an R-MAT graph whose neighbor array lives on the emulated SSD (bench/emu.cuh) and is read
-// through xmem::cache; offsets and levels stay in VRAM. Work per level is split into chunks of one page of
-// neighbors (1024), one warp per chunk, so hub vertices do not leave a tail of single warps walking pages.
+// through xmem::cache; offsets and levels stay in VRAM. Each level's frontier is sorted by vertex, so the
+// warps walk the neighbor array in order (a page holds the lists of many consecutive vertices), and split
+// into chunks of one page of neighbors (1024), one warp per chunk, so hubs do not leave a tail of single warps.
 // Levels are checked against a CPU BFS.
 //   bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS=1024 of 128 threads]
 // One CSV row per repetition: scale,degree,edges,pages,l1,l2,lat_ns,iops,rep,us,edges_per_s,l1_hits,l2_hits,ssd_reads,wrong
+#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 
 #include <cstdio>
@@ -16,6 +18,9 @@
 constexpr uint32_t UNSEEN = ~0u;
 
 constexpr uint32_t CHUNK = xmem::PAGE / 4;  // neighbors per chunk
+#ifndef SORT
+#define SORT 1  // 0: frontier in discovery order, for comparison
+#endif
 #ifndef USE_CURSOR
 #define USE_CURSOR 1  // 0: plain xmem::read per element, for comparison
 #endif
@@ -111,10 +116,13 @@ int main(int argc, char** argv)
         const uint32_t zero = 0;
         cudaMalloc(&doff, (n + 1) * 8), cudaMalloc(&level, n * 4), cudaMalloc(&fa, n * 4), cudaMalloc(&fb, n * 4);
         cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (n + 1) * 4);
-        size_t scratch_len = 0;  // allocated before the controller runs: cudaFree would wait for it
-        void* scratch = nullptr;
-        cub::DeviceScan::ExclusiveSum(scratch, scratch_len, first, first, n + 1);
-        cudaMalloc(&scratch, scratch_len);
+        uint32_t* sorted;
+        cudaMalloc(&sorted, n * 4);
+        size_t scan_len = 0, sort_len = 0;  // allocated before the controller runs: cudaFree would wait for it
+        void *scratch = nullptr, *sort_scratch = nullptr;
+        cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n + 1);
+        cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, fa, sorted, n, 0, scale);
+        cudaMalloc(&scratch, scan_len), cudaMalloc(&sort_scratch, sort_len);
         cudaMemcpy(doff, off.data(), (n + 1) * 8, cudaMemcpyHostToDevice);
         cudaStream_t s;
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
@@ -132,10 +140,11 @@ int main(int argc, char** argv)
             cudaEventRecord(t0, s);
             uint32_t n_in = 1;
             for (uint32_t depth = 0; n_in; depth++) {
-                const uint32_t* in = depth % 2 ? fb : fa;
+                cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, scale, s);
+                const uint32_t* in = SORT ? sorted : depth % 2 ? fb : fa;
                 chunks<<<256, 256, 0, s>>>(doff, in, n_in, first);
                 cudaMemsetAsync(first + n_in, 0, 4, s);
-                cub::DeviceScan::ExclusiveSum(scratch, scratch_len, first, first, n_in + 1, s);  // first[n_in] = total
+                cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n_in + 1, s);  // first[n_in] = total
                 cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
                 cudaStreamSynchronize(s);
                 cudaMemsetAsync(count, 0, 4, s);
