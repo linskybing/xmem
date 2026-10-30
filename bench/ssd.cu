@@ -1,0 +1,93 @@
+// xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
+//   ssd fill PAGES               GPU writes a pattern into every page of the partition's first PAGES pages
+//   ssd check PAGES L1 L2        GPU reads every word back and counts mismatches
+//   ssd rand PAGES L1 L2 THREADS READS HOT
+//                                random 8-byte reads, HOT% from a set that fits L1, the rest uniform;
+//                                prints CSV: pages,l1,l2,threads,reads,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,error
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "xmem/host.h"
+
+constexpr unsigned WORDS = xmem::PAGE / 8;
+__host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
+
+__global__ void fill(xmem::cache c, uint64_t pages)
+{
+    const uint64_t warps = gridDim.x * blockDim.x / 32;
+    for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
+        for (unsigned w = xmem::lane_id(); w < WORDS; w += 32)
+            xmem::write<uint64_t>(c, p * WORDS + w, word(p, w));
+}
+
+__global__ void check(xmem::cache c, uint64_t pages, unsigned long long* wrong)
+{
+    const uint64_t warps = gridDim.x * blockDim.x / 32;
+    for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
+        for (unsigned w = xmem::lane_id(); w < WORDS; w += 32)
+            if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
+                atomicAdd(wrong, 1ull);
+}
+
+__global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsigned hot, unsigned long long* sum)
+{
+    uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) * 0x9E3779B97F4A7C15ull + 1, s = 0;
+    for (unsigned r = 0; r < reads; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t p = (x >> 8) % (x % 100 < hot ? c.n1 / 2 : pages);
+        s += xmem::read<uint64_t>(c, p * WORDS + (x >> 40) % WORDS);
+    }
+    atomicAdd(sum, (unsigned long long) s);  // keeps the reads
+}
+
+int main(int argc, char** argv)
+{
+    const char* mode = argc > 2 ? argv[1] : "";
+    const uint64_t pages = argc > 2 ? atoll(argv[2]) : 0;
+    const uint32_t n1 = argc > 3 ? atoi(argv[3]) : 4096, n2 = argc > 4 ? atoi(argv[4]) : 16384;
+    const unsigned threads = argc > 5 ? atoi(argv[5]) : 16384, reads = argc > 6 ? atoi(argv[6]) : 256,
+                   hot = argc > 7 ? atoi(argv[7]) : 50;
+    if (strcmp(mode, "fill") && strcmp(mode, "check") && strcmp(mode, "rand")) {
+        fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT]\n");
+        return 2;
+    }
+    try {
+        xmem::device d(n1, n2, pages);
+        const xmem::cache& c = d.get();
+        unsigned long long* out;
+        cudaMallocManaged(&out, 8);
+        *out = 0;
+        cudaEvent_t t0, t1;
+        cudaEventCreate(&t0), cudaEventCreate(&t1);
+        cudaEventRecord(t0);
+        if (!strcmp(mode, "fill"))
+            fill<<<1024, 128>>>(c, pages);
+        else if (!strcmp(mode, "check"))
+            check<<<1024, 128>>>(c, pages, out);
+        else
+            rand_reads<<<(threads + 127) / 128, 128>>>(c, pages, reads, hot, out);
+        xmem::flush(c, 0);
+        cudaEventRecord(t1);
+        if (cudaError_t e = cudaDeviceSynchronize()) {
+            fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));
+            return 1;
+        }
+        unsigned long long n[4];
+        unsigned err;
+        float ms;
+        cudaMemcpy(n, c.count, sizeof(n), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&err, c.error, sizeof(err), cudaMemcpyDeviceToHost);
+        cudaEventElapsedTime(&ms, t0, t1);
+        if (!strcmp(mode, "rand"))
+            printf("%llu,%u,%u,%u,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,0x%x\n", (unsigned long long) pages, n1, n2, threads,
+                   reads, ms * 1e3, (double) threads * reads / ms * 1e3, n[0], n[1], n[2], n[3], err);
+        else
+            printf("%s %llu pages: %.0f ms, SSD reads %llu, SSD writes %llu, wrong words %llu, NVMe error 0x%x\n", mode,
+                   (unsigned long long) pages, ms, n[2], n[3], *out, err);
+        return err || (strcmp(mode, "rand") && *out) ? 1 : 0;  // rand: out is a checksum
+    } catch (const std::exception& e) {
+        fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
