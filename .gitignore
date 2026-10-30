@@ -8,3 +8,4 @@ modules.order
 kernel/nvme/
 tests/pins
 tests/nvme_soft
+tests/cache_soft

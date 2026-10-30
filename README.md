@@ -35,8 +35,8 @@ when the file is closed (also when the process dies).
 | Dir | Contents |
 |---|---|
 | `kernel/` | `xmem.c` (pin VRAM and host pages, create GPU queues), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
-| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them) |
-| `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu` + `softnvme.h` (queue protocol against a CPU-emulated controller, for machines without an SSD) |
+| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them), `cache.cuh` (L1/L2/SSD pages behind `xmem::read` / `xmem::write`, `xmem::flush`) |
+| `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu`, `cache_soft.cu` + `softnvme.h` (queue protocol and the three tiers against a CPU-emulated controller, for machines without an SSD) |
 
 ## Build and run
 
@@ -50,6 +50,7 @@ sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved
 sudo insmod kernel/xmem.ko
 nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
 nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
+nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
 ```
 
 If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
@@ -61,4 +62,5 @@ boot with `nvme.reserved_queues=N`.
 - Bus address = physical address only with the IOMMU off or in passthrough (`iommu=pt`); otherwise the pages must be
   mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), not done yet.
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
+- Pages are 4 KiB (one PRP entry); L1 needs more slots than resident warps that access the cache.
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.

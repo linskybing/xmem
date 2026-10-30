@@ -2,14 +2,18 @@
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
 // serves READ/WRITE (PRP1/PRP2 only) from a file, writes data and completions with cuMemcpy and
 // completes each batch in shuffled order. For correctness tests only; timings mean nothing.
+// Tests must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
+// another runs stalls the CUDA calls this thread needs to finish the running one.
 #pragma once
 #include <cuda.h>
+#include <cuda_runtime.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <thread>
 #include <vector>
@@ -110,3 +114,30 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
 };
+
+// nq queue pairs in GPU memory served by a soft_nvme over fd; returns the device array of queues.
+inline xmem::nvme_queue* soft_queues(unsigned nq, int fd, unsigned blk, std::vector<soft_region> regions,
+                                     std::unique_ptr<soft_nvme>& ctrl)
+{
+    uint8_t *sq, *db, *cq, *dsq, *ddb;
+    xmem::nvme_queue* dq;
+    if (cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) || cudaHostAlloc(&db, nq * 8, cudaHostAllocMapped) ||
+        cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
+        cudaHostGetDevicePointer(&dsq, sq, 0) || cudaHostGetDevicePointer(&ddb, db, 0) || cudaMalloc(&dq, nq * sizeof(*dq)))
+        return nullptr;
+    memset(db, 0, nq * 8);
+    std::vector<xmem::nvme_queue> hq(nq);
+    std::vector<soft_nvme::queue> sqs;
+    for (unsigned i = 0; i < nq; i++) {
+        memset(&hq[i], 0, sizeof(hq[i]));
+        hq[i].sq = (uint4*) (dsq + i * 4096);
+        hq[i].cq = (const uint32_t*) (cq + i * xmem::QD * 16);
+        hq[i].sq_db = (uint32_t*) (ddb + i * 8);
+        hq[i].cq_db = (uint32_t*) (ddb + i * 8 + 4);
+        sqs.push_back({(const uint32_t*) (sq + i * 4096), (CUdeviceptr) (cq + i * xmem::QD * 16), (const uint32_t*) (db + i * 8)});
+    }
+    if (cudaMemcpy(dq, hq.data(), nq * sizeof(*dq), cudaMemcpyHostToDevice))
+        return nullptr;
+    ctrl = std::make_unique<soft_nvme>(fd, blk, std::move(regions), std::move(sqs));
+    return dq;
+}

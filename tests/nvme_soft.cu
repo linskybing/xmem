@@ -50,6 +50,7 @@ __global__ void io(xmem::nvme_queue* qs, unsigned nq, unsigned threads, unsigned
 
 int main(int argc, char** argv)
 {
+    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     const unsigned threads = argc > 1 ? atoi(argv[1]) : 4096, reqs = argc > 2 ? atoi(argv[2]) : 64,
                    nq = argc > 3 ? atoi(argv[3]) : 4;
     std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-soft-XXXXXX";
@@ -64,32 +65,14 @@ int main(int argc, char** argv)
     }
 
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
-    uint8_t *sq, *db;
-    CK(cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) == cudaSuccess);
-    CK(cudaHostAlloc(&db, nq * 8, cudaHostAllocMapped) == cudaSuccess);
-    memset(db, 0, nq * 8);
-    uint8_t *cq, *dsq, *ddb;
     uint64_t* buf;
-    CK(cudaMalloc(&cq, nq * xmem::QD * 16) == cudaSuccess && cudaMemset(cq, 0, nq * xmem::QD * 16) == cudaSuccess);
     CK(cudaMalloc(&buf, (size_t) threads * 2 * BLK) == cudaSuccess);
-    CK(cudaHostGetDevicePointer(&dsq, sq, 0) == cudaSuccess && cudaHostGetDevicePointer(&ddb, db, 0) == cudaSuccess);
-    std::vector<xmem::nvme_queue> hq(nq);
-    std::vector<soft_nvme::queue> sqs;
-    for (unsigned i = 0; i < nq; i++) {
-        memset(&hq[i], 0, sizeof(hq[i]));
-        hq[i].sq = (uint4*) (dsq + i * 4096);
-        hq[i].cq = (const uint32_t*) (cq + i * xmem::QD * 16);
-        hq[i].sq_db = (uint32_t*) (ddb + i * 8);
-        hq[i].cq_db = (uint32_t*) (ddb + i * 8 + 4);
-        sqs.push_back({(const uint32_t*) (sq + i * 4096), (CUdeviceptr) (cq + i * xmem::QD * 16), (const uint32_t*) (db + i * 8)});
-    }
-    xmem::nvme_queue* dq;
-    CK(cudaMalloc(&dq, nq * sizeof(*dq)) == cudaSuccess);
-    CK(cudaMemcpy(dq, hq.data(), nq * sizeof(*dq), cudaMemcpyHostToDevice) == cudaSuccess);
+    std::unique_ptr<soft_nvme> ctrl;
+    xmem::nvme_queue* dq = soft_queues(nq, fd, BLK, {{BUS, (uint64_t) threads * 2 * BLK, nullptr, (CUdeviceptr) buf}}, ctrl);
+    CK(dq);
     unsigned long long *err, h_err = 0;
     CK(cudaMalloc(&err, sizeof(*err)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess);
 
-    soft_nvme ctrl(fd, BLK, {{BUS, (uint64_t) threads * 2 * BLK, nullptr, (CUdeviceptr) buf}}, sqs);
     cudaStream_t s;
     cudaEvent_t t0, t1;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess);
@@ -99,6 +82,7 @@ int main(int argc, char** argv)
     cudaEventRecord(t1, s);
     CK(cudaStreamSynchronize(s) == cudaSuccess);
     CK(cudaMemcpy(&h_err, err, sizeof(h_err), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<xmem::nvme_queue> hq(nq);
     CK(cudaMemcpy(hq.data(), dq, nq * sizeof(*dq), cudaMemcpyDeviceToHost) == cudaSuccess);
     unsigned long long cmds = 0;
     for (auto& q : hq)
