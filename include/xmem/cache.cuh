@@ -50,7 +50,8 @@ __device__ inline void io(const cache& c, uint8_t op, uint64_t page, uint64_t bu
 }
 
 // All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound).
-__device__ inline void copy_page(uint8_t* dst, const uint8_t* src, unsigned mask, bool to_host)
+// sys: the SSD will read dst (a dirty page in host RAM), so the copy must be visible system-wide.
+__device__ inline void copy_page(uint8_t* dst, const uint8_t* src, unsigned mask, bool sys)
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
     const uint4* s = (const uint4*) src;
@@ -64,7 +65,25 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, unsigned mask
         for (int u = 0; u < 8; u++)
             __stcg(d + k + u, v[u]);
     }
-    to_host ? __threadfence_system() : __threadfence();
+    sys ? __threadfence_system() : __threadfence();
+    __syncwarp(mask);
+}
+
+// Exchanges an L1 page and an L2 page through registers, so an L2 hit needs no free slot; sys as for copy_page.
+__device__ inline void swap_pages(uint8_t* a, uint8_t* b, unsigned mask, bool sys)
+{
+    const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
+    uint4 *x = (uint4*) a, *y = (uint4*) b;
+    for (unsigned k = r * 8; k < PAGE / 16; k += n * 8) {
+        uint4 u[8], v[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            u[i] = __ldcg(x + k + i), v[i] = __ldcg(y + k + i);
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            __stcg(x + k + i, v[i]), __stcg(y + k + i, u[i]);
+    }
+    sys ? __threadfence_system() : __threadfence();
     __syncwarp(mask);
 }
 
@@ -100,7 +119,7 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     uint32_t to = SSD;
     if (c.n2) {
         const uint32_t j = l2_victim(c, mask, leader);
-        copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, true);
+        copy_page(c.l2 + (size_t) j * PAGE, c.l1 + (size_t) i * PAGE, mask, c.l1_dirty[i]);
         to = L2 | j;
         if (lane_id() == leader) {
             c.l2_dirty[j] = c.l1_dirty[i];
@@ -119,11 +138,12 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     __syncwarp(mask);
 }
 
-// A free L1 slot, by clock with second chance.
-__device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader)
+// An L1 slot by clock with second chance; q = the page still in it (held BUSY, no references) or CLAIMED if free.
+__device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader, uint32_t& q)
 {
     for (;;) {
-        uint32_t i = 0, q = 0, act = 0;  // 1: free slot, 2: evict page q first
+        uint32_t i = 0, act = 0;  // 1: free slot, 2: slot holds page q
+        q = CLAIMED;
         if (lane_id() == leader) {
             i = atomicAdd(&c.hand[0], 1ull) % c.n1;
             const uint32_t o = vload(c.l1_owner[i]);
@@ -139,12 +159,9 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
                     atomicExch(&c.where[o - 1], L1 | i);
             }
         }
-        act = __shfl_sync(mask, act, leader);
-        i = __shfl_sync(mask, i, leader);
-        if (act == 2)
-            evict_l1(c, i, __shfl_sync(mask, q, leader), mask, leader);
-        if (act)
-            return i;
+        q = __shfl_sync(mask, q, leader);
+        if (__shfl_sync(mask, act, leader))
+            return __shfl_sync(mask, i, leader);
     }
 }
 
@@ -176,13 +193,25 @@ __device__ inline uint32_t acquire(const cache& c, uint64_t p, unsigned mask, un
         if (act == 1)
             return s & ~TIER;
         if (act == 2) {
-            const uint32_t i = l1_victim(c, mask, leader);
-            if ((s & TIER) == L2)
-                copy_page(c.l1 + (size_t) i * PAGE, c.l2 + (size_t) (s & ~TIER) * PAGE, mask, false);
+            uint32_t q;
+            const uint32_t i = l1_victim(c, mask, leader, q), j = s & ~TIER;
+            if ((s & TIER) == L2 && q != CLAIMED)  // the victim takes the L2 slot p leaves
+                swap_pages(c.l1 + (size_t) i * PAGE, c.l2 + (size_t) j * PAGE, mask, c.l1_dirty[i]);
+            else if ((s & TIER) == L2)
+                copy_page(c.l1 + (size_t) i * PAGE, c.l2 + (size_t) j * PAGE, mask, false);
+            else if (q != CLAIMED)
+                evict_l1(c, i, q, mask, leader);
             if (lane_id() == leader) {
                 if ((s & TIER) == L2) {
-                    c.l1_dirty[i] = c.l2_dirty[s & ~TIER];
-                    atomicExch(&c.l2_owner[s & ~TIER], 0u);
+                    const uint8_t d = c.l2_dirty[j];
+                    if (q != CLAIMED) {
+                        c.l2_dirty[j] = c.l1_dirty[i];
+                        c.l2_owner[j] = q + 1;
+                        __threadfence();
+                        atomicExch(&c.where[q], L2 | j);
+                    } else
+                        atomicExch(&c.l2_owner[j], 0u);
+                    c.l1_dirty[i] = d;
                     atomicAdd(&c.count[L2_HITS], 1ull);
                 } else {
                     io(c, NVME_READ, p, c.l1_bus[i]);
