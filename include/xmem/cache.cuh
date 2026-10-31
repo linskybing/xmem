@@ -341,7 +341,6 @@ enum page_use : uint8_t {
     ELEMENT,    // an element: an L2 page is read in place until it earns promotion
     WHOLE,      // reads all of it: an L2 page is promoted at once (reading it in place would move as many bytes)
     OVERWRITE,  // writes all of it: as WHOLE, and a page in neither tier gets a slot without an SSD read
-    HINT,       // will read all of it soon: as WHOLE, but a page that would wait (for a slot or another warp) is left
 };
 template <class T, bool KEEP = false>
 __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
@@ -419,8 +418,6 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             unref(c, p);
         miss &= ~(got | reads);
         if (miss && !(got | reads)) {
-            if (use == HINT)
-                break;
             if (KEEP && lane == head && i != CLAIMED) {  // never wait holding pages: the slot another warp needs
                 unref(c, p, refs);
                 i = CLAIMED;
@@ -452,20 +449,6 @@ template <class T> __device__ inline void write(const cache& c, uint64_t idx, T 
 {
     uint32_t slot;
     access(c, idx, v, true, slot);
-}
-
-// A hint that element idx's page is read soon: brings it into L1 (whole, from L2 or the SSD) unless it is there, which
-// costs one load, and never waits for a slot or for another warp (so a warp may prefetch while it holds pages); holds
-// nothing. Lanes may name different pages; misses of one warp are moved one after another, so a warp per page lets them
-// wait side by side.
-template <class T> __device__ inline void prefetch(const cache& c, uint64_t idx)
-{
-    const uint64_t byte = idx * sizeof(T);
-    if (((uint32_t) vload(c.where[byte >> c.shift]) & TIER) != L1) {
-        uint8_t v;
-        uint32_t slot;
-        access(c, byte, v, false, slot, HINT);
-    }
 }
 
 // A lane's hold on the page it last read through it, so reading it again needs no lookup and no atomics
