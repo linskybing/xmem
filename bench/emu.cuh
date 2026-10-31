@@ -88,8 +88,9 @@ struct emu_device {
     unsigned long long* clock = nullptr;
     cudaStream_t stream{};
 
-    // Page size from XMEM_PAGE (xmem::page_shift).
-    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages)
+    // Page size from XMEM_PAGE (xmem::page_shift). host_disk: the image in pinned host RAM, for arrays larger than VRAM
+    // (the controller then moves data over PCIe, as an SSD does).
+    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false)
     {
         c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid = 1, c.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c), lists_at = n2 * page, per = page / xmem::MPS;
@@ -99,7 +100,9 @@ struct emu_device {
             cudaHostGetDevicePointer(&c.l2, l2, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
             cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-            cudaMalloc(&disk, pages * page) || cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
+            (host_disk ? cudaHostAlloc(&disk, pages * page, cudaHostAllocMapped) || cudaHostGetDevicePointer(&disk, disk, 0)
+                       : cudaMalloc(&disk, pages * page)) ||
+            cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
             throw std::runtime_error("emu_device: CUDA allocation failed");
