@@ -10,7 +10,7 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 | VRAM hit (L1) | GPU memory |
 | VRAM miss, RAM hit (L2) | the lanes read or write the element in pinned host RAM over PCIe (in place; a write marks the page dirty); after 64 such accesses the warp copies the page into VRAM and the RAM slot stays as its shadow |
 | RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
-| VRAM eviction | the page goes to RAM (victim tier): back to its shadow if it has one (copied only if written), else to a free or evicted RAM slot; dirty RAM pages are written to the SSD from RAM |
+| VRAM eviction | the page goes to RAM (victim tier): back to its shadow if it has one (copied only if written), else to a free or evicted RAM slot (clock; a page hit since the hand passed gets a second chance), unless it is clean and accessed less often than the page at the hand, which stays (frequency admission; the page is still on the SSD); dirty RAM pages are written to the SSD from RAM |
 
 Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
 whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
