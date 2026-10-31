@@ -8,7 +8,7 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 | Access | Path |
 |---|---|
 | VRAM hit (L1) | GPU memory |
-| VRAM miss, RAM hit (L2) | the lanes read the element from pinned host RAM over PCIe (in place); after 64 such reads the warp copies the page into VRAM and the RAM slot stays as its shadow |
+| VRAM miss, RAM hit (L2) | the lanes read or write the element in pinned host RAM over PCIe (in place; a write marks the page dirty); after 64 such accesses the warp copies the page into VRAM and the RAM slot stays as its shadow |
 | RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
 | VRAM eviction | the page goes to RAM (victim tier): back to its shadow if it has one (copied only if written), else to a free or evicted RAM slot; dirty RAM pages are written to the SSD from RAM |
 

@@ -1,8 +1,8 @@
 // Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, a victim tier that keeps
 // a promoted page's slot as its shadow) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
-// which one lane decides and the whole warp copies pages between tiers. Reads of a page in L2 are served
-// there, over PCIe, until it has been hit PROMOTE times; then it is copied to L1 and its L2 slot stays as a
-// shadow, so evicting it again costs nothing unless it was written. Dirty pages reach the SSD from
+// which one lane decides and the whole warp copies pages between tiers. Reads and writes of a page in L2 are
+// served there, over PCIe, until it has been accessed PROMOTE times; then it is copied to L1 and its L2 slot stays
+// as a shadow, so evicting it again costs nothing unless it was written. Dirty pages reach the SSD from
 // host RAM, never from VRAM (an SSD reading VRAM is a peer read that consumer root complexes may not route).
 #pragma once
 #include <algorithm>
@@ -156,6 +156,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
             else if (o != CLAIMED && (step >= 64 || !vload(c.l2_dirty[j])) && lock(c, o - 1, L2 | j)) {
                 if (vload(c.l2_dirty[j])) {
+                    __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
                     io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
                     count(c, SSD_WRITES);
                 }
@@ -292,12 +293,14 @@ template <class T> __device__ inline T landed(T v)
     return v;
 }
 
-template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store)
+// Element `byte` of the page in slot i of L1 (or of L2: in place, over PCIe).
+template <class T>
+__device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store, bool l2 = false)
 {
-    volatile T* x = (volatile T*) (c.l1 + ((size_t) i << c.shift) + (byte & (page_bytes(c) - 1)));
+    volatile T* x = (volatile T*) ((l2 ? c.l2 : c.l1) + ((size_t) i << c.shift) + (byte & (page_bytes(c) - 1)));
     if (store) {
         *x = v;
-        c.l1_dirty[i] = 1;
+        (l2 ? c.l2_dirty : c.l1_dirty)[i] = 1;
         __threadfence();  // the data before the reference goes: an evictor copies it next
     } else
         v = landed((T) *x);
@@ -317,7 +320,6 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
     // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
     const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
-    const bool all_read = !(__ballot_sync(mask, store) & group);  // the whole group reads: L2 may serve it
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
@@ -327,7 +329,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             i = s & ~TIER;
             if (!c.l1_used[i])
                 c.l1_used[i] = 1;
-        } else if (all_read && (s & TIER) == L2 && vload(c.l2_hits[s & ~TIER]) < PROMOTE) {
+        } else if ((s & TIER) == L2 && vload(c.l2_hits[s & ~TIER]) < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
             c.l2_hits[i]++;  // a hint: a lost increment only delays promotion
         } else
@@ -341,10 +343,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         count(c, L1_HITS, __popc(hits));
     if (lane == __ffs(mask) - 1 && l2hits)
         count(c, L2_HITS, __popc(l2hits));
-    if (in_l2)
-        v = landed((T) *(volatile T*) (c.l2 + ((size_t) i << c.shift) + (byte & (page_bytes(c) - 1))));
-    else if (i != CLAIMED)
-        touch(c, i, byte, v, store);
+    if (i != CLAIMED)
+        touch(c, i, byte, v, store, in_l2);
     __syncwarp(mask);
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
@@ -473,6 +473,7 @@ __global__ void flush_l2(cache c)
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < c.n2; j += gridDim.x * blockDim.x) {
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && vload(c.l2_dirty[j]) && lock(c, o - 1, L2 | j)) {
+            __threadfence_system();  // see l2_victim
             io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
             count(c, SSD_WRITES);
             c.l2_dirty[j] = 0;
