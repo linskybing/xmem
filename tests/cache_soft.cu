@@ -16,8 +16,6 @@
 
 #define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
-// Made-up bus addresses of L1, L2 and the PRP lists.
-constexpr uint64_t BUS1 = 0x7e0000000000ull, BUS2 = 0x7f0000000000ull, BUS3 = 0x7d0000000000ull;
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
 __host__ __device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
 __host__ __device__ inline bool written(const xmem::cache& c, uint64_t p, unsigned w, unsigned writers)
@@ -86,46 +84,25 @@ __global__ void writes(xmem::cache c, unsigned writers)
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
-    xmem::cache c{};
-    c.shift = xmem::page_shift();
-    const size_t page_len = xmem::page_bytes(c), per = page_len / xmem::MPS;
-    c.n1 = argc > 1 ? atoi(argv[1]) : 256;
-    c.n2 = argc > 2 ? atoi(argv[2]) : 1024;
+    const size_t page_len = (size_t) 1 << xmem::page_shift();
+    const uint32_t n1 = argc > 1 ? atoi(argv[1]) : 256, n2 = argc > 2 ? atoi(argv[2]) : 1024;
     const uint64_t pages = argc > 3 ? atoll(argv[3]) : 8192;
     const unsigned threads = argc > 4 ? atoi(argv[4]) : 4096, nreads = argc > 5 ? atoi(argv[5]) : 64,
-                   writers = std::min<uint64_t>(pages, 2 * (c.n1 + c.n2));
+                   writers = std::min<uint64_t>(pages, 2 * (n1 + n2));
     std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-cache-XXXXXX";
     const int fd = mkstemp(path.data());
     CK(fd >= 0);
     unlink(path.c_str());
-    std::vector<uint64_t> page(words(c));
+    std::vector<uint64_t> page(page_len / 8);
     for (uint64_t p = 0; p < pages; p++) {
-        for (unsigned w = 0; w < words(c); w++)
+        for (unsigned w = 0; w < page.size(); w++)
             page[w] = word(p, w);
         CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
     }
 
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
-    CK(cudaMalloc(&c.l1, c.n1 * page_len) == cudaSuccess);
-    CK(cudaHostAlloc(&c.l2, std::max(c.n2, 1u) * page_len, cudaHostAllocMapped) == cudaSuccess);
-    std::vector<uint64_t> piece((c.n1 + c.n2) * per), lists(xmem::prp_list_bytes(c) / 8), lists_bus(lists.size() * 8 / xmem::MPS);
-    for (size_t k = 0; k < c.n1 * per; k++)
-        piece[k] = BUS1 + k * xmem::MPS;
-    for (size_t k = 0; k < c.n2 * per; k++)
-        piece[c.n1 * per + k] = BUS2 + k * xmem::MPS;
-    for (size_t k = 0; k < lists_bus.size(); k++)
-        lists_bus[k] = BUS3 + k * xmem::MPS;
-    CK(xmem::set_slots(c, piece, lists.data(), lists_bus.data()) == cudaSuccess);
-    c.lba0 = 0, c.lbas = 1, c.nsid = 1, c.nq = 4;
-    std::unique_ptr<soft_nvme> ctrl;
-    c.q = soft_queues(c.nq, fd, page_len,
-                      {{BUS1, c.n1 * page_len, nullptr, (CUdeviceptr) c.l1},
-                       {BUS2, c.n2 * page_len, c.l2, 0},
-                       {BUS3, lists.size() * 8, (uint8_t*) lists.data(), 0}}, ctrl);
-    uint8_t* l2_dev;
-    CK(cudaHostGetDevicePointer(&l2_dev, c.l2, 0) == cudaSuccess);
-    c.l2 = l2_dev;
-    CK(c.q && xmem::alloc_state(c, pages) == cudaSuccess);
+    soft_device d(fd, page_len, n1, n2, pages);
+    const xmem::cache& c = d.get();
     unsigned long long* wrong;
     CK(cudaMallocManaged(&wrong, 16) == cudaSuccess);
     wrong[0] = wrong[1] = 0;
@@ -143,7 +120,6 @@ int main(int argc, char** argv)
     unsigned err;
     CK(xmem::counters(c, n) == cudaSuccess);
     CK(cudaMemcpy(&err, c.error, sizeof(err), cudaMemcpyDeviceToHost) == cudaSuccess);
-    ctrl.reset();
 
     size_t file_wrong = 0;
     for (uint64_t p = 0; p < pages; p++) {

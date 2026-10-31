@@ -512,12 +512,20 @@ __global__ void flush_l2(cache c)
     }
 }
 
-// Writes every dirty page to the SSD; run when no kernel is accessing the cache.
+// Commits the SSD's volatile write cache, after the writes before it completed.
+__global__ void flush_ssd(cache c)
+{
+    if (const unsigned s = nvme_io(c.q[0], c.nsid, NVME_FLUSH, 0, 1, 0, 0))
+        atomicCAS(c.error, 0, s);
+}
+
+// Writes every dirty page to the SSD and makes it durable (NVMe Flush); run when no kernel is accessing the cache.
 inline void flush(const cache& c, cudaStream_t s)
 {
     flush_l1<<<(c.n1 + 7) / 8, 256, 0, s>>>(c);
     if (c.n2)
         flush_l2<<<(c.n2 + 255) / 256, 256, 0, s>>>(c);
+    flush_ssd<<<1, 1, 0, s>>>(c);
 }
 
 // Totals of L1_HITS .. SSD_WRITES over the shards.

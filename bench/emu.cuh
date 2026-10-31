@@ -34,7 +34,7 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
             const uint64_t prp2 = __shfl_sync(~0u, v.x, g + 2) | (uint64_t) __shfl_sync(~0u, v.y, g + 2) << 32;
             const uint64_t lba = __shfl_sync(~0u, v.z, g + 2) | (uint64_t) __shfl_sync(~0u, v.w, g + 2) << 32;
             if (mine) {
-                const unsigned n = ((dw12 & 0xffff) + 1) * blk, pieces = n / xmem::MPS, per = xmem::MPS / 16;
+                const unsigned n = (dw0 & 0xff) == xmem::NVME_FLUSH ? 0 : ((dw12 & 0xffff) + 1) * blk, pieces = n / xmem::MPS, per = xmem::MPS / 16;
                 const bool read = (dw0 & 0xff) == xmem::NVME_READ;
                 uint4* at = (uint4*) (disk + lba * blk);
                 for (unsigned i = lane % 4 * 8; i < n / 16; i += 32) {  // 8 loads in flight per lane, in one piece

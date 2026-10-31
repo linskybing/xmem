@@ -1,13 +1,20 @@
 // xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
+// XMEM_SOFT=1: no NVMe; a CPU thread plays the controller on /dev/$XMEM_PART (tests/softnvme.h), so pages really
+// reach the disk but timings are the CPU's.
 //   ssd fill PAGES [L1 L2]       GPU writes a pattern into every page of the partition's first PAGES pages
 //   ssd check PAGES L1 L2        GPU reads every word back and counts mismatches
 //   ssd rand PAGES L1 L2 THREADS READS HOT
 //                                random 8-byte reads, HOT% from a set that fits L1, the rest uniform;
 //                                prints CSV: pages,l1,l2,threads,reads,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,error
+#include <fcntl.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
+#include "../tests/softnvme.h"
 #include "xmem/host.h"
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
@@ -52,9 +59,21 @@ int main(int argc, char** argv)
         fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT]\n");
         return 2;
     }
+    const bool soft = getenv("XMEM_SOFT");
+    if (soft)
+        setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     try {
-        xmem::device d(n1, n2, pages);
-        const xmem::cache& c = d.get();
+        std::unique_ptr<xmem::device> hw;
+        std::unique_ptr<soft_device> sw;
+        if (soft) {
+            const std::string dev = std::string("/dev/") + (getenv("XMEM_PART") ? getenv("XMEM_PART") : "");
+            const int fd = open(dev.c_str(), O_RDWR | O_EXCL);  // a mounted partition is busy
+            if (fd < 0 || lseek(fd, 0, SEEK_END) < (off_t) (pages << xmem::page_shift()))
+                throw std::runtime_error("xmem: " + dev + ": " + (fd < 0 ? strerror(errno) : "smaller than the array"));
+            sw = std::make_unique<soft_device>(fd, 512, n1, n2, pages);
+        } else
+            hw = std::make_unique<xmem::device>(n1, n2, pages);
+        const xmem::cache& c = soft ? sw->get() : hw->get();
         unsigned long long* out;
         cudaMallocManaged(&out, 8);
         *out = 0;

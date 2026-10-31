@@ -16,7 +16,8 @@ Lanes of a warp look up their pages together; the warp copies pages between tier
 whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
 across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge). Call
 `xmem::access(c, idx, v, store)` once for lanes that read and lanes that write: lanes split across separate read and
-write calls copy pages with fewer lanes and wait apart.
+write calls copy pages with fewer lanes and wait apart. `xmem::flush` writes every dirty page to the SSD and then
+sends an NVMe Flush, so the data survives power loss; no filesystem is involved, the array is the partition's blocks.
 
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
 while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
@@ -75,6 +76,13 @@ export XMEM_PART=nvme0n1p3 XMEM_QUEUES=8     # a partition no filesystem uses; r
 export XMEM_PAGE=4096                        # page bytes, 4096 to 65536; benches and tests read it too
 sudo -E ./ssd fill 262144 && sudo -E ./ssd check 262144 4096 16384      # 1 GiB
 sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # without and with the host tier
+```
+
+Without an NVMe SSD, `XMEM_SOFT=1` lets a CPU thread play the controller (`tests/softnvme.h`) on any block device:
+the GPU side is unchanged and the pages really reach the disk, but timings are the CPU's, not an SSD's.
+
+```sh
+sudo -E env XMEM_SOFT=1 XMEM_PART=loop0p2 ./ssd fill 131072 && sudo -E env XMEM_SOFT=1 XMEM_PART=loop0p2 ./ssd check 131072 4096 16384
 ```
 
 `bench/ssd.sh` runs the setup checks, the tests and fill / check / rand per page size in one go and prints the

@@ -10,7 +10,7 @@ constexpr unsigned QD = 64;        // entries per queue: one 4 KiB SQ page
 constexpr unsigned IDS = QD - 1;   // command ids; QD - 1 in flight keeps the ring from filling
 constexpr unsigned TIMEOUT = ~0u;
 constexpr uint64_t TIMEOUT_NS = 10'000'000'000ull;
-enum : uint8_t { NVME_WRITE = 0x01, NVME_READ = 0x02 };
+enum : uint8_t { NVME_FLUSH = 0x00, NVME_WRITE = 0x01, NVME_READ = 0x02 };
 
 struct nvme_queue {                // in VRAM; zero everything but the pointers
     uint4* sq;                     // QD x 64 B, host RAM mapped into the GPU

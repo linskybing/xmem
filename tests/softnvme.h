@@ -1,8 +1,8 @@
 // A CPU thread that plays the NVMe controller behind xmem::nvme_queue on machines without an
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
-// serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file, writes data and completions with cuMemcpy and
-// completes each batch in shuffled order. For correctness tests only; timings mean nothing.
-// Tests must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
+// serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync,
+// writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
+// Programs must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
 // another runs stalls the CUDA calls this thread needs to finish the running one.
 #pragma once
 #include <cuda.h>
@@ -15,10 +15,11 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
-#include "xmem/nvme.cuh"
+#include "xmem/cache.cuh"
 
 struct soft_region { uint64_t bus, len; uint8_t* host; CUdeviceptr dev; };  // host == nullptr: VRAM at dev
 
@@ -71,6 +72,8 @@ private:
     unsigned exec(const uint32_t* e)
     {
         const unsigned op = e[0] & 0xff;
+        if (op == xmem::NVME_FLUSH)
+            return fdatasync(fd_) ? DATA_ERROR : OK;
         const uint64_t prp1 = e[6] | (uint64_t) e[7] << 32, prp2 = e[8] | (uint64_t) e[9] << 32;
         const uint64_t lba = e[10] | (uint64_t) e[11] << 32;
         const size_t len = ((e[12] & 0xffff) + 1) * (size_t) blk_, first = std::min<size_t>(len, 4096 - prp1 % 4096);
@@ -154,3 +157,42 @@ inline xmem::nvme_queue* soft_queues(unsigned nq, int fd, unsigned blk, std::vec
     ctrl = std::make_unique<soft_nvme>(fd, blk, std::move(regions), std::move(sqs));
     return dq;
 }
+
+// xmem::cache with L1 in VRAM and L2 in host RAM over a soft_nvme on fd (blk-byte blocks from offset 0), like
+// xmem::device on an SSD. Page size from XMEM_PAGE.
+class soft_device {
+public:
+    soft_device(int fd, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
+    {
+        c_.shift = xmem::page_shift();
+        const size_t page = xmem::page_bytes(c_), per = page / xmem::MPS;
+        c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nsid = 1, c_.nq = 4;
+        lists_.resize(xmem::prp_list_bytes(c_) / 8);
+        std::vector<uint64_t> piece((n1 + n2) * per), lists_bus(lists_.size() * 8 / xmem::MPS);
+        for (size_t k = 0; k < n1 * per; k++)
+            piece[k] = BUS1 + k * xmem::MPS;
+        for (size_t k = 0; k < n2 * per; k++)
+            piece[n1 * per + k] = BUS2 + k * xmem::MPS;
+        for (size_t k = 0; k < lists_bus.size(); k++)
+            lists_bus[k] = BUS3 + k * xmem::MPS;
+        uint8_t* l2;
+        if (cudaMalloc(&c_.l1, n1 * page) || cudaHostAlloc(&l2, std::max(n2, 1u) * page, cudaHostAllocMapped) ||
+            xmem::set_slots(c_, piece, lists_.data(), lists_bus.data()))
+            throw std::runtime_error("soft_device: CUDA allocation failed");
+        c_.q = soft_queues(c_.nq, fd, blk,
+                           {{BUS1, n1 * page, nullptr, (CUdeviceptr) c_.l1},
+                            {BUS2, n2 * page, l2, 0},
+                            {BUS3, lists_.size() * 8, (uint8_t*) lists_.data(), 0}}, ctrl_);
+        if (!c_.q || cudaHostGetDevicePointer(&c_.l2, l2, 0) || xmem::alloc_state(c_, pages))
+            throw std::runtime_error("soft_device: queues or cache state failed");
+    }
+
+    const xmem::cache& get() const { return c_; }
+
+private:
+    // Made-up bus addresses of L1, L2 and the PRP lists.
+    static constexpr uint64_t BUS1 = 0x7e0000000000ull, BUS2 = 0x7f0000000000ull, BUS3 = 0x7d0000000000ull;
+    xmem::cache c_{};
+    std::vector<uint64_t> lists_;  // PRP lists, read by the controller
+    std::unique_ptr<soft_nvme> ctrl_;
+};
