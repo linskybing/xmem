@@ -13,10 +13,10 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 | VRAM eviction | the page goes to RAM (victim tier): back to its shadow if it has one (copied only if written), else to a free or evicted RAM slot; dirty RAM pages are written to the SSD from RAM |
 
 Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
-whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps a warp's pages referenced
-across consecutive reads (no lookup, no atomics while the lanes stay on their pages). Call `xmem::access(c, idx, v,
-store)` once for lanes that read and lanes that write: lanes split across separate read and write calls copy pages
-with fewer lanes and wait apart.
+whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
+across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge). Call
+`xmem::access(c, idx, v, store)` once for lanes that read and lanes that write: lanes split across separate read and
+write calls copy pages with fewer lanes and wait apart.
 
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
 while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
@@ -58,9 +58,10 @@ sudo insmod kernel/xmem.ko
 nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
 nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
 nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
-nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress check (field "wrong" must be 0):
+nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress checks (field "wrong" must be 0):
 ./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000    # 20% writes, 60 us, 1M IOPS, 7 GB/s
 nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2 1024 7000
+XMEM_PAGE=16384 ./bfs 22 16 512 2048 8 60000 1000000 2         # 4096 warps on 512 L1 slots
 ```
 
 If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
@@ -82,7 +83,7 @@ sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # with
 - Addresses are mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), so the IOMMU may stay on; checked on
   the dev VM only without an IOMMU (there they equal the bus addresses).
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
-- Pages are 4 to 64 KiB (`XMEM_PAGE`; over 8 KiB each slot has a PRP list in host RAM, read by the SSD); L1 needs
-  more slots than resident warps that access the cache.
+- Pages are 4 to 64 KiB (`XMEM_PAGE`; over 8 KiB each slot has a PRP list in host RAM, read by the SSD). With
+  fewer L1 slots than warps that access the cache, warps wait for slots: correct, but far slower.
 - The page table is in VRAM, 8 bytes per page of the array (2 GiB for 1 TiB of 4 KiB pages).
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.
