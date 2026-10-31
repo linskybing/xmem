@@ -357,7 +357,9 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 c.l1_used[i] = 1;
         } else if ((s & TIER) == L2 && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
-            c.l2_hits[i] = (h + 1) | L2_REF;  // a hint: a lost update only delays promotion or a second chance
+            // A cursor visit counts its lanes, which read the page over PCIe until they move on (warps reading whole
+            // KV pages are promoted on the third visit: 1.5-1.9x; BFS 0.99x). A hint: a lost update only delays it.
+            c.l2_hits[i] = (h + (KEEP ? refs : 1u)) | L2_REF;  // at most PROMOTE - 1 + 32 < L2_REF
             f = vload(c.freq[p]);
         } else
             unref(c, p, refs);
