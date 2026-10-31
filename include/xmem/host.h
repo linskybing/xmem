@@ -2,9 +2,10 @@
 // and host RAM (submission queues + L2) through /dev/xmem, creates GPU queues on reserved queue
 // IDs (0001 patch, nvme.reserved_queues) and maps the controller's doorbells into the GPU.
 // Environment: XMEM_PART, the partition that holds the array (e.g. nvme0n1p3; must not be mounted),
-// and XMEM_QUEUES, GPU queues (default 8). The rest comes from sysfs: start LBA, LBA size, namespace,
-// controller PCI address and the first queue ID above Linux's own; XMEM_NVME (PCI address) and
-// XMEM_QID override the last two where sysfs lacks them (multipath namespace nodes).
+// XMEM_QUEUES, GPU queues (default 8), and XMEM_PAGE, page bytes (default 4096, see page_shift).
+// The rest comes from sysfs: start LBA, LBA size, largest transfer, namespace, controller PCI address
+// and the first queue ID above Linux's own; XMEM_NVME (PCI address) and XMEM_QID override the last two
+// where sysfs lacks them (multipath namespace nodes).
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -45,8 +46,12 @@ public:
             fail("set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3");
         const std::string sys = std::string("/sys/class/block/") + part, disk = sys + "/..";
         const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
-        if (pages * PAGE > num(sys + "/size") * 512)
+        c_.shift = page_shift();
+        const size_t page = page_bytes(c_);
+        if (pages * page > num(sys + "/size") * 512)
             fail(std::string("the array is larger than ") + part);
+        if (page > num(disk + "/queue/max_hw_sectors_kb") * 1024)
+            fail("XMEM_PAGE is larger than the controller's largest transfer");
         if (mounted(part))
             fail(std::string(part) + " is mounted");
         char pci[PATH_MAX];
@@ -57,7 +62,7 @@ public:
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
         const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
         const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
-        c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = PAGE / lba_bytes, c_.nsid = num(disk + "/nsid");
+        c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
         if (c_.nq > 64)
             fail("at most 64 queues (one 64 KiB VRAM page of completion queues)");
@@ -84,7 +89,7 @@ public:
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
         size_t gran;
         cuck(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
-        vram_len_ = ((64 << 10) + (size_t) n1 * PAGE + gran - 1) / gran * gran;
+        vram_len_ = ((64 << 10) + (size_t) n1 * page + gran - 1) / gran * gran;
         CUmemGenericAllocationHandle h;
         int vfd;
         cuck(cuMemCreate(&h, vram_len_, &prop, 0), "cuMemCreate");
@@ -100,12 +105,12 @@ public:
         close(vfd);
         cuck(cuMemsetD8(vram_, 0, 64 << 10), "clear completion queues");
 
-        // Host RAM: one submission queue page per queue, then L2.
+        // Host RAM: one submission queue page per queue, then L2, then the PRP lists.
         uint8_t *host, *host_dev;
-        const size_t host_len = (size_t) (c_.nq + n2) * PAGE;
+        const size_t l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + n2 * page, host_len = lists_at + prp_list_bytes(c_);
         ck(cudaHostAlloc(&host, host_len, cudaHostAllocMapped), "host RAM");
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
-        std::vector<uint64_t> hbus(host_len / PAGE);
+        std::vector<uint64_t> hbus(host_len / MPS);
         xmem_host hp{(uint64_t) host, host_len, (uint64_t) hbus.data(), dma_dev, 0};
         if (ioctl(fd_, XMEM_HOST, &hp))
             fail("pin host RAM");
@@ -118,26 +123,23 @@ public:
             if (ioctl(fd_, XMEM_QUEUE, &x))
                 fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
             memset(&q[k], 0, sizeof(q[k]));
-            q[k].sq = (uint4*) (host_dev + (size_t) k * PAGE);
+            q[k].sq = (uint4*) (host_dev + (size_t) k * MPS);
             q[k].cq = (const uint32_t*) (vram_ + k * QD * 16);
             q[k].sq_db = (uint32_t*) (bar_dev + 0x1000 + 2 * qid * stride);
             q[k].cq_db = (uint32_t*) (bar_dev + 0x1000 + (2 * qid + 1) * stride);
         }
-        std::vector<uint64_t> slot_bus(n1 + n2);
-        for (uint32_t i = 0; i < n1; i++) {
-            const uint64_t off = (64 << 10) + (uint64_t) i * PAGE;
-            slot_bus[i] = vbus[off >> 16] + (off & 0xffff);
+        const size_t per = page / MPS;  // 4 KiB pieces per page
+        std::vector<uint64_t> piece((n1 + n2) * per);
+        for (size_t k = 0; k < n1 * per; k++) {
+            const uint64_t off = (64 << 10) + k * MPS;
+            piece[k] = vbus[off >> 16] + (off & 0xffff);
         }
-        for (uint32_t j = 0; j < n2; j++)
-            slot_bus[n1 + j] = hbus[c_.nq + j];
-        uint64_t* dbus;
+        std::copy(hbus.data() + l2_at / MPS, hbus.data() + lists_at / MPS, piece.data() + n1 * per);
+        ck(set_slots(c_, piece, (uint64_t*) (host + lists_at), hbus.data() + lists_at / MPS), "slot addresses");
         ck(cudaMalloc(&c_.q, c_.nq * sizeof(nvme_queue)), "queues");
         ck(cudaMemcpy(c_.q, q.data(), c_.nq * sizeof(nvme_queue), cudaMemcpyHostToDevice), "queues");
-        ck(cudaMalloc(&dbus, slot_bus.size() * 8), "bus addresses");
-        ck(cudaMemcpy(dbus, slot_bus.data(), slot_bus.size() * 8, cudaMemcpyHostToDevice), "bus addresses");
         c_.l1 = (uint8_t*) (vram_ + (64 << 10));
-        c_.l2 = host_dev + (size_t) c_.nq * PAGE;
-        c_.l1_bus = dbus, c_.l2_bus = dbus + n1;
+        c_.l2 = host_dev + l2_at;
         ck(alloc_state(c_, pages), "cache state");
     }
 

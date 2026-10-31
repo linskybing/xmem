@@ -3,35 +3,35 @@
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
-//   vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]
+//   vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]   (page size: XMEM_PAGE)
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
 //     mix: every lane its own page, 50% from the first WS/128 pages, 30% from the first WS/16, 20% uniform;
 //     mixw: mix with every 5th access a write (of the value already there, so reads stay checkable);
 //     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
-//     IOPS: ceiling of the emulated SSD (0: none)
+//     IOPS, MBPS: ceilings of the emulated SSD (0: none)
 // One CSV row per repetition:
-//   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error
+//   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error,page
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "emu.cuh"
 
-constexpr unsigned WORDS = xmem::PAGE / 8;
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
+__host__ __device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
 
-__global__ void pattern(uint8_t* disk, uint64_t pages)
+__global__ void pattern(xmem::cache c, uint8_t* disk, uint64_t pages)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * WORDS; i += gridDim.x * blockDim.x)
-        ((uint64_t*) disk)[i] = word(i / WORDS, i % WORDS);
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * words(c); i += gridDim.x * blockDim.x)
+        ((uint64_t*) disk)[i] = word(i / words(c), i % words(c));
 }
 
 // A working set that fits L1 is placed there directly (no controller needed, e.g. under ncu, which serializes kernels).
 __global__ void preload(xmem::cache c, const uint8_t* disk, uint64_t ws)
 {
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < ws; p += gridDim.x * blockDim.x / 32) {
-        for (unsigned k = xmem::lane_id(); k < xmem::PAGE / 16; k += 32)
-            ((uint4*) (c.l1 + p * xmem::PAGE))[k] = ((const uint4*) (disk + p * xmem::PAGE))[k];
+        for (unsigned k = xmem::lane_id(); k < xmem::page_bytes(c) / 16; k += 32)
+            ((uint4*) (c.l1 + (p << c.shift)))[k] = ((const uint4*) (disk + (p << c.shift)))[k];
         if (xmem::lane_id() == 0)
             c.where[p] = xmem::L1 | p, c.l1_owner[p] = p + 1;
     }
@@ -40,7 +40,7 @@ __global__ void preload(xmem::cache c, const uint8_t* disk, uint64_t ws)
 __global__ void warm(xmem::cache c, uint64_t ws, unsigned long long* wrong)
 {
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < ws; p += gridDim.x * blockDim.x / 32)
-        if (xmem::read<uint64_t>(c, p * WORDS + xmem::lane_id()) != word(p, xmem::lane_id()))
+        if (xmem::read<uint64_t>(c, p * words(c) + xmem::lane_id()) != word(p, xmem::lane_id()))
             atomicAdd(wrong, 1ull);
 }
 
@@ -54,10 +54,10 @@ template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned th
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const unsigned kind = x % 10;
         const uint64_t p = (x >> 8) % (MODE >= 2 && kind < 5 ? ws / 128 : MODE >= 2 && kind < 8 ? ws / 16 : ws);
-        const unsigned w = MODE ? (x >> 40) % WORDS : xmem::lane_id();
+        const unsigned w = MODE ? (x >> 40) % words(c) : xmem::lane_id();
         uint64_t v = word(p, w);
         const bool store = MODE == 3 && (x >> 50) % 5 == 0;
-        xmem::access<uint64_t>(c, p * WORDS + w, v, store);  // one call for readers and writers
+        xmem::access<uint64_t>(c, p * words(c) + w, v, store);  // one call for readers and writers
         if (!store && v != word(p, w))
             atomicAdd(wrong, 1ull);
     }
@@ -73,8 +73,9 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % ws;
-        xmem::io(c, xmem::NVME_READ, p, c.l1_bus[slot]);
-        if (xmem::vload(((const uint64_t*) (c.l1 + (size_t) slot * xmem::PAGE))[1]) != word(p, 1))
+        xmem::io(c, xmem::NVME_READ, p, c.l1_bus[slot], c.l1_prp2[slot]);
+        const uint64_t* got = (const uint64_t*) (c.l1 + ((size_t) slot << c.shift));
+        if (xmem::vload(got[1]) != word(p, 1) || xmem::vload(got[words(c) - 1]) != word(p, words(c) - 1))
             atomicAdd(wrong, 1ull);
     }
 }
@@ -88,17 +89,17 @@ int main(int argc, char** argv)
         if (!strcmp(argv[1], modes[m]))
             mode = m;
     if (argc < 10 || mode < 0) {
-        fprintf(stderr, "usage: vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS]\n");
+        fprintf(stderr, "usage: vm same|lane|mix|mixw|io L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]\n");
         return 2;
     }
     const bool io = mode == 4;
-    const uint64_t iops = argc > 10 ? atoll(argv[10]) : 0;
+    const uint64_t iops = argc > 10 ? atoll(argv[10]) : 0, mbps = argc > 11 ? atoll(argv[11]) : 0;
     const uint32_t n1 = atoi(argv[2]), n2 = atoi(argv[3]), nq = atoi(argv[7]), reps = atoi(argv[9]);
     const uint64_t ws = atoll(argv[4]), lat = atoll(argv[8]);
     const unsigned threads = atoi(argv[5]), reads = atoi(argv[6]);
     try {
         emu_device d(n1, n2, nq, ws);
-        pattern<<<1024, 256>>>(d.disk, ws);
+        pattern<<<1024, 256>>>(d.c, d.disk, ws);
         unsigned long long* wrong;
         cudaMalloc(&wrong, 8), cudaMemset(wrong, 0, 8);
         cudaDeviceSynchronize();
@@ -108,7 +109,7 @@ int main(int argc, char** argv)
         if (fits)
             preload<<<256, 128, 0, s>>>(d.c, d.disk, ws);
         else {
-            d.start(lat, iops);
+            d.start(lat, iops, mbps * 1000000);
             if (!io)
                 warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
         }
@@ -140,9 +141,10 @@ int main(int argc, char** argv)
             xmem::counters(d.c, b);
             cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost);
             cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
-            printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x\n", argv[1], n1, n2,
+            printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x,%zu\n", argv[1], n1, n2,
                    (unsigned long long) ws, threads, reads, nq, (unsigned long long) lat, rep, ms * 1e3,
-                   (double) threads * reads / ms * 1e3, b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3], bad, err);
+                   (double) threads * reads / ms * 1e3, b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3], bad, err,
+                   xmem::page_bytes(d.c));
             fflush(stdout);
         }
         if (!fits)

@@ -1,6 +1,6 @@
 // A CPU thread that plays the NVMe controller behind xmem::nvme_queue on machines without an
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
-// serves READ/WRITE (PRP1/PRP2 only) from a file, writes data and completions with cuMemcpy and
+// serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file, writes data and completions with cuMemcpy and
 // completes each batch in shuffled order. For correctness tests only; timings mean nothing.
 // Tests must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
 // another runs stalls the CUDA calls this thread needs to finish the running one.
@@ -59,22 +59,34 @@ private:
         return false;
     }
 
+    // Moves the command's data between buf_ and the pieces its PRPs name.
+    bool move(const std::vector<uint64_t>& prp, size_t len, size_t first, bool to_bus)
+    {
+        for (size_t k = 0, at = 0; k < prp.size(); at += k ? 4096 : first, k++)
+            if (!copy(prp[k], buf_.data() + at, k ? std::min<size_t>(4096, len - at) : first, to_bus))
+                return false;
+        return true;
+    }
+
     unsigned exec(const uint32_t* e)
     {
         const unsigned op = e[0] & 0xff;
         const uint64_t prp1 = e[6] | (uint64_t) e[7] << 32, prp2 = e[8] | (uint64_t) e[9] << 32;
         const uint64_t lba = e[10] | (uint64_t) e[11] << 32;
         const size_t len = ((e[12] & 0xffff) + 1) * (size_t) blk_, first = std::min<size_t>(len, 4096 - prp1 % 4096);
-        if ((op != xmem::NVME_READ && op != xmem::NVME_WRITE) || len - first > 4096)  // no PRP lists
-            return INVALID_FIELD;
+        const size_t more = (len - first + 4095) / 4096;  // pieces after the first
+        if ((op != xmem::NVME_READ && op != xmem::NVME_WRITE) || (more > 1 && (prp2 % 8 || prp2 % 4096 + more * 8 > 4096)))
+            return INVALID_FIELD;  // a list that would need chaining is not supported
+        prp_.assign(1 + more, prp2);
+        prp_[0] = prp1;
+        if (more > 1 && !copy(prp2, (uint8_t*) &prp_[1], more * 8, false))
+            return DATA_ERROR;
         buf_.resize(len);
-        if (op == xmem::NVME_WRITE && !(copy(prp1, buf_.data(), first, false) &&
-                                        (len == first || copy(prp2, buf_.data() + first, len - first, false))))
+        if (op == xmem::NVME_WRITE && !move(prp_, len, first, false))
             return DATA_ERROR;
         if ((op == xmem::NVME_READ ? pread(fd_, buf_.data(), len, lba * blk_) : pwrite(fd_, buf_.data(), len, lba * blk_)) != (ssize_t) len)
             return DATA_ERROR;
-        if (op == xmem::NVME_READ && !(copy(prp1, buf_.data(), first, true) &&
-                                       (len == first || copy(prp2, buf_.data() + first, len - first, true))))
+        if (op == xmem::NVME_READ && !move(prp_, len, first, true))
             return DATA_ERROR;
         return OK;
     }
@@ -109,6 +121,7 @@ private:
     std::vector<soft_region> regions_;
     std::vector<queue> queues_;
     std::vector<uint8_t> buf_;
+    std::vector<uint64_t> prp_;
     CUcontext ctx_;
     CUstream stream_;
     std::atomic<bool> stop_{false};

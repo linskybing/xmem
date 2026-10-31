@@ -1,10 +1,11 @@
 // BFS over an R-MAT graph whose neighbor array lives on the emulated SSD (bench/emu.cuh) and is read
 // through xmem::cache; offsets and levels stay in VRAM. Each level's frontier is sorted by vertex, so the
 // warps walk the neighbor array in order (a page holds the lists of many consecutive vertices), and split
-// into chunks of one page of neighbors (1024), one warp per chunk, so hubs do not leave a tail of single warps.
+// into chunks of one page of neighbors, one warp per chunk, so hubs do not leave a tail of single warps.
 // Levels are checked against a CPU BFS.
-//   bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS=1024 of 128 threads]
-// One CSV row per repetition: scale,degree,edges,pages,l1,l2,lat_ns,iops,rep,us,edges_per_s,l1_hits,l2_hits,ssd_reads,wrong
+//   bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS=1024 of 128 threads [MBPS]]   (page size: XMEM_PAGE)
+// One CSV row per repetition:
+//   scale,degree,edges,pages,l1,l2,lat_ns,iops,rep,us,edges_per_s,l1_hits,l2_hits,ssd_reads,wrong,page,mbps,error
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 
@@ -17,7 +18,6 @@
 
 constexpr uint32_t UNSEEN = ~0u;
 
-constexpr uint32_t CHUNK = xmem::PAGE / 4;  // neighbors per chunk
 #ifndef SORT
 #define SORT 1  // 0: frontier in discovery order, for comparison
 #endif
@@ -25,16 +25,16 @@ constexpr uint32_t CHUNK = xmem::PAGE / 4;  // neighbors per chunk
 #define USE_CURSOR 1  // 0: plain xmem::read per element, for comparison
 #endif
 
-__global__ void chunks(const uint64_t* off, const uint32_t* in, uint32_t n_in, uint32_t* count)
+__global__ void chunks(const uint64_t* off, const uint32_t* in, uint32_t n_in, uint32_t chunk, uint32_t* count)
 {
     for (uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < n_in; k += gridDim.x * blockDim.x)
-        count[k] = (off[in[k] + 1] - off[in[k]] + CHUNK - 1) / CHUNK;
+        count[k] = (off[in[k] + 1] - off[in[k]] + chunk - 1) / chunk;
 }
 
 __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const uint32_t* in, uint32_t n_in,
                      const uint32_t* first, uint32_t n_chunks, uint32_t* out, uint32_t* n_out, uint32_t depth)
 {
-    const uint32_t warps = gridDim.x * blockDim.x / 32, lane = xmem::lane_id();
+    const uint32_t warps = gridDim.x * blockDim.x / 32, lane = xmem::lane_id(), chunk = xmem::page_bytes(c) / 4;
     for (uint32_t k = (blockIdx.x * blockDim.x + threadIdx.x) / 32; k < n_chunks; k += warps) {
         uint32_t lo = 0, hi = n_in - 1;  // the frontier vertex whose chunks include k
         while (lo < hi) {
@@ -42,7 +42,7 @@ __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const 
             first[mid] <= k ? lo = mid : hi = mid - 1;
         }
         const uint32_t u = in[lo];
-        const uint64_t begin = off[u] + (uint64_t) (k - first[lo]) * CHUNK, end = min(begin + CHUNK, off[u + 1]);
+        const uint64_t begin = off[u] + (uint64_t) (k - first[lo]) * chunk, end = min(begin + chunk, off[u + 1]);
         xmem::cursor cur(c);  // a chunk spans at most two pages: keep them while the lanes walk it
         for (uint64_t e = begin + lane; e < end; e += 32) {  // lanes read consecutive neighbors
             const uint32_t v = USE_CURSOR ? cur.read<uint32_t>(e) : xmem::read<uint32_t>(c, e);
@@ -56,13 +56,14 @@ int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     if (argc < 9) {
-        fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS\n");
+        fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS [MBPS]]\n");
         return 2;
     }
     const unsigned scale = atoi(argv[1]), degree = atoi(argv[2]), reps = atoi(argv[8]);
     const uint32_t n1 = atoi(argv[3]), n2 = atoi(argv[4]), nq = atoi(argv[5]);
     const uint64_t lat = atoll(argv[6]), iops = atoll(argv[7]);
     const unsigned blocks = argc > 9 ? atoi(argv[9]) : 1024;
+    const uint64_t mbps = argc > 10 ? atoll(argv[10]) : 0;
     const uint32_t n = 1u << scale;
     const uint64_t m = (uint64_t) n * degree;
 
@@ -91,7 +92,6 @@ int main(int argc, char** argv)
         for (auto& [u, v] : edges)
             nbr[pos[u]++] = v;
     }
-    const uint64_t pages = (nbr.size() * 4 + xmem::PAGE - 1) / xmem::PAGE;
     uint32_t src = 0;
     while (off[src + 1] == off[src])
         src++;
@@ -109,6 +109,7 @@ int main(int argc, char** argv)
     }
 
     try {
+        const uint64_t page = 1ull << xmem::page_shift(), pages = (nbr.size() * 4 + page - 1) / page;
         emu_device d(n1, n2, nq, pages);
         cudaMemcpy(d.disk, nbr.data(), nbr.size() * 4, cudaMemcpyHostToDevice);
         uint64_t* doff;
@@ -126,7 +127,7 @@ int main(int argc, char** argv)
         cudaMemcpy(doff, off.data(), (n + 1) * 8, cudaMemcpyHostToDevice);
         cudaStream_t s;
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-        d.start(lat, iops);
+        d.start(lat, iops, mbps * 1000000);
         cudaEvent_t t0, t1;
         cudaEventCreate(&t0), cudaEventCreate(&t1);
         std::vector<uint32_t> got(n);
@@ -142,7 +143,7 @@ int main(int argc, char** argv)
             for (uint32_t depth = 0; n_in; depth++) {
                 cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, scale, s);
                 const uint32_t* in = SORT ? sorted : depth % 2 ? fb : fa;
-                chunks<<<256, 256, 0, s>>>(doff, in, n_in, first);
+                chunks<<<256, 256, 0, s>>>(doff, in, n_in, page / 4, first);
                 cudaMemsetAsync(first + n_in, 0, 4, s);
                 cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n_in + 1, s);  // first[n_in] = total
                 cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
@@ -162,9 +163,12 @@ int main(int argc, char** argv)
             for (uint32_t u = 0; u < n; u++)
                 wrong += got[u] != ref[u];
             xmem::counters(d.c, b);
-            printf("%u,%u,%zu,%llu,%u,%u,%llu,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%zu\n", scale, degree, nbr.size(),
+            unsigned err;
+            cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
+            printf("%u,%u,%zu,%llu,%u,%u,%llu,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%zu,%llu,%llu,0x%x\n", scale, degree, nbr.size(),
                    (unsigned long long) pages, n1, n2, (unsigned long long) lat, (unsigned long long) iops, rep, ms * 1e3,
-                   nbr.size() / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong);
+                   nbr.size() / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong, (unsigned long long) page,
+                   (unsigned long long) mbps, err);
             fflush(stdout);
         }
         d.stop_controller();

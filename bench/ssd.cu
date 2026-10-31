@@ -10,23 +10,23 @@
 
 #include "xmem/host.h"
 
-constexpr unsigned WORDS = xmem::PAGE / 8;
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
+__device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
 
 __global__ void fill(xmem::cache c, uint64_t pages)
 {
     const uint64_t warps = gridDim.x * blockDim.x / 32;
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
-        for (unsigned w = xmem::lane_id(); w < WORDS; w += 32)
-            xmem::write<uint64_t>(c, p * WORDS + w, word(p, w));
+        for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
+            xmem::write<uint64_t>(c, p * words(c) + w, word(p, w));
 }
 
 __global__ void check(xmem::cache c, uint64_t pages, unsigned long long* wrong)
 {
     const uint64_t warps = gridDim.x * blockDim.x / 32;
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
-        for (unsigned w = xmem::lane_id(); w < WORDS; w += 32)
-            if (xmem::read<uint64_t>(c, p * WORDS + w) != word(p, w))
+        for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
+            if (xmem::read<uint64_t>(c, p * words(c) + w) != word(p, w))
                 atomicAdd(wrong, 1ull);
 }
 
@@ -36,7 +36,7 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % (x % 100 < hot ? c.n1 / 2 : pages);
-        s += xmem::read<uint64_t>(c, p * WORDS + (x >> 40) % WORDS);
+        s += xmem::read<uint64_t>(c, p * words(c) + (x >> 40) % words(c));
     }
     atomicAdd(sum, (unsigned long long) s);  // keeps the reads
 }

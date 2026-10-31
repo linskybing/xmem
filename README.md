@@ -42,7 +42,7 @@ when the file is closed (also when the process dies).
 |---|---|
 | `kernel/` | `xmem.c` (pin VRAM and host pages, create GPU queues), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
 | `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them), `cache.cuh` (L1/L2/SSD pages behind `xmem::access` / `read` / `write` / `cursor`, `xmem::flush`), `host.h` (`xmem::device`: pins, queues and doorbells for a partition) |
-| `bench/` | `ssd.cu` (fill / check / random reads on a real SSD); `vm.cu`, `bfs.cu` + `emu.cuh` (tiers, queues and BFS against an NVMe controller played by the GPU, with a set latency and IOPS ceiling, for machines without an SSD) |
+| `bench/` | `ssd.cu` (fill / check / random reads on a real SSD); `vm.cu`, `bfs.cu` + `emu.cuh` (tiers, queues and BFS against an NVMe controller played by the GPU, with a set latency, IOPS and bandwidth ceiling, for machines without an SSD) |
 | `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu`, `cache_soft.cu` + `softnvme.h` (queue protocol and the three tiers against a CPU-emulated controller, for machines without an SSD) |
 
 ## Build and run
@@ -58,9 +58,9 @@ sudo insmod kernel/xmem.ko
 nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
 nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
 nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
-nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress check (last field "wrong" must be 0):
-./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000         # 20% writes, 60 us, 1M IOPS
-nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2
+nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress check (field "wrong" must be 0):
+./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000    # 20% writes, 60 us, 1M IOPS, 7 GB/s
+nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2 1024 7000
 ```
 
 If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
@@ -71,6 +71,7 @@ On the SSD (`fill` overwrites the partition; `xmem::device` refuses a mounted on
 ```sh
 nvcc -O2 -arch=native -Iinclude bench/ssd.cu -lcuda -o ssd
 export XMEM_PART=nvme0n1p3 XMEM_QUEUES=8     # a partition no filesystem uses; reserved_queues >= XMEM_QUEUES
+export XMEM_PAGE=4096                        # page bytes, 4096 to 65536; benches and tests read it too
 sudo -E ./ssd fill 262144 && sudo -E ./ssd check 262144 4096 16384      # 1 GiB
 sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # without and with the host tier
 ```
@@ -81,6 +82,7 @@ sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # with
 - Addresses are mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), so the IOMMU may stay on; checked on
   the dev VM only without an IOMMU (there they equal the bus addresses).
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
-- Pages are 4 KiB (one PRP entry); L1 needs more slots than resident warps that access the cache.
-- The page table is in VRAM, 8 bytes per 4 KiB page of the array (2 GiB for 1 TiB).
+- Pages are 4 to 64 KiB (`XMEM_PAGE`; over 8 KiB each slot has a PRP list in host RAM, read by the SSD); L1 needs
+  more slots than resident warps that access the cache.
+- The page table is in VRAM, 8 bytes per page of the array (2 GiB for 1 TiB of 4 KiB pages).
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.
