@@ -358,7 +358,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         } else if ((s & TIER) == L2 && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
             // A cursor visit counts its lanes, which read the page over PCIe until they move on: a page that warps
-            // read whole is promoted on its third visit (1.5-1.9x for such readers; BFS 0.99x). A lost update only delays it.
+            // read whole is promoted on its third visit (1.5-1.9x for such readers; BFS 0.99x). A lost update only
+            // delays it.
             c.l2_hits[i] = (h + (KEEP ? refs : 1u)) | L2_REF;  // at most PROMOTE - 1 + 32 < L2_REF
             f = vload(c.freq[p]);
         } else
@@ -464,6 +465,16 @@ public:
         page_ = slot == CLAIMED ? NONE : p;  // CLAIMED: let go while waiting for a slot
         data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
         return v;
+    }
+
+    // The page holding element idx, held as by read, for the caller's own loads (e.g. 16-byte vectors over the whole
+    // page: a full scan at 97% of plain VRAM); returns its first element. No kernel may write the page meanwhile.
+    template <class T> __device__ const T* page(uint64_t idx)
+    {
+        const uint64_t byte = idx * sizeof(T);
+        while (byte >> c_.shift != page_)
+            read<uint8_t>(byte);  // retried while L1 has no slot to give
+        return (const T*) data_;
     }
 
 private:

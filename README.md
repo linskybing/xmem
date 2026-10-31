@@ -14,10 +14,12 @@ Linux filesystem; the CPU sets things up and stays off the per-request path.
 
 Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
 whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
-across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge). Call
-`xmem::access(c, idx, v, store)` once for lanes that read and lanes that write: lanes split across separate read and
-write calls copy pages with fewer lanes and wait apart. `xmem::flush` writes every dirty page to the SSD and then
-sends an NVMe Flush, so the data survives power loss; no filesystem is involved, the array is the partition's blocks.
+across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge);
+`cursor::page(idx)` hands out the held page's address for the caller's own loads (16-byte vectors over a whole page:
+97% of plain VRAM when everything fits in L1). Call `xmem::access(c, idx, v, store)` once for lanes that read and
+lanes that write: lanes split across separate read and write calls copy pages with fewer lanes and wait apart.
+`xmem::flush` writes every dirty page to the SSD and then sends an NVMe Flush, so the data survives power loss; no
+filesystem is involved, the array is the partition's blocks.
 
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
 while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
@@ -61,6 +63,7 @@ nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme
 nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
 nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress checks (field "wrong" must be 0):
 ./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000    # 20% writes, 60 us, 1M IOPS, 7 GB/s
+./vm page 4096 16384 262144 16384 16 8 60000 5 1000000 7000     # whole pages through cursor::page
 nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2 1024 7000
 XMEM_PAGE=16384 ./bfs 22 16 512 2048 8 60000 1000000 2         # 4096 warps on 512 L1 slots
 ```
