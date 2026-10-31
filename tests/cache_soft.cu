@@ -1,7 +1,7 @@
 // xmem::cache against the soft controller: a patterned file far larger than L1 + L2 is read at
 // random with a hot, a warm and a cold part (so pages hit in VRAM, in host RAM and on the SSD),
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
-// pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU.
+// pages through cursor::page, with and without prefetch), flushed, and checked in the file. Every read is checked on the GPU.
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -75,14 +75,17 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
     }
 }
 
-// Warps read whole random pages through cursor::page with their own 16-byte loads (the page must stay put while held).
-__global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writers, unsigned long long* wrong)
+// Warps read whole random pages through cursor::page with their own 16-byte loads (the page must stay put while held);
+// hint: prefetch each page first.
+__global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writers, bool hint, unsigned long long* wrong)
 {
     uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x2545F4914F6CDD1Dull + 11;  // one per warp
     xmem::cursor cur(c);
     for (unsigned r = 0; r < n; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % (x % 4 ? c.n1 + c.n2 / 2 : pages);
+        if (hint)
+            xmem::prefetch<ulonglong2>(c, p * words(c) / 2);
         const ulonglong2* d = cur.page<ulonglong2>(p * words(c) / 2);
         for (unsigned w = xmem::lane_id(); w < words(c) / 2; w += 32) {
             const ulonglong2 v = d[w];
@@ -146,7 +149,8 @@ int main(int argc, char** argv)
     reads<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, true, wrong + 1);
     mixed<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, wrong + 1);
     runs<<<threads / 128, 128, 0, s>>>(c, pages, nreads / 8, writers, wrong + 1);
-    whole<<<threads / 128, 128, 0, s>>>(c, pages, nreads / 8, writers, wrong + 1);
+    whole<<<threads / 128, 128, 0, s>>>(c, pages, nreads / 8, writers, false, wrong + 1);
+    whole<<<threads / 128, 128, 0, s>>>(c, pages, nreads / 8, writers, true, wrong + 1);
     xmem::flush(c, s);
     CK(cudaStreamSynchronize(s) == cudaSuccess);
     unsigned long long n[4];
