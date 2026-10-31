@@ -1,7 +1,7 @@
 // xmem::cache against the soft controller: a patterned file far larger than L1 + L2 is read at
 // random with a hot, a warm and a cold part (so pages hit in VRAM, in host RAM and on the SSD),
-// written, read again (also in runs through xmem::cursor and whole pages through cursor::page), flushed, and
-// checked in the file. Every read is checked on the GPU.
+// written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
+// pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU.
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -24,7 +24,8 @@ __host__ __device__ inline bool written(const xmem::cache& c, uint64_t p, unsign
 }
 __host__ __device__ inline uint64_t expect(const xmem::cache& c, uint64_t p, unsigned w, unsigned writers, bool after)
 {
-    return after && written(c, p, w, writers) ? ~word(p, w) : word(p, w);
+    const bool filled = p >= writers && p < 2 * writers;  // by fills
+    return after && (written(c, p, w, writers) || filled) ? ~word(p, w) : word(p, w);
 }
 
 __global__ void reads(xmem::cache c, uint64_t pages, unsigned reads, unsigned writers, bool after, unsigned long long* wrong)
@@ -91,6 +92,19 @@ __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writer
     }
 }
 
+// Warps overwrite pages writers .. 2 * writers - 1 whole through cursor::fill (not read from the SSD first).
+__global__ void fills(xmem::cache c, unsigned writers)
+{
+    const unsigned warps = gridDim.x * blockDim.x / 32;
+    xmem::cursor cur(c);
+    for (uint64_t p = writers + (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < 2 * writers; p += warps) {
+        uint64_t* d = cur.fill<uint64_t>(p * words(c));
+        for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
+            d[w] = ~word(p, w);
+        __syncwarp();
+    }
+}
+
 __global__ void writes(xmem::cache c, unsigned writers)
 {
     const unsigned p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -105,7 +119,7 @@ int main(int argc, char** argv)
     const uint32_t n1 = argc > 1 ? atoi(argv[1]) : 256, n2 = argc > 2 ? atoi(argv[2]) : 1024;
     const uint64_t pages = argc > 3 ? atoll(argv[3]) : 8192;
     const unsigned threads = argc > 4 ? atoi(argv[4]) : 4096, nreads = argc > 5 ? atoi(argv[5]) : 64,
-                   writers = std::min<uint64_t>(pages, 2 * (n1 + n2));
+                   writers = std::min<uint64_t>(pages / 2, 2 * (n1 + n2));  // fills take the next as many
     std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-cache-XXXXXX";
     const int fd = mkstemp(path.data());
     CK(fd >= 0);
@@ -128,6 +142,7 @@ int main(int argc, char** argv)
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess);
     reads<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, false, wrong);
     writes<<<(writers + 127) / 128, 128, 0, s>>>(c, writers);
+    fills<<<threads / 128, 128, 0, s>>>(c, writers);
     reads<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, true, wrong + 1);
     mixed<<<threads / 128, 128, 0, s>>>(c, pages, nreads, writers, wrong + 1);
     runs<<<threads / 128, 128, 0, s>>>(c, pages, nreads / 8, writers, wrong + 1);

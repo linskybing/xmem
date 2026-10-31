@@ -336,9 +336,10 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
 // once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one reference on its
 // page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in one atomic;
 // each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are dropped
-// (slot CLAIMED), so warps that each hold some pages cannot block one another.
+// (slot CLAIMED), so warps that each hold some pages cannot block one another. fresh: the caller overwrites the whole
+// page, so a page missing from both tiers gets a slot without an SSD read.
 template <class T, bool KEEP = false>
-__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot)
+__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, bool fresh = false)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
     const unsigned mask = __activemask(), lane = lane_id();
@@ -398,8 +399,10 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 reads |= 1u << h;
         }
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
-            io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
-            count(c, SSD_READS);
+            if (!fresh) {
+                io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
+                count(c, SSD_READS);
+            }
             seen(c, p);
             install(c, i, p, refs, c.n2);  // without a host tier a page read once goes first (mix: 6% fewer SSD reads)
         }
@@ -455,15 +458,11 @@ public:
     __device__ ~cursor() { release(); }
     template <class T> __device__ T read(uint64_t idx)
     {
-        const uint64_t byte = idx * sizeof(T), p = byte >> c_.shift;
-        if (p == page_)
+        const uint64_t byte = idx * sizeof(T);
+        if (byte >> c_.shift == page_)
             return *(volatile T*) (data_ + (byte & (page_bytes(c_) - 1)));
-        release();
         T v;
-        uint32_t slot;
-        access<T, true>(c_, idx, v, false, slot);
-        page_ = slot == CLAIMED ? NONE : p;  // CLAIMED: let go while waiting for a slot
-        data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
+        take(idx, v, false);
         return v;
     }
 
@@ -477,8 +476,31 @@ public:
         return (const T*) data_;
     }
 
+    // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
+    // stores before the cursor moves on (appends, output pages): one not cached is not read from the SSD first.
+    template <class T> __device__ T* fill(uint64_t idx)
+    {
+        const uint64_t byte = idx * sizeof(T);
+        uint8_t v = 0;
+        do
+            take(byte, v, true);
+        while (byte >> c_.shift != page_);
+        return (T*) data_;
+    }
+
 private:
     static constexpr uint64_t NONE = ~0ull;
+
+    // Holds element idx's page (writing v there when fresh, which marks it dirty).
+    template <class T> __device__ void take(uint64_t idx, T& v, bool fresh)
+    {
+        release();
+        uint32_t slot;
+        access<T, true>(c_, idx, v, fresh, slot, fresh);
+        page_ = slot == CLAIMED ? NONE : idx * sizeof(T) >> c_.shift;  // CLAIMED: let go while waiting for a slot
+        data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
+    }
+
     __device__ void release()
     {
         __threadfence();  // this lane's reads of the page have returned (see landed)
