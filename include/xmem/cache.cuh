@@ -336,10 +336,14 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
 // once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one reference on its
 // page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in one atomic;
 // each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are dropped
-// (slot CLAIMED), so warps that each hold some pages cannot block one another. fresh: the caller overwrites the whole
-// page, so a page missing from both tiers gets a slot without an SSD read.
+// (slot CLAIMED), so warps that each hold some pages cannot block one another. use: what the caller does with the page.
+enum page_use : uint8_t {
+    ELEMENT,    // an element: an L2 page is read in place until it earns promotion
+    WHOLE,      // reads all of it: an L2 page is promoted at once (reading it in place would move as many bytes)
+    OVERWRITE,  // writes all of it: as WHOLE, and a page in neither tier gets a slot without an SSD read
+};
 template <class T, bool KEEP = false>
-__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, bool fresh = false)
+__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
     const unsigned mask = __activemask(), lane = lane_id();
@@ -356,7 +360,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             i = s & ~TIER;
             if (!c.l1_used[i])
                 c.l1_used[i] = 1;
-        } else if ((s & TIER) == L2 && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
+        } else if ((s & TIER) == L2 && use == ELEMENT && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
             // A cursor visit counts its lanes, which read the page over PCIe until they move on: a page that warps
             // read whole is promoted on its third visit (1.5-1.9x for such readers; BFS 0.99x). A lost update only
@@ -399,7 +403,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 reads |= 1u << h;
         }
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
-            if (!fresh) {
+            if (use != OVERWRITE) {
                 io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
                 count(c, SSD_READS);
             }
@@ -462,17 +466,19 @@ public:
         if (byte >> c_.shift == page_)
             return *(volatile T*) (data_ + (byte & (page_bytes(c_) - 1)));
         T v;
-        take(idx, v, false);
+        take(idx, v, ELEMENT);
         return v;
     }
 
-    // The page holding element idx, held as by read, for the caller's own loads (e.g. 16-byte vectors over the whole
-    // page: a full scan at 97% of plain VRAM); returns its first element. No kernel may write the page meanwhile.
+    // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it
+    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element. No kernel may write the
+    // page meanwhile.
     template <class T> __device__ const T* page(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
+        uint8_t v;
         while (byte >> c_.shift != page_)
-            read<uint8_t>(byte);  // retried while L1 has no slot to give
+            take(byte, v, WHOLE);  // retried while L1 has no slot to give
         return (const T*) data_;
     }
 
@@ -483,7 +489,7 @@ public:
         const uint64_t byte = idx * sizeof(T);
         uint8_t v = 0;
         do
-            take(byte, v, true);
+            take(byte, v, OVERWRITE);
         while (byte >> c_.shift != page_);
         return (T*) data_;
     }
@@ -491,12 +497,12 @@ public:
 private:
     static constexpr uint64_t NONE = ~0ull;
 
-    // Holds element idx's page (writing v there when fresh, which marks it dirty).
-    template <class T> __device__ void take(uint64_t idx, T& v, bool fresh)
+    // Holds element idx's page (writing v there to OVERWRITE it, which marks it dirty).
+    template <class T> __device__ void take(uint64_t idx, T& v, page_use use)
     {
         release();
         uint32_t slot;
-        access<T, true>(c_, idx, v, fresh, slot, fresh);
+        access<T, true>(c_, idx, v, use == OVERWRITE, slot, use);
         page_ = slot == CLAIMED ? NONE : idx * sizeof(T) >> c_.shift;  // CLAIMED: let go while waiting for a slot
         data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
     }
