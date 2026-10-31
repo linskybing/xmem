@@ -306,9 +306,9 @@ template <class T> __device__ inline void touch(const cache& c, uint32_t i, uint
 // Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
 // once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
 // once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one reference on its
-// page in L1 slot `slot` (taken by the head for its group in one atomic; each lane gives its own back, so lanes
-// may diverge later). If the warp has to wait for a slot they are dropped (slot CLAIMED), so warps that each
-// hold some pages cannot block one another.
+// page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in one atomic;
+// each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are dropped
+// (slot CLAIMED), so warps that each hold some pages cannot block one another.
 template <class T, bool KEEP = false>
 __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot)
 {
@@ -317,7 +317,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
     // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
     const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
-    const bool all_read = !KEEP && !(__ballot_sync(mask, store) & group);  // the whole group reads: L2 may serve it
+    const bool all_read = !(__ballot_sync(mask, store) & group);  // the whole group reads: L2 may serve it
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
@@ -346,7 +346,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     else if (i != CLAIMED)
         touch(c, i, byte, v, store);
     __syncwarp(mask);
-    if (lane == head && (in_l2 || (!KEEP && i != CLAIMED)))
+    if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
@@ -385,7 +385,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             __nanosleep(256);
         }
     }
-    slot = __shfl_sync(mask, i, head);
+    slot = __shfl_sync(mask, in_l2 ? L2 | i : i, head);  // L2 | CLAIMED is CLAIMED
 }
 
 // Reads (store false) or writes (store true) element idx, chosen per lane, in one warp-wide call. Prefer this
@@ -413,8 +413,9 @@ template <class T> __device__ inline void write(const cache& c, uint64_t idx, T 
 
 // A lane's hold on the page it last read through it, so reading it again needs no lookup and no atomics
 // (BaM's reference reuse). Each lane holds its own reference, so lanes may diverge between reads; lanes that move
-// together take and give back references in one atomic per page. L1 needs more slots than the distinct pages
-// that warps holding cursors keep.
+// together take and give back references in one atomic per page. A page in L2 is held and read there (promoting
+// it first would make every warp on it wait for the copy). L1 and L2 need more slots than the distinct pages that
+// warps holding cursors keep.
 class cursor {
 public:
     __device__ explicit cursor(const cache& c) : c_(c) {}
@@ -423,11 +424,13 @@ public:
     {
         const uint64_t byte = idx * sizeof(T), p = byte >> c_.shift;
         if (p == page_)
-            return *(volatile T*) (c_.l1 + ((size_t) slot_ << c_.shift) + (byte & (page_bytes(c_) - 1)));
+            return *(volatile T*) (data_ + (byte & (page_bytes(c_) - 1)));
         release();
         T v;
-        access<T, true>(c_, idx, v, false, slot_);
-        page_ = slot_ == CLAIMED ? NONE : p;  // CLAIMED: let go while waiting for a slot
+        uint32_t slot;
+        access<T, true>(c_, idx, v, false, slot);
+        page_ = slot == CLAIMED ? NONE : p;  // CLAIMED: let go while waiting for a slot
+        data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
         return v;
     }
 
@@ -444,7 +447,7 @@ private:
 
     const cache& c_;
     uint64_t page_ = NONE;
-    uint32_t slot_ = CLAIMED;
+    const uint8_t* data_ = nullptr;  // the page, in L1 or L2
 };
 
 // Dirty L1 pages move to L2 (or straight to the SSD without a host tier); one warp per slot.
