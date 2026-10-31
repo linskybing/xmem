@@ -77,6 +77,9 @@ sudo -E ./ssd fill 262144 && sudo -E ./ssd check 262144 4096 16384      # 1 GiB
 sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # without and with the host tier
 ```
 
+`bench/ssd.sh` runs the setup checks, the tests and fill / check / rand per page size in one go and prints the
+machine's details with them (environment: see the script): `sudo -E bench/ssd.sh | tee ssd.log`.
+
 ## Limits
 
 - Pinned VRAM at any time is bounded by BAR1 (256 MiB without Resizable BAR; all of VRAM with it).

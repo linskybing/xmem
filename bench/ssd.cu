@@ -1,5 +1,5 @@
 // xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
-//   ssd fill PAGES               GPU writes a pattern into every page of the partition's first PAGES pages
+//   ssd fill PAGES [L1 L2]       GPU writes a pattern into every page of the partition's first PAGES pages
 //   ssd check PAGES L1 L2        GPU reads every word back and counts mismatches
 //   ssd rand PAGES L1 L2 THREADS READS HOT
 //                                random 8-byte reads, HOT% from a set that fits L1, the rest uniform;
@@ -83,8 +83,8 @@ int main(int argc, char** argv)
             printf("%llu,%u,%u,%u,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,0x%x\n", (unsigned long long) pages, n1, n2, threads,
                    reads, ms * 1e3, (double) threads * reads / ms * 1e3, n[0], n[1], n[2], n[3], err);
         else
-            printf("%s %llu pages: %.0f ms, SSD reads %llu, SSD writes %llu, wrong words %llu, NVMe error 0x%x\n", mode,
-                   (unsigned long long) pages, ms, n[2], n[3], *out, err);
+            printf("%s %llu pages: %.0f ms (%.2f GB/s), SSD reads %llu, SSD writes %llu, wrong words %llu, NVMe error 0x%x\n",
+                   mode, (unsigned long long) pages, ms, pages * xmem::page_bytes(c) / (ms * 1e6), n[2], n[3], *out, err);
         return err || (strcmp(mode, "rand") && *out) ? 1 : 0;  // rand: out is a checksum
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());
