@@ -88,5 +88,5 @@ machine's details with them (environment: see the script): `sudo -E bench/ssd.sh
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
 - Pages are 4 to 64 KiB (`XMEM_PAGE`; over 8 KiB each slot has a PRP list in host RAM, read by the SSD). With
   fewer L1 slots than warps that access the cache, warps wait for slots: correct, but far slower.
-- The page table is in VRAM, 8 bytes per page of the array (2 GiB for 1 TiB of 4 KiB pages).
+- The page table is in VRAM, 9 bytes per page of the array (2.25 GiB for 1 TiB of 4 KiB pages).
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.

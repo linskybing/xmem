@@ -21,6 +21,7 @@ constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER 
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1 (EXP-opt-vm promote sweep)
 constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed, so the hand passes it once more
+constexpr uint8_t FREQ_MAX = 15;  // freq saturates here
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
@@ -37,6 +38,7 @@ struct cache {                 // passed by value to kernels
     nvme_queue* q;
     // GPU state, zeroed: every page starts on the SSD
     unsigned long long* where; // per page: references << 32 | tier | slot; one atomic finds a page and pins it
+    uint8_t* freq;             // per page: accesses outside L1, halved when the L2 hand passes (admission to L2)
     uint32_t* l1_owner;        // per slot: page + 1, 0 free, CLAIMED
     uint32_t* l1_shadow;       // per slot: L2 slot + 1 still holding the page's copy (it came from there), 0 none
     uint8_t* l1_used;          // second chance for the clock
@@ -144,19 +146,34 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes,
     __syncwarp(mask);
 }
 
-// A free L2 slot, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets a second
-// chance (mix: 15% fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write (mixed
-// reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes.
-__device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader)
+// Counts an access to page p outside L1 (a hint: a lost update only blurs the count).
+__device__ inline void seen(const cache& c, uint64_t p)
+{
+    const uint8_t f = vload(c.freq[p]);
+    if (f < FREQ_MAX)
+        c.freq[p] = f + 1;
+}
+
+// A free L2 slot for page q, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets
+// a second chance (mix: 15% fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write
+// (mixed reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes. The hand halves the
+// freq of each page it passes; a clean q (admit) less frequent than the first page the hand meets is not admitted:
+// returns CLAIMED (frequency admission as in TinyLFU; mix: 19% fewer SSD reads in simulation, none if q is compared
+// with the page actually evicted, which is the least used one).
+__device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     for (uint32_t step = 0;; step++) {
         uint32_t j = 0, got = 0;
         if (lane_id() == leader) {
             j = atomicAdd(&c.hand[1], 1ull) % c.n2;
             const uint32_t o = vload(c.l2_owner[j]);
-            const uint8_t h = vload(c.l2_hits[j]);
+            const uint8_t h = vload(c.l2_hits[j]), f = o && o != CLAIMED ? vload(c.freq[o - 1]) : 0;
+            if (f)
+                c.freq[o - 1] = f >> 1;
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
+            else if (o != CLAIMED && step == 0 && admit && vload(c.freq[q]) < f)
+                got = 2;  // q is less frequent than the page at the hand: not admitted, nothing evicted
             else if (o != CLAIMED && step < 64 && (h & L2_REF))
                 c.l2_hits[j] = h & ~L2_REF;
             else if (o != CLAIMED && (step >= 64 || !vload(c.l2_dirty[j])) && lock(c, o - 1, L2 | j)) {
@@ -170,30 +187,32 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                 got = 1;
             }
         }
-        if (__shfl_sync(mask, got, leader))
-            return __shfl_sync(mask, j, leader);
+        if ((got = __shfl_sync(mask, got, leader)))
+            return got == 2 ? CLAIMED : __shfl_sync(mask, j, leader);
     }
 }
 
-// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier. A shadow
-// (the L2 slot q was promoted from; no one else can take it while q is not there) is reused: written back
-// only if q is dirty.
+// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier or when L2 does not
+// admit it (clean: its data is there). A shadow (the L2 slot q was promoted from; no one else can take it while q is
+// not there) is reused: written back only if q is dirty.
 __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
     if (c.n2) {
         const uint32_t shadow = vload(c.l1_shadow[i]);
         const bool dirty = vload(c.l1_dirty[i]);
-        const uint32_t j = shadow ? shadow - 1 : l2_victim(c, mask, leader);
-        if (dirty || !shadow)
-            copy_page(c.l2 + ((size_t) j << c.shift), c.l1 + ((size_t) i << c.shift), page_bytes(c), mask, dirty);
-        to = L2 | j;
-        if (lane_id() == leader) {
+        const uint32_t j = shadow ? shadow - 1 : l2_victim(c, mask, leader, q, !dirty);
+        if (j != CLAIMED) {
             if (dirty || !shadow)
-                c.l2_dirty[j] = dirty;
-            c.l2_hits[j] = 0;
-            c.l2_owner[j] = q + 1;
-            c.l1_shadow[i] = 0;
+                copy_page(c.l2 + ((size_t) j << c.shift), c.l1 + ((size_t) i << c.shift), page_bytes(c), mask, dirty);
+            to = L2 | j;
+            if (lane_id() == leader) {
+                if (dirty || !shadow)
+                    c.l2_dirty[j] = dirty;
+                c.l2_hits[j] = 0;
+                c.l2_owner[j] = q + 1;
+                c.l1_shadow[i] = 0;
+            }
         }
     } else if (lane_id() == leader && vload(c.l1_dirty[i])) {
         io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i]);
@@ -276,6 +295,7 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
         return CLAIMED_FOR_READ;
     copy_page(c.l1 + ((size_t) slot << c.shift), c.l2 + ((size_t) j << c.shift), page_bytes(c), mask, false);  // j: shadow
     if (lane == h) {
+        seen(c, p);
         c.l1_dirty[slot] = vload(c.l2_dirty[j]);
         c.l1_shadow[slot] = j + 1;
         count(c, L2_HITS);
@@ -328,7 +348,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
-    uint8_t h;
+    uint8_t h, f = FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
     if (lane == head) {
         const uint32_t s = ref(c, p, refs);  // pinned wherever it is; let go below unless it is used
         if ((s & TIER) == L1) {
@@ -338,6 +358,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         } else if ((s & TIER) == L2 && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
             c.l2_hits[i] = (h + 1) | L2_REF;  // a hint: a lost update only delays promotion or a second chance
+            f = vload(c.freq[p]);
         } else
             unref(c, p, refs);
     }
@@ -352,6 +373,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     if (i != CLAIMED)
         touch(c, i, byte, v, store, in_l2);
     __syncwarp(mask);
+    if (lane == head && f < FREQ_MAX)
+        c.freq[p] = f + 1;
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
@@ -374,6 +397,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
             io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
             count(c, SSD_READS);
+            seen(c, p);
             install(c, i, p, refs);
         }
         const uint32_t s = __shfl_sync(mask, i, head);
@@ -550,17 +574,17 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
-    void** field[] = {(void**) &c.where, (void**) &c.l1_owner, (void**) &c.l1_shadow, (void**) &c.l1_used,
-                      (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty, (void**) &c.l2_hits,
-                      (void**) &c.hand, (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 8, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
+    void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
+                      (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty,
+                      (void**) &c.l2_hits, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
+    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
     uint8_t* m;
     if (cudaError_t e = cudaMalloc(&m, total))
         return e;
-    for (int k = 0; k < 11; k++) {
+    for (int k = 0; k < 12; k++) {
         *field[k] = m;
         m += (bytes[k] + 15) / 16 * 16;
     }
