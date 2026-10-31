@@ -1,10 +1,10 @@
 // An NVMe controller played by the GPU itself, for benchmarks on machines without an SSD: one warp per
 // queue fetches submission entries from host RAM, moves the data between a disk image in VRAM and the
 // PRP1/PRP2/PRP list addresses (device pointers in this mode) and completes each command lat_ns after it
-// arrived and no sooner than the queue's previous completion plus the larger of gap_ns (an IOPS ceiling of
-// nq * 1e9 / gap_ns) and the command's bytes at ps_per_byte (a bandwidth ceiling of nq * 1e12 / ps_per_byte),
-// in arrival order. It shows what the GPU side of xmem sustains under an SSD-like latency, rate and bandwidth;
-// it is not an SSD.
+// arrived, in arrival order per queue. Like an SSD's IOPS and bandwidth limits, service time is shared by all
+// queues: each command takes the larger of gap_ns (an IOPS ceiling of 1e9 / gap_ns) and its bytes at ps_per_byte
+// (a bandwidth ceiling of 1e12 / ps_per_byte) of one device-wide clock, and completes no sooner than its turn ends.
+// It shows what the GPU side of xmem sustains under an SSD-like latency, rate and bandwidth; it is not an SSD.
 #pragma once
 #include <cstring>
 #include <stdexcept>
@@ -15,7 +15,7 @@
 struct emu_queue { const uint4* sq; const volatile uint32_t* sq_db; volatile uint32_t* cq; };
 
 __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint64_t lat_ns, uint64_t gap_ns,
-                         uint64_t ps_per_byte, const volatile int* stop)
+                         uint64_t ps_per_byte, unsigned long long* clock, const volatile int* stop)
 {
     __shared__ unsigned id[xmem::QD];
     __shared__ uint64_t due[xmem::QD];
@@ -53,12 +53,20 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
                 if (lane % 4 == 0)
                     id[(arrived + k) % xmem::QD] = dw0 >> 16;
             }
-            for (unsigned k = 0; k < min(8u, ready - b); k++) {  // every lane keeps `last`
-                const uint64_t bytes = ((__shfl_sync(~0u, dw12, 4 * k) & 0xffff) + 1) * blk;
-                last = max(xmem::now() + lat_ns, last + max(gap_ns, bytes * ps_per_byte / 1000));
-                due[(arrived + k) % xmem::QD] = last;
+            const unsigned m = min(8u, ready - b);
+            uint64_t svc[8], total = 0, t = xmem::now(), turn = 0;  // every lane keeps them, and `last`
+            for (unsigned k = 0; k < m; k++)
+                total += svc[k] = max(gap_ns, ((__shfl_sync(~0u, dw12, 4 * k) & 0xffff) + 1) * blk * ps_per_byte / 1000);
+            if (lane == 0 && total) {  // the clock never lags behind now: an idle SSD starts at once
+                atomicMax(clock, (unsigned long long) t);
+                turn = atomicAdd(clock, (unsigned long long) total);
             }
-            arrived += min(8u, ready - b);
+            turn = __shfl_sync(~0u, turn, 0);
+            for (unsigned k = 0; k < m; k++) {
+                turn += svc[k];
+                last = max(last, max(t + lat_ns, turn)), due[(arrived + k) % xmem::QD] = last;
+            }
+            arrived += m;
         }
         head = tail;
         __syncwarp();
@@ -77,6 +85,7 @@ struct emu_device {
     uint8_t* disk = nullptr;
     emu_queue* eq = nullptr;
     int* stop = nullptr;
+    unsigned long long* clock = nullptr;
     cudaStream_t stream{};
 
     // Page size from XMEM_PAGE (xmem::page_shift).
@@ -90,7 +99,7 @@ struct emu_device {
             cudaHostGetDevicePointer(&c.l2, l2, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
             cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-            cudaMalloc(&disk, pages * page) || cudaMalloc(&stop, 4) ||
+            cudaMalloc(&disk, pages * page) || cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
             throw std::runtime_error("emu_device: CUDA allocation failed");
@@ -120,9 +129,9 @@ struct emu_device {
     // Starts the controller (iops, bytes_per_s: 0 for no ceiling); it runs until stop_controller().
     void start(uint64_t lat_ns, uint64_t iops, uint64_t bytes_per_s = 0)
     {
-        cudaMemset(stop, 0, 4);
-        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? c.nq * 1000000000ull / iops : 0,
-                                          bytes_per_s ? c.nq * 1000000000000ull / bytes_per_s : 0, stop);
+        cudaMemset(stop, 0, 4), cudaMemset(clock, 0, 8);
+        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
+                                          bytes_per_s ? 1000000000000ull / bytes_per_s : 0, clock, stop);
     }
     void stop_controller()
     {
