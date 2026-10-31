@@ -582,14 +582,21 @@ inline cudaError_t counters(const cache& c, unsigned long long out[4])
     return e;
 }
 
-// Page size from XMEM_PAGE (bytes; a power of two from 4 KiB to 64 KiB, default 4 KiB), as a shift.
+// Page size from XMEM_PAGE (bytes; a power of two from 512 B to 64 KiB, default 4 KiB; not below the drive's block),
+// as a shift.
 inline uint32_t page_shift()
 {
     const char* s = getenv("XMEM_PAGE");
     const unsigned long b = s ? strtoul(s, nullptr, 0) : MPS;
-    if (b < MPS || b > PRP_LIST / 8 * MPS || (b & (b - 1)))
-        throw std::runtime_error("xmem: XMEM_PAGE must be a power of two from 4096 to 65536");
+    if (b < 512 || b > PRP_LIST / 8 * MPS || (b & (b - 1)))
+        throw std::runtime_error("xmem: XMEM_PAGE must be a power of two from 512 to 65536");
     return __builtin_ctzl(b);
+}
+
+// 4 KiB pieces of memory that n slots take (pages under 4 KiB share them).
+inline size_t pieces(const cache& c, size_t n)
+{
+    return (n * page_bytes(c) + MPS - 1) / MPS;
 }
 
 // Host RAM the PRP lists need: none up to 8 KiB pages (PRP1 and PRP2 cover them), else PRP_LIST per slot.
@@ -598,18 +605,20 @@ inline size_t prp_list_bytes(const cache& c)
     return c.shift > 13 ? ((c.n1 + c.n2) * (size_t) PRP_LIST + MPS - 1) / MPS * MPS : 0;
 }
 
-// Uploads each slot's PRP1 and PRP2 (n1, n2, shift set). piece: bus address of every 4 KiB piece of every
-// slot, L1 slots first; lists: prp_list_bytes(c) of host RAM for the PRP lists, lists_bus: its pieces' addresses.
+// Uploads each slot's PRP1 and PRP2 (n1, n2, shift set). piece: bus address of every 4 KiB piece of the L1 slots'
+// memory, then of the L2 slots' (pieces(c, n1) and pieces(c, n2)); a page under 4 KiB is one piece's part (PRP1 with
+// an offset). lists: prp_list_bytes(c) of host RAM for the PRP lists, lists_bus: its pieces' addresses.
 inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint64_t* lists, const uint64_t* lists_bus)
 {
-    const size_t n = page_bytes(c) / MPS, slots = c.n1 + c.n2;
+    const size_t page = page_bytes(c), n = page / MPS, slots = c.n1 + c.n2;
     std::vector<uint64_t> v(2 * slots);
     for (size_t s = 0; s < slots; s++) {
-        v[s] = piece[s * n];
+        const size_t at = (s < c.n1 ? s : s - c.n1) * page, k = (s < c.n1 ? 0 : pieces(c, c.n1)) + at / MPS;
+        v[s] = piece[k] + at % MPS;
         if (n == 2)
-            v[slots + s] = piece[s * n + 1];
+            v[slots + s] = piece[k + 1];
         else if (n > 2) {
-            std::copy(&piece[s * n + 1], &piece[s * n + n], lists + s * PRP_LIST / 8);
+            std::copy(&piece[k + 1], &piece[k + n], lists + s * PRP_LIST / 8);
             v[slots + s] = lists_bus[s * PRP_LIST / MPS] + s * PRP_LIST % MPS;
         }
     }

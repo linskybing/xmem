@@ -165,14 +165,17 @@ public:
     soft_device(int fd, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
     {
         c_.shift = xmem::page_shift();
-        const size_t page = xmem::page_bytes(c_), per = page / xmem::MPS;
+        const size_t page = xmem::page_bytes(c_);
         c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nsid = 1, c_.nq = 4;
+        if (!c_.lbas)
+            throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block");
         lists_.resize(xmem::prp_list_bytes(c_) / 8);
-        std::vector<uint64_t> piece((n1 + n2) * per), lists_bus(lists_.size() * 8 / xmem::MPS);
-        for (size_t k = 0; k < n1 * per; k++)
+        const size_t p1 = xmem::pieces(c_, n1), p2 = xmem::pieces(c_, n2);
+        std::vector<uint64_t> piece(p1 + p2), lists_bus(lists_.size() * 8 / xmem::MPS);
+        for (size_t k = 0; k < p1; k++)
             piece[k] = BUS1 + k * xmem::MPS;
-        for (size_t k = 0; k < n2 * per; k++)
-            piece[n1 * per + k] = BUS2 + k * xmem::MPS;
+        for (size_t k = 0; k < p2; k++)
+            piece[p1 + k] = BUS2 + k * xmem::MPS;
         for (size_t k = 0; k < lists_bus.size(); k++)
             lists_bus[k] = BUS3 + k * xmem::MPS;
         uint8_t* l2;

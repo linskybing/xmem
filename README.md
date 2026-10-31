@@ -76,7 +76,7 @@ On the SSD (`fill` overwrites the partition; `xmem::device` refuses a mounted on
 ```sh
 nvcc -O2 -arch=native -Iinclude bench/ssd.cu -lcuda -o ssd
 export XMEM_PART=nvme0n1p3 XMEM_QUEUES=8     # a partition no filesystem uses; reserved_queues >= XMEM_QUEUES
-export XMEM_PAGE=4096                        # page bytes, 4096 to 65536; benches and tests read it too
+export XMEM_PAGE=4096                        # page bytes, 512 to 65536; benches and tests read it too
 sudo -E ./ssd fill 262144 && sudo -E ./ssd check 262144 4096 16384      # 1 GiB
 sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # without and with the host tier
 ```
@@ -97,7 +97,8 @@ machine's details with them (environment: see the script): `sudo -E bench/ssd.sh
 - Addresses are mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), so the IOMMU may stay on; checked on
   the dev VM only without an IOMMU (there they equal the bus addresses).
 - A controller reset deletes the GPU's queues; the GPU sees timeouts.
-- Pages are 4 to 64 KiB (`XMEM_PAGE`; over 8 KiB each slot has a PRP list in host RAM, read by the SSD). With
+- Pages are 512 B to 64 KiB (`XMEM_PAGE`, not below the drive's block; under 4 KiB slots share 4 KiB pieces, over
+  8 KiB each slot has a PRP list in host RAM, read by the SSD). With
   fewer L1 slots than warps that access the cache, warps wait for slots: correct, but far slower.
 - The page table is in VRAM, 9 bytes per page of the array (2.25 GiB for 1 TiB of 4 KiB pages).
 - The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.

@@ -93,7 +93,7 @@ struct emu_device {
     emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false)
     {
         c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid = 1, c.shift = xmem::page_shift();
-        const size_t page = xmem::page_bytes(c), lists_at = n2 * page, per = page / xmem::MPS;
+        const size_t page = xmem::page_bytes(c), lists_at = xmem::pieces(c, n2) * xmem::MPS;
         uint8_t *sq, *l2, *dsq;
         uint32_t *db, *cq;
         if (cudaMalloc(&c.l1, n1 * page) || cudaHostAlloc(&l2, lists_at + xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
@@ -106,11 +106,12 @@ struct emu_device {
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
             throw std::runtime_error("emu_device: CUDA allocation failed");
-        std::vector<uint64_t> piece((n1 + n2) * per), lists_bus(xmem::prp_list_bytes(c) / xmem::MPS);
-        for (size_t k = 0; k < n1 * per; k++)
+        const size_t p1 = xmem::pieces(c, n1), p2 = xmem::pieces(c, n2);
+        std::vector<uint64_t> piece(p1 + p2), lists_bus(xmem::prp_list_bytes(c) / xmem::MPS);
+        for (size_t k = 0; k < p1; k++)
             piece[k] = (uint64_t) (c.l1 + k * xmem::MPS);
-        for (size_t k = 0; k < n2 * per; k++)
-            piece[n1 * per + k] = (uint64_t) (c.l2 + k * xmem::MPS);
+        for (size_t k = 0; k < p2; k++)
+            piece[p1 + k] = (uint64_t) (c.l2 + k * xmem::MPS);
         for (size_t k = 0; k < lists_bus.size(); k++)
             lists_bus[k] = (uint64_t) (c.l2 + lists_at + k * xmem::MPS);
         std::vector<xmem::nvme_queue> hq(nq);

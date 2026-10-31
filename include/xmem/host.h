@@ -50,6 +50,8 @@ public:
         const size_t page = page_bytes(c_);
         if (pages * page > num(sys + "/size") * 512)
             fail(std::string("the array is larger than ") + part);
+        if (page < lba_bytes)
+            fail("XMEM_PAGE is smaller than a logical block of " + std::string(part));
         if (page > num(disk + "/queue/max_hw_sectors_kb") * 1024)
             fail("XMEM_PAGE is larger than the controller's largest transfer");
         if (mounted(part))
@@ -107,7 +109,8 @@ public:
 
         // Host RAM: one submission queue page per queue, then L2, then the PRP lists.
         uint8_t *host, *host_dev;
-        const size_t l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + n2 * page, host_len = lists_at + prp_list_bytes(c_);
+        const size_t l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + pieces(c_, n2) * MPS,
+                     host_len = lists_at + prp_list_bytes(c_);
         ck(cudaHostAlloc(&host, host_len, cudaHostAllocMapped), "host RAM");
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
         std::vector<uint64_t> hbus(host_len / MPS);
@@ -128,13 +131,13 @@ public:
             q[k].sq_db = (uint32_t*) (bar_dev + 0x1000 + 2 * qid * stride);
             q[k].cq_db = (uint32_t*) (bar_dev + 0x1000 + (2 * qid + 1) * stride);
         }
-        const size_t per = page / MPS;  // 4 KiB pieces per page
-        std::vector<uint64_t> piece((n1 + n2) * per);
-        for (size_t k = 0; k < n1 * per; k++) {
+        const size_t p1 = pieces(c_, n1);
+        std::vector<uint64_t> piece(p1 + pieces(c_, n2));
+        for (size_t k = 0; k < p1; k++) {
             const uint64_t off = (64 << 10) + k * MPS;
             piece[k] = vbus[off >> 16] + (off & 0xffff);
         }
-        std::copy(hbus.data() + l2_at / MPS, hbus.data() + lists_at / MPS, piece.data() + n1 * per);
+        std::copy(hbus.data() + l2_at / MPS, hbus.data() + lists_at / MPS, piece.data() + p1);
         ck(set_slots(c_, piece, (uint64_t*) (host + lists_at), hbus.data() + lists_at / MPS), "slot addresses");
         ck(cudaMalloc(&c_.q, c_.nq * sizeof(nvme_queue)), "queues");
         ck(cudaMemcpy(c_.q, q.data(), c_.nq * sizeof(nvme_queue), cudaMemcpyHostToDevice), "queues");
