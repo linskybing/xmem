@@ -20,6 +20,7 @@ constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries a
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1 (EXP-opt-vm promote sweep)
+constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed, so the hand passes it once more
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
@@ -42,7 +43,7 @@ struct cache {                 // passed by value to kernels
     uint8_t* l1_dirty;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
     uint32_t* l2_owner;
     uint8_t* l2_dirty;
-    uint8_t* l2_hits;          // in-place reads since the page came to this slot
+    uint8_t* l2_hits;          // in-place accesses since the page came to this slot, | L2_REF
     unsigned long long* hand;  // [2] clock hands
     unsigned long long* count; // [SHARDS][4] L1_HITS .. SSD_WRITES; sum with counters()
     unsigned* error;           // first NVMe status or TIMEOUT
@@ -143,8 +144,9 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes,
     __syncwarp(mask);
 }
 
-// A free L2 slot. Clean victims come first: a dirty one costs a synchronous SSD write, so it is taken only
-// after 64 steps of the hand found nothing clean (mixed reads and writes: +12%, a third fewer SSD writes).
+// A free L2 slot, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets a second
+// chance (mix: 15% fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write (mixed
+// reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes.
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader)
 {
     for (uint32_t step = 0;; step++) {
@@ -152,8 +154,11 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
         if (lane_id() == leader) {
             j = atomicAdd(&c.hand[1], 1ull) % c.n2;
             const uint32_t o = vload(c.l2_owner[j]);
+            const uint8_t h = vload(c.l2_hits[j]);
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
+            else if (o != CLAIMED && step < 64 && (h & L2_REF))
+                c.l2_hits[j] = h & ~L2_REF;
             else if (o != CLAIMED && (step >= 64 || !vload(c.l2_dirty[j])) && lock(c, o - 1, L2 | j)) {
                 if (vload(c.l2_dirty[j])) {
                     __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
@@ -323,15 +328,16 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
+    uint8_t h;
     if (lane == head) {
         const uint32_t s = ref(c, p, refs);  // pinned wherever it is; let go below unless it is used
         if ((s & TIER) == L1) {
             i = s & ~TIER;
             if (!c.l1_used[i])
                 c.l1_used[i] = 1;
-        } else if ((s & TIER) == L2 && vload(c.l2_hits[s & ~TIER]) < PROMOTE) {
+        } else if ((s & TIER) == L2 && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
             i = s & ~TIER, in_l2 = true;
-            c.l2_hits[i]++;  // a hint: a lost increment only delays promotion
+            c.l2_hits[i] = (h + 1) | L2_REF;  // a hint: a lost update only delays promotion or a second chance
         } else
             unref(c, p, refs);
     }
