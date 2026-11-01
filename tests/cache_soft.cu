@@ -156,6 +156,7 @@ __global__ void past_end(xmem::cache c, unsigned long long* got_page)
     (void) xmem::read<uint64_t>(c, c.pages * words(c));
     xmem::cursor cur(c);
     *got_page = cur.page<uint64_t>((c.pages + 1) * words(c)) != nullptr;
+    (void) cur.read<uint64_t>((c.pages + 1) * words(c));
 }
 
 // Every word of pages 0 .. m-1, which L2 slots 0 .. m-1 hold from the start: ~word if dirty, else the file's word.
@@ -330,10 +331,13 @@ bool faults(size_t page_len)
                     for (unsigned w = 0; w < page.size(); w++)
                         foreign += page[w] != word(p, w) && page[w] != ~word(p, w);
                 }
-                // the dirty pages read again until each is past PROMOTE in-place reads: the page whose write timed
-                // out must not make them wait forever (what they read is not checked: that page may be lost)
-                for (unsigned k = 0; k < xmem::PROMOTE / (words(c) / 32) + 2; k++)
+                // the dirty pages (and the churn's: the write that timed out may be any of them) read again until each
+                // is past PROMOTE in-place reads: the page whose write timed out must not make them wait forever (what
+                // they read is not checked: that page may be lost)
+                for (unsigned k = 0; k < xmem::PROMOTE / (words(c) / 32) + 2; k++) {
                     check<<<64, 256>>>(c, first, dirty, true, wrong + 1);
+                    check<<<64, 256>>>(c, 2600, 4 * dirty, true, wrong + 1);
+                }
                 const auto t1 = std::chrono::steady_clock::now();
                 while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t1) < 2e-9 * xmem::TIMEOUT_NS)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
