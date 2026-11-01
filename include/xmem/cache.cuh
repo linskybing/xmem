@@ -391,7 +391,7 @@ template <class T, bool KEEP = false>
 __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
-    if (!in_range(c, p)) {
+    if (!KEEP && !in_range(c, p)) {  // the cursor checks before it takes: a second check cost P1 3% (EXP-lf-verify)
         slot = CLAIMED;
         return;
     }
@@ -521,8 +521,9 @@ public:
         const uint64_t byte = idx * sizeof(T);
         if (byte >> c_.shift == page_)
             return *(volatile T*) (data_ + (byte & (page_bytes(c_) - 1)));
-        T v;
-        take(idx, v, ELEMENT);
+        T v{};
+        if (in_range(c_, byte >> c_.shift))
+            take(idx, v, ELEMENT);
         return v;
     }
 
