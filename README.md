@@ -27,8 +27,10 @@ I/O errors are never silent: the first failed command's status stays in the cach
 its page marked bad: served as it is until it leaves L1, then dropped, never kept in L2 or written back. A write that
 fails leaves its page dirty in L2 (flush tries it again; eviction passes dirty pages over once there is an error, and
 drops one unwritten only after two turns of the hand find nothing else); without a host tier a failed eviction write
-drops the page. A command with no completion within 10 s marks its queue dead: later commands on it fail at once, and
-the slot it was reading into is never reused (the SSD may still write it); the controller then needs a reset.
+drops the page. A command with no completion within 10 s marks its queue dead: later commands on it fail at once (also
+one written but not yet sent to the SSD), and the slot it was reading into or writing from is never reused (the SSD may
+still access it; a page whose write timed out stays there, dirty); the controller then needs a reset. So does a
+completion naming no command of its queue. An index past the array changes nothing and reports OUT_OF_RANGE.
 
 Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
 while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
