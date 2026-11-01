@@ -330,8 +330,21 @@ bool faults(size_t page_len)
                     for (unsigned w = 0; w < page.size(); w++)
                         foreign += page[w] != word(p, w) && page[w] != ~word(p, w);
                 }
-                printf("faults, late write (%s, %s): error 0x%x, words of other pages in the file %zu\n",
-                       n2 ? "L2" : "no L2", flush ? "flush" : "eviction", e, foreign);
+                // the dirty pages read again until each is past PROMOTE in-place reads: the page whose write timed
+                // out must not make them wait forever (what they read is not checked: that page may be lost)
+                for (unsigned k = 0; k < xmem::PROMOTE / (words(c) / 32) + 2; k++)
+                    check<<<64, 256>>>(c, first, dirty, true, wrong + 1);
+                const auto t1 = std::chrono::steady_clock::now();
+                while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t1) < 2e-9 * xmem::TIMEOUT_NS)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const bool live = cudaStreamQuery(0) == cudaSuccess;
+                printf("faults, late write (%s, %s): error 0x%x, words of other pages in the file %zu, read again %s\n",
+                       n2 ? "L2" : "no L2", flush ? "flush" : "eviction", e, foreign, live ? "ok" : "HUNG");
+                if (!live) {  // its kernel spins: nothing after this can run
+                    printf("CACHE FAILED\n");
+                    fflush(stdout);
+                    _exit(1);
+                }
                 ok = ok && e && !foreign;
             }
         }
