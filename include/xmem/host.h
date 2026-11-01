@@ -168,9 +168,10 @@ public:
         ck(alloc_state(c_, pages), "cache state");
     }
 
-    // Closing /dev/xmem deletes the queues before the memory they use is unpinned.
+    // Closing /dev/xmem deletes the queues before the memory they use is unpinned; kernels still using them end first.
     ~device()
     {
+        cudaDeviceSynchronize();
         close(fd_);
         cudaHostUnregister(bar_);
         munmap(bar_, bar_len_);
