@@ -125,8 +125,10 @@ public:
         uint8_t *host, *host_dev;
         const size_t l2_len = pieces(c_, n2) * MPS, l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + (l2 ? 0 : l2_len),
                      host_len = lists_at + prp_list_bytes(c_);
-        ck(cudaHostAlloc(&host, host_len, cudaHostAllocMapped), "host RAM");
+        ck(cudaHostAlloc(&host, host_len + MPS, cudaHostAllocMapped), "host RAM");
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
+        const size_t skew = -(uintptr_t) host & (MPS - 1);  // CUDA packs small pinned allocations 2 KiB apart
+        host += skew, host_dev += skew;
         const std::vector<uint64_t> hbus = pin_host(host, host_len);
         if (l2 && (uintptr_t) l2 % MPS)
             fail("the L2 memory is not 4 KiB aligned");
