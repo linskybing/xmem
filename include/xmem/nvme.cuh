@@ -61,9 +61,11 @@ __device__ inline void nvme_reap(nvme_queue& q)
     __threadfence();
 }
 
-// Publishes every contiguously written entry; caller holds sq_lock.
+// Publishes every contiguously written entry, none once the queue is dead; caller holds sq_lock.
 __device__ inline void nvme_publish(nvme_queue& q)
 {
+    if (vload(q.dead))  // a waiter that gave up on its unpublished entry decided under sq_lock that it is never sent
+        return;
     unsigned long long t = vload(q.tail);
     while (vload(q.ready[t % QD]) == t + 1)
         t++;
@@ -81,11 +83,12 @@ __device__ inline void nvme_publish(nvme_queue& q)
 __device__ inline unsigned timed_out(nvme_queue& q, unsigned s = TIMEOUT)
 {
     atomicExch(&q.dead, 1);
+    __threadfence();  // seen before a caller holding sq_lock releases it
     return s;
 }
 
 // One command (nblocks in LBA units, at most 65536); returns the NVMe status (0 = success), TIMEOUT (sent, not
-// completed in time) or NOT_SENT (on a queue that timed out before, or that did while this command waited for an id).
+// completed in time) or NOT_SENT (never sent: the queue timed out before, or did before this entry was published).
 __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
                                    uint64_t prp1, uint64_t prp2)
 {
@@ -108,11 +111,14 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
     while ((long long) (vload(q.tail) - pos) <= 0) {
         if (!vload(q.sq_lock) && atomicCAS(&q.sq_lock, 0, 1) == 0) {  // test, then test-and-set
             nvme_publish(q);
+            const bool give_up = (long long) (vload(q.tail) - pos) <= 0 && (vload(q.dead) || now() - t0 > TIMEOUT_NS);
+            if (give_up)
+                timed_out(q);
             atomicExch(&q.sq_lock, 0);
+            if (give_up)
+                return NOT_SENT;
         } else
             __nanosleep(64);
-        if (now() - t0 > TIMEOUT_NS)
-            return timed_out(q);
     }
     while (vload(q.done[id]) != gen + 1) {
         if (!vload(q.cq_lock) && atomicCAS(&q.cq_lock, 0, 1) == 0) {
