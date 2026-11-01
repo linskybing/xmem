@@ -135,6 +135,7 @@ struct emu_device {
             cudaMemcpy(c.q, hq.data(), nq * sizeof(hq[0]), cudaMemcpyHostToDevice) ||
             cudaMemcpy(eq, he.data(), nq * sizeof(he[0]), cudaMemcpyHostToDevice))
             throw std::runtime_error("emu_device: CUDA copy failed");
+        xmem::log_write_ordering();
     }
 
     // Starts the controller (iops, bytes_per_s: 0 for no ceiling); it runs until stop_controller().

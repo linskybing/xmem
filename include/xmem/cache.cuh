@@ -6,6 +6,7 @@
 // host RAM, never from VRAM (an SSD reading VRAM is a peer read that consumer root complexes may not route).
 #pragma once
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -681,6 +682,18 @@ inline cudaError_t counters(const cache& c, unsigned long long out[4])
             out[k] += s[h * 4 + k];
     }
     return e;
+}
+
+// Logs CUDA's GPUDirect RDMA writes ordering of the current GPU: below OWNER (100) a running kernel may see a peer's
+// writes out of order, so a page could be read stale after its completion (xmem does not flush reads yet).
+inline void log_write_ordering()
+{
+    int dev = 0, v = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&v, cudaDevAttrGPUDirectRDMAWritesOrdering, dev);
+    fprintf(stderr, "xmem: GPU %d GPUDirect RDMA writes ordering %d (%s)\n", dev, v,
+            v >= cudaGPUDirectRDMAWritesOrderingOwner ? "in order for this GPU"
+                                                       : "none: peer writes may be seen out of order");
 }
 
 // Page size from XMEM_PAGE (bytes; a power of two from 512 B to 64 KiB, default 4 KiB; not below the drive's block),

@@ -166,6 +166,7 @@ public:
         else
             c_.l2 = host_dev + l2_at;
         ck(alloc_state(c_, pages), "cache state");
+        log_write_ordering();
     }
 
     // Closing /dev/xmem deletes the queues before the memory they use is unpinned; kernels still using them end first.
