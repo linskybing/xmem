@@ -3,7 +3,7 @@
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
-// reach the file and clean ones are not written. Then I/O errors, on a file of their own (see faults).
+// reach the file and clean ones are not written. Then I/O errors and controller faults, on a file of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -11,9 +11,11 @@
 
 #include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <string>
 
+#define XMEM_TIMEOUT_NS 1'000'000'000ull  // faults() times commands out several times
 #include "softnvme.h"
 #include "xmem/cache.cuh"
 
@@ -135,6 +137,27 @@ __global__ void check(xmem::cache c, uint64_t first, uint64_t n, bool flipped, u
     }
 }
 
+// Threads t < n each write L1 slot t to page t on queue 0 and keep the status.
+__global__ void sends(xmem::cache c, unsigned n, unsigned* status)
+{
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n)
+        status[t] = xmem::nvme_io(c.q[0], c.nsid, xmem::NVME_WRITE, t * c.lbas, c.lbas, c.l1_bus[t], c.l1_prp2[t]);
+}
+
+__global__ void one_read(xmem::cache c, unsigned* status)
+{
+    *status = xmem::nvme_io(c.q[0], c.nsid, xmem::NVME_READ, 0, c.lbas, c.l1_bus[0], c.l1_prp2[0]);
+}
+
+// One warp asks for an element of the page just past the array and for the page after it through a cursor.
+__global__ void past_end(xmem::cache c, unsigned long long* got_page)
+{
+    (void) xmem::read<uint64_t>(c, c.pages * words(c));
+    xmem::cursor cur(c);
+    *got_page = cur.page<uint64_t>((c.pages + 1) * words(c)) != nullptr;
+}
+
 // Every word of pages 0 .. m-1, which L2 slots 0 .. m-1 hold from the start: ~word if dirty, else the file's word.
 __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long long* wrong)
 {
@@ -209,7 +232,7 @@ size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool f
 // fail reports the error and keeps the pages dirty in the cache (still read right), so a flush after the faults stop
 // writes them; (2) a page whose read failed is dropped when it leaves L1, not moved to L2 (where it would be served
 // later), so once reads work again it reads right; (3) a controller that stops answering times the warps out (TIMEOUT) instead of hanging them, and I/O on the
-// queues after that fails at once. True if all hold.
+// queues after that fails at once; (4)-(7) controller faults and a bad index, below. True if all hold.
 bool faults(size_t page_len)
 {
     const uint64_t pages = 4096;
@@ -278,6 +301,98 @@ bool faults(size_t page_len)
         const double next = seconds(t0);
         printf("faults, no answer: error 0x%x after %.1f s, the next reads returned in %.2f s\n", e, first, next);
         ok = ok && e == xmem::TIMEOUT && first >= xmem::TIMEOUT_NS * 1e-9 && next < 1;
+    }
+    // (4) late writes: the controller takes the first write and runs it only after its waiter timed out, reading the
+    // source then, while other pages are written through the slots (so L2 stays full of dirty pages, which the hand drops
+    // once there is an error); from an eviction and from a flush, with and without L2. No word of the dirty pages may end
+    // up in the file as another page's.
+    const double hold = 1.5e-9 * xmem::TIMEOUT_NS;
+    for (uint32_t n2 : {0u, 256u})
+        for (bool flush : {false, true}) {
+            const uint64_t first = 200 + (n2 ? 640 : 0) + (flush ? 320 : 0), dirty = 64 + n2;
+            {
+                soft_device d(fd, page_len, 64, n2, pages);
+                const xmem::cache& c = d.get();
+                flip<<<64, 256>>>(c, first, dirty);  // L1 and L2 full of dirty pages
+                CK(cudaDeviceSynchronize() == cudaSuccess);
+                d.controller().late_ns = (uint64_t) (hold * 1e9);
+                d.controller().late = 1;
+                if (flush)
+                    xmem::flush(c, 0);
+                for (auto t0 = std::chrono::steady_clock::now(); seconds(t0) < 1.5 * hold;) {  // until the late write ran
+                    flip<<<64, 256>>>(c, 2600, 4 * dirty);
+                    CK(cudaDeviceSynchronize() == cudaSuccess);
+                }
+                const unsigned e = xmem::error(c);
+                size_t foreign = 0;
+                for (uint64_t p = first; p < first + dirty; p++) {
+                    CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+                    for (unsigned w = 0; w < page.size(); w++)
+                        foreign += page[w] != word(p, w) && page[w] != ~word(p, w);
+                }
+                printf("faults, late write (%s, %s): error 0x%x, words of other pages in the file %zu\n",
+                       n2 ? "L2" : "no L2", flush ? "flush" : "eviction", e, foreign);
+                ok = ok && e && !foreign;
+            }
+        }
+    // (5) an entry left unpublished behind a hole: the first write is held, so its id stays busy and the command after
+    // the 63rd waits for it unwritten; the 32 after that are written but never published. Their waiters return
+    // NOT_SENT (never sent), not TIMEOUT, and the queue's tail never passes the hole.
+    {
+        soft_device d(fd, page_len, 128, 0, pages);
+        const xmem::cache& c = d.get();
+        unsigned* status;
+        CK(cudaMallocManaged(&status, 96 * sizeof(unsigned)) == cudaSuccess);
+        d.controller().late_ns = (uint64_t) (hold * 1e9);
+        d.controller().late = 1;
+        sends<<<3, 32>>>(c, 96, status);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        xmem::nvme_queue q;
+        CK(cudaMemcpy(&q, c.q, sizeof(q), cudaMemcpyDeviceToHost) == cudaSuccess);
+        unsigned done = 0, timeouts = 0, unsent = 0;
+        for (unsigned t = 0; t < 96; t++)
+            done += !status[t], timeouts += status[t] == xmem::TIMEOUT, unsent += status[t] == xmem::NOT_SENT;
+        printf("faults, unpublished entries: %u done, %u timed out, %u not sent, tail %llu\n", done, timeouts, unsent, q.tail);
+        ok = ok && done == 62 && timeouts == 1 && unsent == 33 && q.tail == 63;
+        std::this_thread::sleep_for(std::chrono::duration<double>(hold));  // the late write runs before the controller goes
+        cudaFree(status);
+    }
+    // (6) a completion naming a CID past the queue's ids: nothing outside the queue's ids may change, and the queue is
+    // dead (its controller cannot be trusted).
+    {
+        soft_device d(fd, page_len, 64, 0, pages);
+        const xmem::cache& c = d.get();
+        unsigned* status;
+        CK(cudaMallocManaged(&status, sizeof(unsigned)) == cudaSuccess);
+        d.controller().bad_cid = true;
+        one_read<<<1, 1>>>(c, status);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        xmem::nvme_queue q;
+        CK(cudaMemcpy(&q, c.q, sizeof(q), cudaMemcpyDeviceToHost) == cudaSuccess);
+        unsigned changed = 0;
+        for (unsigned id = 0; id < xmem::IDS; id++)
+            changed += q.status[id] != 0 || q.done[id] != 0;
+        printf("faults, bad CID: status 0x%x, queue dead %d, words of other ids changed %u\n", *status, q.dead, changed);
+        ok = ok && *status == xmem::TIMEOUT && q.dead && !changed;
+        cudaFree(status);
+    }
+    // (7) an index past the array: OUT_OF_RANGE, nothing written past the page table (where[pages] and where[pages + 1]
+    // would be freq[0, 16)), and cursor::page returns nullptr.
+    {
+        soft_device d(fd, page_len, 64, 256, pages);
+        const xmem::cache& c = d.get();
+        wrong[0] = 0;
+        past_end<<<1, 32>>>(c, wrong);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        uint8_t freq[16];
+        CK(cudaMemcpy(freq, c.freq, sizeof(freq), cudaMemcpyDeviceToHost) == cudaSuccess);
+        unsigned touched = 0;
+        for (uint8_t f : freq)
+            touched += f != 0;
+        const unsigned e = xmem::error(c);
+        printf("faults, past the array: error 0x%x, bytes past the page table changed %u, page() gave a page %llu\n", e,
+               touched, wrong[0]);
+        ok = ok && e == xmem::OUT_OF_RANGE && !touched && !wrong[0];
     }
     cudaFree(wrong);
     close(fd);

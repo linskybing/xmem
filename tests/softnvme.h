@@ -2,7 +2,8 @@
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
 // serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync,
 // writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
-// Tests can make it fail reads or writes (DATA_ERROR) or stop answering.
+// Tests can make it fail reads or writes (DATA_ERROR), stop answering, run writes late (fetched, held past the GPU's
+// timeout, then run with the source as it is then: a controller slow but alive) or send a completion with a bad CID.
 // Programs must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
 // another runs stalls the CUDA calls this thread needs to finish the running one.
 #pragma once
@@ -44,6 +45,9 @@ public:
     }
 
     std::atomic<bool> fail_reads{false}, fail_writes{false}, stalled{false};  // faults for tests
+    std::atomic<unsigned> late{0};       // writes still to hold for late_ns before running them
+    std::atomic<uint64_t> late_ns{0};
+    std::atomic<bool> bad_cid{false};    // the next completion names CID IDS (past the last valid one) instead of its own
 
 private:
     enum : unsigned { OK = 0, INVALID_FIELD = 0x2, DATA_ERROR = 0x4 };
@@ -100,31 +104,52 @@ private:
         return OK;
     }
 
+    // Posts one completion on queue qid.
+    void complete(unsigned qid, unsigned id, unsigned status)
+    {
+        queue& q = queues_[qid];
+        if (bad_cid.exchange(false))
+            id = xmem::IDS;
+        const unsigned phase = (q.cq_tail / xmem::QD & 1) ^ 1;
+        const uint32_t c[4] = {0, 0, q.head | (qid + 1) << 16, id | phase << 16 | status << 17};
+        cuMemcpyHtoDAsync(q.cq + q.cq_tail++ % xmem::QD * 16, c, sizeof(c), stream_);
+    }
+
     void run()
     {
         cuCtxSetCurrent(ctx_);
         std::mt19937 rng(1);
         std::vector<std::pair<unsigned, unsigned>> batch;  // id, status
+        struct held { unsigned qid; uint32_t e[16]; std::chrono::steady_clock::time_point due; };
+        std::vector<held> holding;
         while (!stop_)
             for (size_t qid = 0; qid < queues_.size(); qid++) {
                 if (stalled) {  // takes nothing, completes nothing
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     continue;
                 }
+                for (auto h = holding.begin(); h != holding.end();)
+                    if (std::chrono::steady_clock::now() >= h->due) {
+                        complete(h->qid, h->e[0] >> 16, exec(h->e));
+                        h = holding.erase(h);
+                    } else
+                        h++;
                 queue& q = queues_[qid];
                 batch.clear();
                 const unsigned tail = *q.sq_db % xmem::QD;
                 std::atomic_thread_fence(std::memory_order_acquire);  // entries are read after the doorbell
                 for (; q.head != tail; q.head = (q.head + 1) % xmem::QD) {
                     const uint32_t* e = q.sq + q.head * 16;
-                    batch.emplace_back(e[0] >> 16, exec(e));
+                    if ((e[0] & 0xff) == xmem::NVME_WRITE && late) {
+                        late--;
+                        holding.push_back({(unsigned) qid, {}, std::chrono::steady_clock::now() + std::chrono::nanoseconds(late_ns)});
+                        memcpy(holding.back().e, e, 64);
+                    } else
+                        batch.emplace_back(e[0] >> 16, exec(e));
                 }
                 std::shuffle(batch.begin(), batch.end(), rng);
-                for (auto [id, status] : batch) {
-                    const unsigned phase = (q.cq_tail / xmem::QD & 1) ^ 1;
-                    const uint32_t c[4] = {0, 0, q.head | (unsigned) (qid + 1) << 16, id | phase << 16 | status << 17};
-                    cuMemcpyHtoDAsync(q.cq + q.cq_tail++ % xmem::QD * 16, c, sizeof(c), stream_);
-                }
+                for (auto [id, status] : batch)
+                    complete(qid, id, status);
                 cuStreamSynchronize(stream_);
             }
     }
