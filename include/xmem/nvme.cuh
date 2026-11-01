@@ -113,16 +113,17 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
     __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
+        bool give_up = false;
         if (!vload(q.sq_lock) && atomicCAS(&q.sq_lock, 0, 1) == 0) {  // test, then test-and-set
             nvme_publish(q);
-            const bool give_up = (long long) (vload(q.tail) - pos) <= 0 && (vload(q.dead) || now() - t0 > TIMEOUT_NS);
+            give_up = (long long) (vload(q.tail) - pos) <= 0 && (vload(q.dead) || now() - t0 > TIMEOUT_NS);
             if (give_up)
                 timed_out(q);
             atomicExch(&q.sq_lock, 0);
-            if (give_up)
-                return NOT_SENT;
         } else
             __nanosleep(64);
+        if (give_up)  // returning from inside the branch made BFS's warps hang (codegen: EXP-lf-verify)
+            return NOT_SENT;
     }
     while (vload(q.done[id]) != gen + 1) {
         if (!vload(q.cq_lock) && atomicCAS(&q.cq_lock, 0, 1) == 0) {
