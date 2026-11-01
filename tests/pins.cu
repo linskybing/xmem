@@ -47,7 +47,8 @@ int main(int argc, char** argv)
 
     CUdevice dev;
     CUcontext ctx;
-    CK(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&dev, 0) == CUDA_SUCCESS && cuCtxCreate(&ctx, 0, dev) == CUDA_SUCCESS);
+    CK(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&dev, 0) == CUDA_SUCCESS && cuDevicePrimaryCtxRetain(&ctx, dev) == CUDA_SUCCESS &&
+       cuCtxSetCurrent(ctx) == CUDA_SUCCESS);
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
