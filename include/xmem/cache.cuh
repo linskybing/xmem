@@ -96,6 +96,15 @@ __device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint64_
 
 constexpr unsigned long long REF = 1ull << 32, LOC = 0xffffffffull;
 
+// False for a page past the array (where[] ends there), with OUT_OF_RANGE in c.error.
+__device__ inline bool in_range(const cache& c, uint64_t p)
+{
+    if (p < c.pages)
+        return true;
+    atomicCAS(c.error, 0, OUT_OF_RANGE);
+    return false;
+}
+
 // n references on page p, wherever it is; returns its location. A page with references is not moved, so its
 // data is read after this (read before, a slot recycled away from p and back would pass with stale data).
 __device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1)
@@ -355,8 +364,8 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
         v = landed((T) *x);
 }
 
-// Element idx of an array of scalar T; any subset of a warp may call. Hits are looked up by all lanes at
-// once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
+// Element idx of an array of scalar T (past the array: nothing done, OUT_OF_RANGE); any subset of a warp may call.
+// Hits are looked up by all lanes at once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
 // once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one reference on its
 // page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in one atomic;
 // each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are dropped
@@ -370,6 +379,10 @@ template <class T, bool KEEP = false>
 __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
+    if (!in_range(c, p)) {
+        slot = CLAIMED;
+        return;
+    }
     const unsigned mask = __activemask(), lane = lane_id();
     const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
     // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
@@ -502,12 +515,14 @@ public:
     }
 
     // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it
-    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element. No kernel may write the
-    // page meanwhile.
+    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element (nullptr past the array).
+    // No kernel may write the page meanwhile.
     template <class T> __device__ const T* page(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
         uint8_t v;
+        if (!in_range(c_, byte >> c_.shift))
+            return nullptr;
         while (byte >> c_.shift != page_)
             take(byte, v, WHOLE);  // retried while L1 has no slot to give
         return (const T*) data_;
@@ -521,6 +536,8 @@ public:
         if (p == page_)
             return (const T*) data_;
         release();
+        if (!in_range(c_, p))
+            return nullptr;
         const unsigned mask = __activemask(), g = __match_any_sync(mask, p), head = __ffs(g) - 1;
         uint32_t s = 0;
         if (lane_id() == head) {
@@ -542,10 +559,13 @@ public:
 
     // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
     // stores before the cursor moves on (appends, output pages): one not cached is not read from the SSD first.
+    // nullptr past the array.
     template <class T> __device__ T* fill(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
         uint8_t v = 0;
+        if (!in_range(c_, byte >> c_.shift))
+            return nullptr;
         do
             take(byte, v, OVERWRITE);
         while (byte >> c_.shift != page_);
