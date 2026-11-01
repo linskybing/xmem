@@ -8,7 +8,8 @@ namespace xmem {
 
 constexpr unsigned QD = 64;        // entries per queue: one 4 KiB SQ page
 constexpr unsigned IDS = QD - 1;   // command ids; QD - 1 in flight keeps the ring from filling
-constexpr unsigned TIMEOUT = ~0u;
+constexpr unsigned TIMEOUT = ~0u;  // status: no completion in time; the SSD may still run the command
+constexpr unsigned NOT_SENT = ~1u; // status: the queue timed out before, so the command was not sent
 constexpr uint64_t TIMEOUT_NS = 10'000'000'000ull;
 enum : uint8_t { NVME_FLUSH = 0x00, NVME_WRITE = 0x01, NVME_READ = 0x02 };
 
@@ -25,6 +26,7 @@ struct nvme_queue {                // in VRAM; zero everything but the pointers
     unsigned done[IDS];            // completions per id: generation + 1 once done
     unsigned status[IDS];
     unsigned free[IDS];            // generation allowed to use the id next
+    int dead;                      // set by a timeout: later commands fail at once (see timed_out)
 };
 
 template <class T> __device__ inline T vload(const T& x) { return *(const volatile T*) &x; }
@@ -70,16 +72,28 @@ __device__ inline void nvme_publish(nvme_queue& q)
     __threadfence();
 }
 
-// One command (nblocks in LBA units, at most 65536); returns the NVMe status (0 = success) or TIMEOUT.
+// The queue after a timeout: a command it timed out may still run (the SSD reading or writing its buffer), and its id
+// and ring slot are never freed, so nothing else is sent on it (a reset of the controller would be needed). s: what
+// the caller returns.
+__device__ inline unsigned timed_out(nvme_queue& q, unsigned s = TIMEOUT)
+{
+    atomicExch(&q.dead, 1);
+    return s;
+}
+
+// One command (nblocks in LBA units, at most 65536); returns the NVMe status (0 = success), TIMEOUT (sent, not
+// completed in time) or NOT_SENT (on a queue that timed out before, or that did while this command waited for an id).
 __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
                                    uint64_t prp1, uint64_t prp2)
 {
+    if (vload(q.dead))
+        return NOT_SENT;
     const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
     while (vload(q.free[id]) != gen)  // the id's previous command has been consumed
-        if (now() - t0 > TIMEOUT_NS)
-            return TIMEOUT;
+        if (now() - t0 > TIMEOUT_NS || vload(q.dead))
+            return timed_out(q, NOT_SENT);  // its ring entry is never written: nothing after it is published
 
     uint4* e = q.sq + pos % QD * 4;
     e[0] = make_uint4(op | id << 16, nsid, 0, 0);
@@ -95,7 +109,7 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
         } else
             __nanosleep(64);
         if (now() - t0 > TIMEOUT_NS)
-            return TIMEOUT;
+            return timed_out(q);
     }
     while (vload(q.done[id]) != gen + 1) {
         if (!vload(q.cq_lock) && atomicCAS(&q.cq_lock, 0, 1) == 0) {
@@ -104,7 +118,7 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
         } else
             __nanosleep(128);
         if (now() - t0 > TIMEOUT_NS)
-            return TIMEOUT;
+            return timed_out(q);
     }
     const unsigned s = vload(q.status[id]);
     __threadfence();

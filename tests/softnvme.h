@@ -2,6 +2,7 @@
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
 // serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync,
 // writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
+// Tests can make it fail reads or writes (DATA_ERROR) or stop answering.
 // Programs must load kernels eagerly (CUDA_MODULE_LOADING=EAGER): lazily loading a kernel launched while
 // another runs stalls the CUDA calls this thread needs to finish the running one.
 #pragma once
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -40,6 +42,8 @@ public:
         thread_.join();
         cuStreamDestroy(stream_);
     }
+
+    std::atomic<bool> fail_reads{false}, fail_writes{false}, stalled{false};  // faults for tests
 
 private:
     enum : unsigned { OK = 0, INVALID_FIELD = 0x2, DATA_ERROR = 0x4 };
@@ -80,6 +84,8 @@ private:
         const size_t more = (len - first + 4095) / 4096;  // pieces after the first
         if ((op != xmem::NVME_READ && op != xmem::NVME_WRITE) || (more > 1 && (prp2 % 8 || prp2 % 4096 + more * 8 > 4096)))
             return INVALID_FIELD;  // a list that would need chaining is not supported
+        if (op == xmem::NVME_READ ? fail_reads : fail_writes)
+            return DATA_ERROR;
         prp_.assign(1 + more, prp2);
         prp_[0] = prp1;
         if (more > 1 && !copy(prp2, (uint8_t*) &prp_[1], more * 8, false))
@@ -101,6 +107,10 @@ private:
         std::vector<std::pair<unsigned, unsigned>> batch;  // id, status
         while (!stop_)
             for (size_t qid = 0; qid < queues_.size(); qid++) {
+                if (stalled) {  // takes nothing, completes nothing
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
                 queue& q = queues_[qid];
                 batch.clear();
                 const unsigned tail = *q.sq_db % xmem::QD;
@@ -191,6 +201,7 @@ public:
     }
 
     const xmem::cache& get() const { return c_; }
+    soft_nvme& controller() { return *ctrl_; }
 
 private:
     // Made-up bus addresses of L1, L2 and the PRP lists.

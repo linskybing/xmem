@@ -3,12 +3,13 @@
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
-// reach the file and clean ones are not written.
+// reach the file and clean ones are not written. Then I/O errors, on a file of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -117,6 +118,23 @@ __global__ void writes(xmem::cache c, unsigned writers)
         xmem::write<uint64_t>(c, (uint64_t) p * words(c) + p % words(c), ~word(p, p % words(c)));
 }
 
+// Pages [first, first + n) through the cache: every word set to ~word (flipped) or checked against ~word or word.
+__global__ void flip(xmem::cache c, uint64_t first, uint64_t n)
+{
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += gridDim.x * blockDim.x) {
+        const uint64_t p = first + i / words(c);
+        xmem::write<uint64_t>(c, p * words(c) + i % words(c), ~word(p, i % words(c)));
+    }
+}
+__global__ void check(xmem::cache c, uint64_t first, uint64_t n, bool flipped, unsigned long long* wrong)
+{
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += gridDim.x * blockDim.x) {
+        const uint64_t p = first + i / words(c), w = word(p, i % words(c));
+        if (xmem::read<uint64_t>(c, p * words(c) + i % words(c)) != (flipped ? ~w : w))
+            atomicAdd(wrong, 1);
+    }
+}
+
 // Every word of pages 0 .. m-1, which L2 slots 0 .. m-1 hold from the start: ~word if dirty, else the file's word.
 __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long long* wrong)
 {
@@ -174,6 +192,98 @@ bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
     return ok;
 }
 
+// Words of pages [first, first + n) in the file that are not ~word (flipped) or word.
+size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool flipped)
+{
+    std::vector<uint64_t> page(page_len / 8);
+    size_t bad = 0;
+    for (uint64_t p = first; p < first + n; p++) {
+        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+        for (unsigned w = 0; w < page.size(); w++)
+            bad += page[w] != (flipped ? ~word(p, w) : word(p, w));
+    }
+    return bad;
+}
+
+// I/O errors from the soft controller, with L1 64 and L2 256 slots over a file of 4096 pages: (1) a flush whose writes
+// fail reports the error and keeps the pages dirty in the cache (still read right), so a flush after the faults stop
+// writes them; (2) a page whose read failed is dropped when it leaves L1, not moved to L2 (where it would be served
+// later), so once reads work again it reads right; (3) a controller that stops answering times the warps out (TIMEOUT) instead of hanging them, and I/O on the
+// queues after that fails at once. True if all hold.
+bool faults(size_t page_len)
+{
+    const uint64_t pages = 4096;
+    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-faults-XXXXXX";
+    const int fd = mkstemp(path.data());
+    CK(fd >= 0);
+    unlink(path.c_str());
+    std::vector<uint64_t> page(page_len / 8);
+    for (uint64_t p = 0; p < pages; p++) {
+        for (unsigned w = 0; w < page.size(); w++)
+            page[w] = word(p, w);
+        CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+    }
+    unsigned long long* wrong;
+    CK(cudaMallocManaged(&wrong, 16) == cudaSuccess);
+    auto seconds = [](auto t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    bool ok = true;
+    {
+        soft_device d(fd, page_len, 64, 256, pages);
+        const xmem::cache& c = d.get();
+        flip<<<64, 256>>>(c, 0, 200);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        d.controller().fail_writes = true;
+        xmem::flush(c, 0);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const unsigned e = xmem::error(c);
+        wrong[0] = 0;
+        check<<<64, 256>>>(c, 0, 200, true, wrong);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const size_t written = wrong_in_file(fd, page_len, 0, 200, false);  // words that changed while writes failed
+        d.controller().fail_writes = false;
+        xmem::flush(c, 0);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const size_t left = wrong_in_file(fd, page_len, 0, 200, true);
+        printf("faults, writes: error 0x%x, wrong reads after the failed flush %llu, words written by it %zu, "
+               "words not written by the next flush %zu\n", e, wrong[0], written, left);
+        ok = ok && e == 0x4 && !wrong[0] && !written && !left;
+    }
+    {
+        soft_device d(fd, page_len, 64, 256, pages);
+        const xmem::cache& c = d.get();
+        d.controller().fail_reads = true;
+        check<<<64, 256>>>(c, 1000, 32, false, wrong + 1);  // what it reads is not checked
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const unsigned e = xmem::error(c);
+        d.controller().fail_reads = false;
+        wrong[0] = 0;
+        check<<<64, 256>>>(c, 2000, 128, false, wrong);  // more pages than L1, fewer than L2: the failed ones leave L1
+        check<<<64, 256>>>(c, 1000, 32, false, wrong);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        printf("faults, reads: error 0x%x, wrong reads once they work again %llu\n", e, wrong[0]);
+        ok = ok && e == 0x4 && !wrong[0];
+    }
+    {
+        soft_device d(fd, page_len, 256, 256, pages);
+        const xmem::cache& c = d.get();
+        d.controller().stalled = true;  // and left so: the commands it took are never answered
+        auto t0 = std::chrono::steady_clock::now();
+        check<<<64, 256>>>(c, 3000, 64, false, wrong + 1);  // 512 warps: every queue times out
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const double first = seconds(t0);
+        const unsigned e = xmem::error(c);
+        t0 = std::chrono::steady_clock::now();
+        check<<<64, 256>>>(c, 3100, 64, false, wrong + 1);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        const double next = seconds(t0);
+        printf("faults, no answer: error 0x%x after %.1f s, the next reads returned in %.2f s\n", e, first, next);
+        ok = ok && e == xmem::TIMEOUT && first >= xmem::TIMEOUT_NS * 1e-9 && next < 1;
+    }
+    cudaFree(wrong);
+    close(fd);
+    return ok;
+}
+
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
@@ -227,7 +337,7 @@ int main(int argc, char** argv)
     printf("wrong reads before/after writes %llu/%llu, wrong words in the file %zu, NVMe error 0x%x\n", wrong[0],
            wrong[1], file_wrong, err);
     const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
-                    (!n2 || warm_start(page_len, n1, n2));
+                    (!n2 || warm_start(page_len, n1, n2)) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }

@@ -22,6 +22,8 @@ constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so h
 constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1 (EXP-opt-vm promote sweep)
 constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed, so the hand passes it once more
 constexpr uint8_t FREQ_MAX = 15;  // freq saturates here
+constexpr uint8_t BAD = 2;        // l1_dirty: the page's SSD read failed: never written back or kept in L2
+constexpr unsigned OUT_OF_RANGE = 0x80;  // io() status for a page past the array (NVMe "LBA Out of Range")
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
@@ -49,7 +51,7 @@ struct cache {                 // passed by value to kernels
     uint8_t* l2_hits;          // in-place accesses since the page came to this slot, | L2_REF
     unsigned long long* hand;  // [2] clock hands
     unsigned long long* count; // [SHARDS][4] L1_HITS .. SSD_WRITES; sum with counters()
-    unsigned* error;           // first NVMe status or TIMEOUT
+    unsigned* error;           // the first failed I/O's status (xmem::error)
 };
 
 __device__ inline unsigned lane_id()
@@ -82,12 +84,14 @@ __device__ inline nvme_queue& queue(const cache& c)
 
 __host__ __device__ inline size_t page_bytes(const cache& c) { return size_t(1) << c.shift; }
 
-__device__ inline void io(const cache& c, uint8_t op, uint64_t page, uint64_t bus, uint64_t prp2)
+// One NVMe command for page; returns its status (0: done). The first failure stays in c.error (see xmem::error).
+__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint64_t bus, uint64_t prp2)
 {
     const unsigned s = page < c.pages ? nvme_io(queue(c), c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, prp2)
-                                      : ~0u;
+                                      : OUT_OF_RANGE;
     if (s)
         atomicCAS(c.error, 0, s);
+    return s;
 }
 
 constexpr unsigned long long REF = 1ull << 32, LOC = 0xffffffffull;
@@ -161,7 +165,9 @@ __device__ inline void seen(const cache& c, uint64_t p)
 // (mixed reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes. The hand halves the
 // freq of each page it passes; a clean q (admit) less frequent than the first page the hand meets is not admitted:
 // returns CLAIMED (frequency admission as in TinyLFU; mix: 19% fewer SSD reads in simulation, none if q is compared
-// with the page actually evicted, which is the least used one).
+// with the page actually evicted, which is the least used one). A dirty page whose write fails stays in its slot,
+// dirty, and the hand moves on; once the cache has an error, dirty pages are passed over (their writes would fail
+// too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports.
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     for (uint32_t step = 0;; step++) {
@@ -170,6 +176,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             j = atomicAdd(&c.hand[1], 1ull) % c.n2;
             const uint32_t o = vload(c.l2_owner[j]);
             const uint8_t h = vload(c.l2_hits[j]), f = o && o != CLAIMED ? vload(c.freq[o - 1]) : 0;
+            const bool dirty = o && o != CLAIMED && vload(c.l2_dirty[j]), failed = vload(*c.error);
             if (f)
                 c.freq[o - 1] = f >> 1;
             if (o == 0)
@@ -178,15 +185,21 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                 got = 2;  // q is less frequent than the page at the hand: not admitted, nothing evicted
             else if (o != CLAIMED && step < 64 && (h & L2_REF))
                 c.l2_hits[j] = h & ~L2_REF;
-            else if (o != CLAIMED && (step >= 64 || !vload(c.l2_dirty[j])) && lock(c, o - 1, L2 | j)) {
-                if (vload(c.l2_dirty[j])) {
+            else if (o != CLAIMED && (step >= 64 || !dirty) && (!dirty || !failed || step >= 2 * c.n2 + 64) &&
+                     lock(c, o - 1, L2 | j)) {
+                unsigned s = 0;
+                if (dirty && !failed) {
                     __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
-                    io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
-                    count(c, SSD_WRITES);
+                    if (!(s = io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j])))
+                        count(c, SSD_WRITES);
                 }
-                c.l2_owner[j] = CLAIMED;
-                publish(c, o - 1, SSD);
-                got = 1;
+                if (s)
+                    publish(c, o - 1, L2 | j);  // not written: it stays, dirty
+                else {
+                    c.l2_owner[j] = CLAIMED;
+                    publish(c, o - 1, SSD);
+                    got = 1;
+                }
             }
         }
         if ((got = __shfl_sync(mask, got, leader)))
@@ -196,13 +209,15 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
 
 // Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier or when L2 does not
 // admit it (clean: its data is there). A shadow (the L2 slot q was promoted from; no one else can take it while q is
-// not there) is reused: written back only if q is dirty.
+// not there) is reused: written back only if q is dirty. A page whose read failed (BAD) is dropped; without a host
+// tier, so is a dirty page whose write fails (c.error reports it: there is nowhere else to keep it).
 __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
-    if (c.n2) {
+    const uint8_t d = vload(c.l1_dirty[i]);
+    const bool dirty = d == 1;
+    if (c.n2 && d != BAD) {
         const uint32_t shadow = vload(c.l1_shadow[i]);
-        const bool dirty = vload(c.l1_dirty[i]);
         const uint32_t j = shadow ? shadow - 1 : l2_victim(c, mask, leader, q, !dirty);
         if (j != CLAIMED) {
             if (dirty || !shadow)
@@ -216,10 +231,8 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
                 c.l1_shadow[i] = 0;
             }
         }
-    } else if (lane_id() == leader && vload(c.l1_dirty[i])) {
-        io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i]);
+    } else if (lane_id() == leader && dirty && !io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i]))
         count(c, SSD_WRITES);
-    }
     if (lane_id() == leader) {
         c.l1_dirty[i] = 0;
         publish(c, q, to);
@@ -327,7 +340,8 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
     volatile T* x = (volatile T*) ((l2 ? c.l2 : c.l1) + ((size_t) i << c.shift) + (byte & (page_bytes(c) - 1)));
     if (store) {
         *x = v;
-        (l2 ? c.l2_dirty : c.l1_dirty)[i] = 1;
+        if (l2 || vload(c.l1_dirty[i]) != BAD)  // the rest of a page that was not read is not data to write back
+            (l2 ? c.l2_dirty : c.l1_dirty)[i] = 1;
         __threadfence();  // the data before the reference goes: an evictor copies it next
     } else
         v = landed((T) *x);
@@ -405,12 +419,19 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 reads |= 1u << h;
         }
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
+            unsigned s = 0;
             if (use != OVERWRITE) {
-                io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
+                s = io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
+                for (int r = 0; s && s < NOT_SENT && r < 2; r++)  // an error the SSD answered may pass on a retry
+                    s = io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
                 count(c, SSD_READS);
             }
             seen(c, p);
-            install(c, i, p, refs, c.n2);  // without a host tier a page read once goes first (mix: 6% fewer SSD reads)
+            if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
+                c.l1_dirty[i] = BAD;
+            // without a host tier a page read once goes first (mix: 6% fewer SSD reads); after a timeout the SSD may
+            // still write slot i, so one more reference keeps it from being given to another page
+            install(c, i, p, refs + (s == TIMEOUT), c.n2);
         }
         const uint32_t s = __shfl_sync(mask, i, head);
         if (reads >> head & 1)
@@ -550,7 +571,8 @@ private:
     const uint8_t* data_ = nullptr;  // the page, in L1 or L2
 };
 
-// Dirty L1 pages move to L2 (or straight to the SSD without a host tier); one warp per slot.
+// Dirty L1 pages move to L2; without a host tier they are written to the SSD and stay in L1, clean (dirty if the
+// write failed). One warp per slot.
 __global__ void flush_l1(cache c)
 {
     const unsigned warps = gridDim.x * blockDim.x / 32;
@@ -559,24 +581,34 @@ __global__ void flush_l1(cache c)
         uint32_t got = 0;
         if (lane_id() == 0 && o && o != CLAIMED && vload(c.l1_dirty[i]) && lock(c, o - 1, L1 | i))
             got = 1, c.l1_owner[i] = CLAIMED;
-        if (__shfl_sync(~0u, got, 0)) {
+        if (!__shfl_sync(~0u, got, 0))
+            continue;
+        if (c.n2 || vload(c.l1_dirty[i]) == BAD) {
             evict_l1(c, i, o - 1, ~0u, 0);
             if (lane_id() == 0)
                 atomicExch(&c.l1_owner[i], 0u);
+        } else if (lane_id() == 0) {
+            if (!io(c, NVME_WRITE, o - 1, c.l1_bus[i], c.l1_prp2[i])) {
+                count(c, SSD_WRITES);
+                c.l1_dirty[i] = 0;
+            }
+            c.l1_owner[i] = o;
+            publish(c, o - 1, L1 | i);
         }
     }
 }
 
-// Dirty L2 pages are written to the SSD and stay in L2, clean.
+// Dirty L2 pages are written to the SSD and stay in L2, clean (dirty if the write failed).
 __global__ void flush_l2(cache c)
 {
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < c.n2; j += gridDim.x * blockDim.x) {
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && vload(c.l2_dirty[j]) && lock(c, o - 1, L2 | j)) {
             __threadfence_system();  // see l2_victim
-            io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
-            count(c, SSD_WRITES);
-            c.l2_dirty[j] = 0;
+            if (!io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j])) {  // failed: it stays dirty for a later flush
+                count(c, SSD_WRITES);
+                c.l2_dirty[j] = 0;
+            }
             publish(c, o - 1, L2 | j);
         }
     }
@@ -596,6 +628,15 @@ inline void flush(const cache& c, cudaStream_t s)
     if (c.n2)
         flush_l2<<<(c.n2 + 255) / 256, 256, 0, s>>>(c);
     flush_ssd<<<1, 1, 0, s>>>(c);
+}
+
+// The first failed I/O's status since the cache was made: 0 none, TIMEOUT, NOT_SENT, OUT_OF_RANGE, else the NVMe
+// status (TIMEOUT also if it cannot be read). After one, data read through the cache may be wrong (a page whose read
+// failed is served until evicted) and a dirty page may have been dropped unwritten; the app should stop and report it.
+inline unsigned error(const cache& c)
+{
+    unsigned e = 0;
+    return cudaMemcpy(&e, c.error, sizeof(e), cudaMemcpyDeviceToHost) == cudaSuccess ? e : TIMEOUT;
 }
 
 // Totals of L1_HITS .. SSD_WRITES over the shards.

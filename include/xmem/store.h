@@ -178,6 +178,7 @@ public:
 
     // L1 hits, L2 hits, SSD reads, SSD writes so far.
     void counters(unsigned long long n[4]) const { ck(xmem::counters(get(), n), "counters"); }
+    unsigned error() const { return xmem::error(get()); }  // see xmem::error
     bool fits() const { return fit_; }
     uint64_t l1() const { return l1_; }
     uint64_t l2() const { return l2_; }
