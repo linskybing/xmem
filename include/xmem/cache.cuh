@@ -364,12 +364,13 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
         v = landed((T) *x);
 }
 
-// Element idx of an array of scalar T (past the array: nothing done, OUT_OF_RANGE); any subset of a warp may call.
-// Hits are looked up by all lanes at once and released; then the warp moves missing pages one at a time (L2 pages are used and released at
-// once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one reference on its
-// page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in one atomic;
-// each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are dropped
-// (slot CLAIMED), so warps that each hold some pages cannot block one another. use: what the caller does with the page.
+// Element idx of an array of scalar T (past the array: nothing done, OUT_OF_RANGE); any subset of a warp may call. Hits
+// are looked up by all lanes at once and released; then the warp moves missing pages one at a time (L2 pages are used
+// and released at once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one
+// reference on its page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in
+// one atomic; each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are
+// dropped (slot CLAIMED), so warps that each hold some pages cannot block one another. use: what the caller does with
+// the page.
 enum page_use : uint8_t {
     ELEMENT,    // an element: an L2 page is read in place until it earns promotion
     WHOLE,      // reads all of it: an L2 page is promoted at once (reading it in place would move as many bytes)
