@@ -533,8 +533,7 @@ public:
     {
         const uint64_t byte = idx * sizeof(T);
         uint8_t v;
-        // page_ is in range: checked only on a switch (a check per hit cost P1 1.5%, EXP-lf-verify)
-        if (byte >> c_.shift != page_ && !in_range(c_, byte >> c_.shift))
+        if (!in_range(c_, byte >> c_.shift))
             return nullptr;
         while (byte >> c_.shift != page_)
             take(byte, v, WHOLE);  // retried while L1 has no slot to give
@@ -577,7 +576,7 @@ public:
     {
         const uint64_t byte = idx * sizeof(T);
         uint8_t v = 0;
-        if (byte >> c_.shift != page_ && !in_range(c_, byte >> c_.shift))  // see page
+        if (!in_range(c_, byte >> c_.shift))
             return nullptr;
         do
             take(byte, v, OVERWRITE);
