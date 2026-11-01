@@ -15,7 +15,7 @@
 #include <cstdlib>
 #include <string>
 
-#define XMEM_TIMEOUT_NS 1'000'000'000ull  // faults() times commands out several times
+#define XMEM_TIMEOUT_NS 5'000'000'000ull  // faults() times commands out several times; 1 s made a 64 KiB run time out
 #include "softnvme.h"
 #include "xmem/cache.cuh"
 
