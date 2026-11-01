@@ -102,7 +102,7 @@ index 77317e5..1d0539b 100644
 +		ret = adapter_delete_cq(dev, qid) ?: ret;
 +	} else {
 +		set_bit(NVMEQ_POLLED, &q.flags);
-+		ret = adapter_alloc_cq(dev, qid, &q, -1);
++		ret = adapter_alloc_cq(dev, qid, &q, 0);	/* polled: no interrupt, but some controllers check the vector */
 +		if (!ret) {
 +			ret = adapter_alloc_sq(dev, qid, &q);
 +			if (ret)
