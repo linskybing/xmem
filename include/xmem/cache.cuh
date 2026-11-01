@@ -167,7 +167,8 @@ __device__ inline void seen(const cache& c, uint64_t p)
 // returns CLAIMED (frequency admission as in TinyLFU; mix: 19% fewer SSD reads in simulation, none if q is compared
 // with the page actually evicted, which is the least used one). A dirty page whose write fails stays in its slot,
 // dirty, and the hand moves on; once the cache has an error, dirty pages are passed over (their writes would fail
-// too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports.
+// too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports. One whose
+// write timed out is never dropped (see evict_l1).
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     for (uint32_t step = 0;; step++) {
@@ -194,7 +195,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                         count(c, SSD_WRITES);
                 }
                 if (s)
-                    publish(c, o - 1, L2 | j);  // not written: it stays, dirty
+                    publish(c, o - 1, L2 | j, s == TIMEOUT);  // not written: it stays, dirty
                 else {
                     c.l2_owner[j] = CLAIMED;
                     publish(c, o - 1, SSD);
@@ -210,10 +211,13 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
 // Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier or when L2 does not
 // admit it (clean: its data is there). A shadow (the L2 slot q was promoted from; no one else can take it while q is
 // not there) is reused: written back only if q is dirty. A page whose read failed (BAD) is dropped; without a host
-// tier, so is a dirty page whose write fails (c.error reports it: there is nowhere else to keep it).
-__device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
+// tier, so is a dirty page whose write fails (c.error reports it: there is nowhere else to keep it), unless the write
+// timed out: the SSD may still read slot i, so q stays there, dirty, with a reference never given back (as a read
+// that timed out keeps its slot). Returns false then (slot i is not free).
+__device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
+    unsigned s = 0;
     const uint8_t d = vload(c.l1_dirty[i]);
     const bool dirty = d == 1;
     if (c.n2 && d != BAD) {
@@ -231,13 +235,17 @@ __device__ inline void evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
                 c.l1_shadow[i] = 0;
             }
         }
-    } else if (lane_id() == leader && dirty && !io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i]))
+    } else if (lane_id() == leader && dirty && !(s = io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i])))
         count(c, SSD_WRITES);
-    if (lane_id() == leader) {
+    if (lane_id() == leader && s == TIMEOUT) {
+        c.l1_owner[i] = q + 1;
+        publish(c, q, L1 | i, 1);
+    } else if (lane_id() == leader) {
         c.l1_dirty[i] = 0;
         publish(c, q, to);
     }
     __syncwarp(mask);
+    return __shfl_sync(mask, s, leader) != TIMEOUT;
 }
 
 // Claims an L1 slot by clock with second chance, within 2 * n1 steps of the hand; q = the page still in it,
@@ -295,8 +303,10 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
     s = __shfl_sync(mask, s, h);
     if (act != 2)
         return act ? IN_L1 : BUSY_NOW;
-    uint32_t q;
-    const uint32_t slot = l1_victim(c, mask, h, q), j = s & ~TIER;
+    uint32_t q, slot = l1_victim(c, mask, h, q);
+    const uint32_t j = s & ~TIER;
+    if (slot != CLAIMED && q != CLAIMED && !evict_l1(c, slot, q, mask, h))
+        slot = CLAIMED;  // q's write timed out: it keeps the slot
     if (slot == CLAIMED) {  // give the page back; the warp retries later
         if (lane == h)
             publish(c, p, s);
@@ -304,8 +314,6 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
     }
     if (lane == h)
         i = slot;
-    if (q != CLAIMED)
-        evict_l1(c, slot, q, mask, h);
     if ((s & TIER) != L2)
         return CLAIMED_FOR_READ;
     copy_page(c.l1 + ((size_t) slot << c.shift), c.l2 + ((size_t) j << c.shift), page_bytes(c), mask, false);  // j: shadow
@@ -588,12 +596,13 @@ __global__ void flush_l1(cache c)
             if (lane_id() == 0)
                 atomicExch(&c.l1_owner[i], 0u);
         } else if (lane_id() == 0) {
-            if (!io(c, NVME_WRITE, o - 1, c.l1_bus[i], c.l1_prp2[i])) {
+            const unsigned s = io(c, NVME_WRITE, o - 1, c.l1_bus[i], c.l1_prp2[i]);
+            if (!s) {
                 count(c, SSD_WRITES);
                 c.l1_dirty[i] = 0;
             }
             c.l1_owner[i] = o;
-            publish(c, o - 1, L1 | i);
+            publish(c, o - 1, L1 | i, s == TIMEOUT);  // see evict_l1
         }
     }
 }
@@ -605,11 +614,12 @@ __global__ void flush_l2(cache c)
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && vload(c.l2_dirty[j]) && lock(c, o - 1, L2 | j)) {
             __threadfence_system();  // see l2_victim
-            if (!io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j])) {  // failed: it stays dirty for a later flush
+            const unsigned s = io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
+            if (!s) {
                 count(c, SSD_WRITES);
                 c.l2_dirty[j] = 0;
             }
-            publish(c, o - 1, L2 | j);
+            publish(c, o - 1, L2 | j, s == TIMEOUT);  // failed: it stays dirty for a later flush (timed out: see evict_l1)
         }
     }
 }
