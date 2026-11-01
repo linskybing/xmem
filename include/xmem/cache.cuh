@@ -679,4 +679,28 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
     return cudaMemset(m - total, 0, total);
 }
 
+// Warm start: L2 slots 0..m-1 already hold logical pages page[0..m-1] (written into c.l2 by the caller). dirty: the SSD
+// does not hold them (they reach it only if evicted or flushed). The L2 hand starts at m, so free slots go first. Call
+// after alloc_state and before any kernel uses the cache.
+inline cudaError_t adopt_l2(const cache& c, const uint64_t* page, uint32_t m, bool dirty)
+{
+    if (m > c.n2)
+        return cudaErrorInvalidValue;
+    std::vector<unsigned long long> where(c.pages, 0);
+    std::vector<uint32_t> owner(m);
+    for (uint32_t j = 0; j < m; j++) {
+        if (page[j] >= c.pages || where[page[j]])  // past the array or twice: two slots would own one page
+            return cudaErrorInvalidValue;
+        where[page[j]] = L2 | j, owner[j] = (uint32_t) page[j] + 1;
+    }
+    const unsigned long long hand = c.n2 ? m % c.n2 : 0;
+    if (cudaError_t e = cudaMemcpy(c.where, where.data(), c.pages * 8, cudaMemcpyHostToDevice))
+        return e;
+    if (cudaError_t e = cudaMemcpy(c.l2_owner, owner.data(), m * 4ull, cudaMemcpyHostToDevice))
+        return e;
+    if (cudaError_t e = cudaMemset(c.l2_dirty, dirty, m))
+        return e;
+    return cudaMemcpy(c.hand + 1, &hand, 8, cudaMemcpyHostToDevice);
+}
+
 }  // namespace xmem

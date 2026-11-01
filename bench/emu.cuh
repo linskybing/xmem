@@ -90,15 +90,20 @@ struct emu_device {
 
     // Page size from XMEM_PAGE (xmem::page_shift). host_disk: the image in pinned host RAM, for arrays larger than VRAM
     // (the controller then moves data over PCIe, as an SSD does). image: one the caller made (GPU-addressable, pages
-    // pages; e.g. filled before the cache took its VRAM), used instead of a new one.
-    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr)
+    // pages; e.g. filled before the cache took its VRAM), used instead of a new one. l2: the L2 pages in the caller's
+    // cudaHostAlloc'ed mapped memory (see adopt_l2), used instead of new memory.
+    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr,
+               uint8_t* l2 = nullptr)
     {
         c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid = 1, c.shift = xmem::page_shift();
-        const size_t page = xmem::page_bytes(c), lists_at = xmem::pieces(c, n2) * xmem::MPS;
-        uint8_t *sq, *l2, *dsq;
+        const size_t page = xmem::page_bytes(c);
+        uint8_t *sq, *lists, *dlists, *dsq;
         uint32_t *db, *cq;
-        if (cudaMalloc(&c.l1, n1 * page) || cudaHostAlloc(&l2, lists_at + xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
-            cudaHostGetDevicePointer(&c.l2, l2, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
+        if (cudaMalloc(&c.l1, n1 * page) ||
+            (!l2 && cudaHostAlloc(&l2, xmem::pieces(c, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
+            cudaHostGetDevicePointer(&c.l2, l2, 0) ||
+            cudaHostAlloc(&lists, xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
+            cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
             cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
             (image ? (disk = image, cudaSuccess)
@@ -115,7 +120,7 @@ struct emu_device {
         for (size_t k = 0; k < p2; k++)
             piece[p1 + k] = (uint64_t) (c.l2 + k * xmem::MPS);
         for (size_t k = 0; k < lists_bus.size(); k++)
-            lists_bus[k] = (uint64_t) (c.l2 + lists_at + k * xmem::MPS);
+            lists_bus[k] = (uint64_t) (dlists + k * xmem::MPS);
         std::vector<xmem::nvme_queue> hq(nq);
         std::vector<emu_queue> he(nq);
         for (uint32_t k = 0; k < nq; k++) {
@@ -126,7 +131,7 @@ struct emu_device {
             hq[k].cq_db = db + k * 2 + 1;
             he[k] = {(const uint4*) (dsq + k * 4096), db + k * 2, cq + k * xmem::QD * 4};
         }
-        if (xmem::set_slots(c, piece, (uint64_t*) (l2 + lists_at), lists_bus.data()) ||
+        if (xmem::set_slots(c, piece, (uint64_t*) lists, lists_bus.data()) ||
             cudaMemcpy(c.q, hq.data(), nq * sizeof(hq[0]), cudaMemcpyHostToDevice) ||
             cudaMemcpy(eq, he.data(), nq * sizeof(he[0]), cudaMemcpyHostToDevice))
             throw std::runtime_error("emu_device: CUDA copy failed");

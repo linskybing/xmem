@@ -1,7 +1,9 @@
 // xmem::cache against the soft controller: a patterned file far larger than L1 + L2 is read at
 // random with a hot, a warm and a cold part (so pages hit in VRAM, in host RAM and on the SSD),
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
-// pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU.
+// pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
+// (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
+// reach the file and clean ones are not written.
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -115,6 +117,63 @@ __global__ void writes(xmem::cache c, unsigned writers)
         xmem::write<uint64_t>(c, (uint64_t) p * words(c) + p % words(c), ~word(p, p % words(c)));
 }
 
+// Every word of pages 0 .. m-1, which L2 slots 0 .. m-1 hold from the start: ~word if dirty, else the file's word.
+__global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long long* wrong)
+{
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < (uint64_t) m * words(c); i += gridDim.x * blockDim.x)
+        if (xmem::read<uint64_t>(c, i) != (dirty ? ~word(i / words(c), i % words(c)) : word(i / words(c), i % words(c))))
+            atomicAdd(wrong, 1);
+}
+
+// Warm start over a file of 4 * n2 pages, dirty then clean: true if every read was right, no SSD read served pages the
+// cache held, the dirty pages reached the file and the clean ones were not written.
+bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
+{
+    const uint64_t pages = 4ull * n2;
+    const uint32_t m = n2 / 2;
+    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-warm-XXXXXX";
+    const int fd = mkstemp(path.data());
+    CK(fd >= 0);
+    unlink(path.c_str());
+    std::vector<uint64_t> page(page_len / 8), slot_page(m);
+    for (uint32_t j = 0; j < m; j++)
+        slot_page[j] = j;
+    bool ok = true;
+    for (bool dirty : {true, false}) {
+        for (uint64_t p = 0; p < pages; p++) {  // the file as made, before each pass
+            for (unsigned w = 0; w < page.size(); w++)
+                page[w] = word(p, w);
+            CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+        }
+        soft_device d(fd, page_len, n1, n2, pages);
+        const xmem::cache& c = d.get();
+        for (uint32_t j = 0; j < m; j++)  // L2 is mapped host memory: the host writes it directly (UVA)
+            for (unsigned w = 0; w < words(c); w++)
+                ((uint64_t*) c.l2)[(uint64_t) j * words(c) + w] = dirty ? ~word(j, w) : word(j, w);
+        CK(xmem::adopt_l2(c, slot_page.data(), m, dirty) == cudaSuccess);
+        unsigned long long* wrong;
+        CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
+        *wrong = 0;
+        adopted<<<64, 256>>>(c, m, dirty, wrong);
+        xmem::flush(c, 0);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        unsigned long long n[4];
+        CK(xmem::counters(c, n) == cudaSuccess);
+        size_t file_wrong = 0;
+        for (uint32_t p = 0; p < m; p++) {
+            CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+            for (unsigned w = 0; w < words(c); w++)
+                file_wrong += page[w] != (dirty ? ~word(p, w) : word(p, w));
+        }
+        printf("warm start (%s): %u pages adopted, wrong reads %llu, SSD reads %llu, SSD writes %llu, wrong words %zu\n",
+               dirty ? "dirty" : "clean", m, *wrong, n[2], n[3], file_wrong);
+        ok = ok && !*wrong && !n[2] && n[3] == (dirty ? m : 0) && !file_wrong;
+        cudaFree(wrong);
+    }
+    close(fd);
+    return ok;
+}
+
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
@@ -167,7 +226,8 @@ int main(int argc, char** argv)
            c.n2, (unsigned long long) pages, n[0], n[1], n[2], n[3]);
     printf("wrong reads before/after writes %llu/%llu, wrong words in the file %zu, NVMe error 0x%x\n", wrong[0],
            wrong[1], file_wrong, err);
-    const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3];
+    const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
+                    (!n2 || warm_start(page_len, n1, n2));
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }

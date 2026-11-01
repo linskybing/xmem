@@ -38,8 +38,10 @@ struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 
 class device {
 public:
-    // A cache of n1 VRAM and n2 host-RAM pages over pages logical pages of the SSD.
-    device(uint32_t n1, uint32_t n2, uint64_t pages)
+    // A cache of n1 VRAM and n2 host-RAM pages over pages logical pages of the SSD. l2: the L2 pages in the caller's
+    // cudaHostAlloc'ed mapped memory (4 KiB aligned, pieces(n2) * MPS bytes; e.g. filled before the cache existed, see
+    // adopt_l2), used instead of new memory.
+    device(uint32_t n1, uint32_t n2, uint64_t pages, uint8_t* l2 = nullptr)
     {
         const char* part = getenv("XMEM_PART");
         if (!part)
@@ -112,16 +114,23 @@ public:
         close(vfd);
         cuck(cuMemsetD8(vram_, 0, 64 << 10), "clear completion queues");
 
-        // Host RAM: one submission queue page per queue, then L2, then the PRP lists.
+        // Host RAM: one submission queue page per queue, then L2 (unless the caller gave it), then the PRP lists.
+        auto pin_host = [&](uint8_t* p, size_t len) {
+            std::vector<uint64_t> bus(len / MPS);
+            xmem_host hp{(uint64_t) p, len, (uint64_t) bus.data(), dma_dev, 0};
+            if (ioctl(fd_, XMEM_HOST, &hp))
+                fail("pin host RAM");
+            return bus;
+        };
         uint8_t *host, *host_dev;
-        const size_t l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + pieces(c_, n2) * MPS,
+        const size_t l2_len = pieces(c_, n2) * MPS, l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + (l2 ? 0 : l2_len),
                      host_len = lists_at + prp_list_bytes(c_);
         ck(cudaHostAlloc(&host, host_len, cudaHostAllocMapped), "host RAM");
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
-        std::vector<uint64_t> hbus(host_len / MPS);
-        xmem_host hp{(uint64_t) host, host_len, (uint64_t) hbus.data(), dma_dev, 0};
-        if (ioctl(fd_, XMEM_HOST, &hp))
-            fail("pin host RAM");
+        const std::vector<uint64_t> hbus = pin_host(host, host_len);
+        if (l2 && (uintptr_t) l2 % MPS)
+            fail("the L2 memory is not 4 KiB aligned");
+        const std::vector<uint64_t> l2bus = l2 ? pin_host(l2, l2_len) : std::vector<uint64_t>();
 
         // Queues on the controller, then their GPU side.
         std::vector<nvme_queue> q(c_.nq);
@@ -142,12 +151,18 @@ public:
             const uint64_t off = (64 << 10) + k * MPS;
             piece[k] = vbus[off >> 16] + (off & 0xffff);
         }
-        std::copy(hbus.data() + l2_at / MPS, hbus.data() + lists_at / MPS, piece.data() + p1);
+        if (l2)
+            std::copy(l2bus.begin(), l2bus.end(), piece.begin() + p1);
+        else
+            std::copy(hbus.data() + l2_at / MPS, hbus.data() + lists_at / MPS, piece.data() + p1);
         ck(set_slots(c_, piece, (uint64_t*) (host + lists_at), hbus.data() + lists_at / MPS), "slot addresses");
         ck(cudaMalloc(&c_.q, c_.nq * sizeof(nvme_queue)), "queues");
         ck(cudaMemcpy(c_.q, q.data(), c_.nq * sizeof(nvme_queue), cudaMemcpyHostToDevice), "queues");
         c_.l1 = (uint8_t*) (vram_ + (64 << 10));
-        c_.l2 = host_dev + l2_at;
+        if (l2)
+            ck(cudaHostGetDevicePointer(&c_.l2, l2, 0), "L2 device pointer");
+        else
+            c_.l2 = host_dev + l2_at;
         ck(alloc_state(c_, pages), "cache state");
     }
 
