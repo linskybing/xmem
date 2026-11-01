@@ -50,6 +50,10 @@ __device__ inline void nvme_reap(nvme_queue& q)
         if ((dw3 >> 16 & 1) == (h / QD & 1))  // phase still from the previous pass
             break;
         const unsigned id = dw3 & 0xffff;
+        if (id >= IDS) {  // no command of this queue: the controller cannot be trusted, the queue is dead (see timed_out)
+            atomicExch(&q.dead, 1);
+            break;
+        }
         *(volatile unsigned*) &q.status[id] = dw3 >> 17;
         __threadfence();
         *(volatile unsigned*) &q.done[id] = vload(q.done[id]) + 1;
