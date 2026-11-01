@@ -16,7 +16,9 @@ Lanes of a warp look up their pages together; the warp copies pages between tier
 whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
 across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge);
 `cursor::page(idx)` hands out the held page's address for the caller's own loads (16-byte vectors over a whole page:
-97% of plain VRAM when everything fits in L1). Call `xmem::access(c, idx, v, store)` once for lanes that read and
+97% of plain VRAM when everything fits in L1), and `cursor::try_page(idx)` the same only if the page is in L1 now
+(nullptr otherwise), so a kernel can work on those while some of its warps bring in the rest (a warp copies a page
+with the lanes that ask: let all of them ask). Call `xmem::access(c, idx, v, store)` once for lanes that read and
 lanes that write: lanes split across separate read and write calls copy pages with fewer lanes and wait apart.
 `xmem::flush` writes every dirty page to the SSD and then sends an NVMe Flush, so the data survives power loss; no
 filesystem is involved, the array is the partition's blocks.

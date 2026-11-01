@@ -482,6 +482,33 @@ public:
         return (const T*) data_;
     }
 
+    // The page holding element idx if it is in L1 now, held as by page; nullptr (holding nothing) otherwise, for a
+    // caller with other work to do before it waits on page(). Any subset of a warp may call.
+    template <class T> __device__ const T* try_page(uint64_t idx)
+    {
+        const uint64_t p = idx * sizeof(T) >> c_.shift;
+        if (p == page_)
+            return (const T*) data_;
+        release();
+        const unsigned mask = __activemask(), g = __match_any_sync(mask, p), head = __ffs(g) - 1;
+        uint32_t s = 0;
+        if (lane_id() == head) {
+            s = ref(c_, p, __popc(g));
+            if ((s & TIER) != L1)
+                unref(c_, p, __popc(g));
+            else if (!c_.l1_used[s & ~TIER])
+                c_.l1_used[s & ~TIER] = 1;
+        }
+        s = __shfl_sync(mask, s, head);
+        const unsigned hits = __ballot_sync(mask, lane_id() == head && (s & TIER) == L1);
+        if (hits && lane_id() == __ffs(mask) - 1)
+            count(c_, L1_HITS, __popc(hits));
+        if ((s & TIER) != L1)
+            return nullptr;
+        page_ = p, data_ = c_.l1 + ((size_t) (s & ~TIER) << c_.shift);
+        return (const T*) data_;
+    }
+
     // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
     // stores before the cursor moves on (appends, output pages): one not cached is not read from the SSD first.
     template <class T> __device__ T* fill(uint64_t idx)

@@ -75,7 +75,8 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
     }
 }
 
-// Warps read whole random pages through cursor::page with their own 16-byte loads (the page must stay put while held).
+// Warps read whole random pages with their own 16-byte loads (the page must stay put while held): through
+// cursor::try_page when the page is in L1, else (try_page holding nothing) through cursor::page.
 __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writers, unsigned long long* wrong)
 {
     uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x2545F4914F6CDD1Dull + 11;  // one per warp
@@ -83,7 +84,9 @@ __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writer
     for (unsigned r = 0; r < n; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % (x % 4 ? c.n1 + c.n2 / 2 : pages);
-        const ulonglong2* d = cur.page<ulonglong2>(p * words(c) / 2);
+        const ulonglong2* d = cur.try_page<ulonglong2>(p * words(c) / 2);
+        if (!d)
+            d = cur.page<ulonglong2>(p * words(c) / 2);
         for (unsigned w = xmem::lane_id(); w < words(c) / 2; w += 32) {
             const ulonglong2 v = d[w];
             if (v.x != expect(c, p, 2 * w, writers, true) || v.y != expect(c, p, 2 * w + 1, writers, true))
