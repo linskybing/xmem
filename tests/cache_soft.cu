@@ -151,6 +151,16 @@ __global__ void one_read(xmem::cache c, unsigned* status)
 }
 
 // One warp asks for an element of the page just past the array and for the page after it through a cursor.
+// Each page of [first, first + n) read `times` times in a row by one warp (warps take distinct pages), so its L2 hit
+// count rises by one per read: concurrent readers of one page lose most of those updates.
+__global__ void reread(xmem::cache c, uint64_t first, uint64_t n, unsigned times)
+{
+    const unsigned warps = gridDim.x * blockDim.x / 32;
+    for (uint64_t p = first + (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < first + n; p += warps)
+        for (unsigned k = 0; k < times; k++)
+            (void) xmem::read<uint64_t>(c, p * words(c) + xmem::lane_id());
+}
+
 __global__ void past_end(xmem::cache c, unsigned long long* got_page)
 {
     (void) xmem::read<uint64_t>(c, c.pages * words(c));
@@ -331,13 +341,11 @@ bool faults(size_t page_len)
                     for (unsigned w = 0; w < page.size(); w++)
                         foreign += page[w] != word(p, w) && page[w] != ~word(p, w);
                 }
-                // the dirty pages (and the churn's: the write that timed out may be any of them) read again until each
-                // is past PROMOTE in-place reads: the page whose write timed out must not make them wait forever (what
+                // the dirty pages (and the churn's: the write that timed out may be any of them) read again past
+                // PROMOTE in-place reads: the page whose write timed out must not make its readers wait forever (what
                 // they read is not checked: that page may be lost)
-                for (unsigned k = 0; k < xmem::PROMOTE / (words(c) / 32) + 2; k++) {
-                    check<<<64, 256>>>(c, first, dirty, true, wrong + 1);
-                    check<<<64, 256>>>(c, 2600, 4 * dirty, true, wrong + 1);
-                }
+                reread<<<64, 256>>>(c, first, dirty, xmem::PROMOTE + 1);
+                reread<<<64, 256>>>(c, 2600, 4 * dirty, xmem::PROMOTE + 1);
                 const auto t1 = std::chrono::steady_clock::now();
                 while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t1) < 2e-9 * xmem::TIMEOUT_NS)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
