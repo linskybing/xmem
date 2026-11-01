@@ -107,10 +107,18 @@ __device__ inline bool in_range(const cache& c, uint64_t p)
 }
 
 // n references on page p, wherever it is; returns its location. A page with references is not moved, so its
-// data is read after this (read before, a slot recycled away from p and back would pass with stale data).
-__device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1)
+// data is read after this (read before, a slot recycled away from p and back would pass with stale data). acquire: for
+// callers that read the page with plain loads, which this SM's L1 could serve from the slot's previous page (an acquire
+// invalidates the L1; cursor::release's fence does too, but before the reference: EXP-F11).
+__device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1, bool acquire = false)
 {
-    return (uint32_t) atomicAdd(&c.where[p], n * REF);
+    unsigned long long w;
+    if (acquire)
+        asm volatile("atom.acquire.gpu.global.add.u64 %0, [%1], %2;"
+                     : "=l"(w) : "l"(&c.where[p]), "l"(n * REF) : "memory");
+    else
+        w = atomicAdd(&c.where[p], n * REF);
+    return (uint32_t) w;
 }
 __device__ inline void unref(const cache& c, uint64_t p, unsigned n = 1) { atomicAdd(&c.where[p], 0ull - n * REF); }
 
@@ -291,14 +299,15 @@ enum { BUSY_NOW, IN_L1, CLAIMED_FOR_READ, NO_SLOT };
 // in L1 with the head's n references taken (already there, or just moved from L2 by the warp); CLAIMED_FOR_READ =
 // slot i of head h is claimed and the page must be read from the SSD; BUSY_NOW = another warp is moving it;
 // NO_SLOT = nothing can be evicted right now. The head's slot is in its i.
-__device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i, unsigned n)
+__device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i, unsigned n,
+                                 bool acquire)
 {
     const unsigned lane = lane_id();
     uint32_t s = 0, act = 0;  // 1: hit, 2: claimed for filling
     if (lane == h) {
         s = (uint32_t) vload(c.where[p]);
         if ((s & TIER) == L1) {
-            s = ref(c, p, n);
+            s = ref(c, p, n, acquire);
             act = (s & TIER) == L1;
             if (!act)
                 unref(c, p, n);
@@ -394,7 +403,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     bool in_l2 = false;
     uint8_t h, f = FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
     if (lane == head) {
-        const uint32_t s = ref(c, p, refs);  // pinned wherever it is; let go below unless it is used
+        const uint32_t s = ref(c, p, refs, use == WHOLE);  // pinned wherever it is; let go below unless it is used
         if ((s & TIER) == L1) {
             i = s & ~TIER;
             if (!c.l1_used[i])
@@ -427,7 +436,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
         for (unsigned t = miss; t && __popc(reads) < batch; t &= t - 1) {
-            const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i, refs);
+            const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i, refs, use == WHOLE);
             if (r == NO_SLOT)
                 break;
             if (r == IN_L1) {  // use it and let it go at once, so the warp never pins many slots
@@ -543,7 +552,7 @@ public:
         const unsigned mask = __activemask(), g = __match_any_sync(mask, p), head = __ffs(g) - 1;
         uint32_t s = 0;
         if (lane_id() == head) {
-            s = ref(c_, p, __popc(g));
+            s = ref(c_, p, __popc(g), true);
             if ((s & TIER) != L1)
                 unref(c_, p, __popc(g));
             else if (!c_.l1_used[s & ~TIER])
