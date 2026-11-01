@@ -186,7 +186,8 @@ __device__ inline void seen(const cache& c, uint64_t p)
 // with the page actually evicted, which is the least used one). A dirty page whose write fails stays in its slot,
 // dirty, and the hand moves on; once the cache has an error, dirty pages are passed over (their writes would fail
 // too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports. One whose
-// write timed out is never dropped (see evict_l1).
+// write timed out is dropped at once and its slot is never used again (kept in place with a reference, it could never
+// be locked, and a reader promoting it would wait forever: EXP-G6a).
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     for (uint32_t step = 0;; step++) {
@@ -212,12 +213,12 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                     if (!(s = io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j])))
                         count(c, SSD_WRITES);
                 }
-                if (s)
-                    publish(c, o - 1, L2 | j, s == TIMEOUT);  // not written: it stays, dirty
-                else {
+                if (s && s != TIMEOUT)
+                    publish(c, o - 1, L2 | j);  // not written: it stays, dirty
+                else {  // timed out: the SSD may still read slot j, so it is never used again (left CLAIMED)
                     c.l2_owner[j] = CLAIMED;
                     publish(c, o - 1, SSD);
-                    got = 1;
+                    got = !s;
                 }
             }
         }
@@ -650,7 +651,11 @@ __global__ void flush_l2(cache c)
                 count(c, SSD_WRITES);
                 c.l2_dirty[j] = 0;
             }
-            publish(c, o - 1, L2 | j, s == TIMEOUT);  // failed: it stays dirty for a later flush (timed out: see evict_l1)
+            if (s == TIMEOUT) {  // see l2_victim
+                c.l2_owner[j] = CLAIMED;
+                publish(c, o - 1, SSD);
+            } else
+                publish(c, o - 1, L2 | j);  // failed: it stays dirty for a later flush
         }
     }
 }
