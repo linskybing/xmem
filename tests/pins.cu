@@ -118,10 +118,8 @@ int main(int argc, char** argv)
     char id[32];
     CK(cuDeviceGetPCIBusId(id, sizeof(id), dev) == CUDA_SUCCESS && sscanf(id, "%x:%x:%x", &dom, &bus, &devno) == 3);
     const uint32_t gpu = dom << 16 | bus << 8 | devno << 3;
-    xmem_queue unpinned{gpu, 100, 64, 0, pa[0]}, not_nvme{gpu, 100, 64, hpa[0], pa[0]};
-    const bool refused = ioctl(x, XMEM_QUEUE, &unpinned) != 0 && errno == EINVAL &&
-                         ioctl(x, XMEM_QUEUE, &not_nvme) != 0 && errno == ENODEV;
-    printf("queue refused: rings outside pinned memory, device not an NVMe controller: %s\n", refused ? "yes" : "NO");
+    xmem_queue unpinned{gpu, 100, 64, 0, pa[0]};
+    const bool unpinned_refused = ioctl(x, XMEM_QUEUE, &unpinned) != 0 && errno == EINVAL;
     // 5. the same memory mapped for a DMA device (the GPU's own PCI function stands in for the SSD); a device that
     //    is not there is refused. Without an IOMMU the mapped addresses are bus addresses: writes through them
     //    must reach CUDA, and host pages map to their physical addresses. With an IOMMU they are IOVAs.
@@ -130,6 +128,9 @@ int main(int argc, char** argv)
     xmem_pin dpin{fd, 0, part, (uint64_t) dpa.data(), gpu, 0};
     xmem_host dhp{(uint64_t) host, 4 * 4096, (uint64_t) dhpa.data(), gpu, 0};
     const bool mapped = ioctl(x, XMEM_PIN, &dpin) == 0 && ioctl(x, XMEM_HOST, &dhp) == 0;
+    xmem_queue not_nvme{gpu, 100, 64, dhpa[0], dpa[0]};  // rings mapped for that device, which is no controller
+    const bool refused = unpinned_refused && mapped && ioctl(x, XMEM_QUEUE, &not_nvme) != 0 && errno == ENODEV;
+    printf("queue refused: rings outside pinned memory, device not an NVMe controller: %s\n", refused ? "yes" : "NO");
     DIR* groups = opendir("/sys/kernel/iommu_groups");
     unsigned n_groups = 0;
     while (groups && readdir(groups))

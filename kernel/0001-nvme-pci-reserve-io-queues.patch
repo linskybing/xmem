@@ -92,7 +92,7 @@ index 77317e5..1d0539b 100644
 +
 +	if (pdev->driver != &nvme_driver || !dev)
 +		return -ENODEV;
-+	if (qid <= dev->max_qid || qid > dev->nr_granted || depth < 2 ||
++	if (qid < dev->nr_allocated_queues || qid > dev->nr_granted || depth < 2 ||
 +	    depth > NVME_CAP_MQES(dev->ctrl.cap) + 1 || dev->io_sqes != NVME_NVM_IOSQES)
 +		return -EINVAL;
 +	if (nvme_ctrl_state(&dev->ctrl) != NVME_CTRL_LIVE)

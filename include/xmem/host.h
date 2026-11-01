@@ -57,8 +57,10 @@ public:
         if (mounted(part))
             fail(std::string(part) + " is mounted");
         char pci[PATH_MAX];
-        const std::string bdf = getenv("XMEM_NVME") ? getenv("XMEM_NVME")
-                                : realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "";
+        const std::string found = realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "",
+                          bdf = getenv("XMEM_NVME") ? getenv("XMEM_NVME") : found;
+        if (!found.empty() && bdf != found)  // never send the partition's LBAs to another controller
+            fail("XMEM_NVME " + bdf + " is not the controller of " + std::string(part) + " (" + found + ")");
         unsigned dom, bus, dev, fn;
         if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
@@ -66,20 +68,23 @@ public:
         const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
         c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
-        if (c_.nq > 64)
-            fail("at most 64 queues (one 64 KiB VRAM page of completion queues)");
+        if (c_.nq > 16)
+            fail("at most 16 queues (one 64 KiB VRAM page of page-aligned completion queues)");
         if ((fd_ = open("/dev/xmem", O_RDWR)) < 0)
             fail("open /dev/xmem");
 
-        // Doorbells: BAR0 of the controller, mapped into the GPU.
+        // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.
         const std::string res = std::string("/sys/bus/pci/devices/") + bdf + "/resource0";
         const int r = open(res.c_str(), O_RDWR | O_SYNC);
-        struct stat st;
-        if (r < 0 || fstat(r, &st) || (bar_ = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0)) == MAP_FAILED)
+        void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
+        if (regs == MAP_FAILED)
             fail("map " + res);
+        const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
+        munmap(regs, 4096);
+        bar_len_ = ((2 * (qid0 + c_.nq) + 2) * stride + 4095) / 4096 * 4096;
+        if ((bar_ = mmap(nullptr, bar_len_, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000)) == MAP_FAILED)
+            fail("map the doorbells of " + res);
         close(r);
-        bar_len_ = st.st_size;
-        const uint32_t stride = 4u << (((const volatile uint64_t*) bar_)[0] >> 32 & 0xf);  // CAP.DSTRD
         uint8_t* bar_dev;
         ck(cudaHostRegister(bar_, bar_len_, cudaHostRegisterIoMemory | cudaHostRegisterMapped), "register BAR0");
         ck(cudaHostGetDevicePointer(&bar_dev, bar_, 0), "BAR0 device pointer");
@@ -122,14 +127,14 @@ public:
         std::vector<nvme_queue> q(c_.nq);
         for (uint32_t k = 0; k < c_.nq; k++) {
             const uint16_t qid = qid0 + k;
-            xmem_queue x{dma_dev, qid, QD, hbus[k], vbus[0] + k * QD * 16};
+            xmem_queue x{dma_dev, qid, QD, hbus[k], vbus[0] + k * MPS};  // NVMe: queue bases page-aligned
             if (ioctl(fd_, XMEM_QUEUE, &x))
                 fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
             memset(&q[k], 0, sizeof(q[k]));
             q[k].sq = (uint4*) (host_dev + (size_t) k * MPS);
-            q[k].cq = (const uint32_t*) (vram_ + k * QD * 16);
-            q[k].sq_db = (uint32_t*) (bar_dev + 0x1000 + 2 * qid * stride);
-            q[k].cq_db = (uint32_t*) (bar_dev + 0x1000 + (2 * qid + 1) * stride);
+            q[k].cq = (const uint32_t*) (vram_ + k * MPS);
+            q[k].sq_db = (uint32_t*) (bar_dev + 2 * qid * stride);
+            q[k].cq_db = (uint32_t*) (bar_dev + (2 * qid + 1) * stride);
         }
         const size_t p1 = pieces(c_, n1);
         std::vector<uint64_t> piece(p1 + pieces(c_, n2));

@@ -26,6 +26,7 @@ enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
     uint64_t lba0;             // LBA of page 0
+    uint64_t pages;            // logical pages; io() refuses others so no LBA leaves the partition
     uint32_t shift;            // page = 1 << shift bytes, 4 KiB to 64 KiB
     uint32_t lbas;             // LBAs per page
     uint32_t nsid, n1, n2, nq; // n2 = 0: no host tier, dirty pages are written from VRAM
@@ -83,7 +84,8 @@ __host__ __device__ inline size_t page_bytes(const cache& c) { return size_t(1) 
 
 __device__ inline void io(const cache& c, uint8_t op, uint64_t page, uint64_t bus, uint64_t prp2)
 {
-    const unsigned s = nvme_io(queue(c), c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, prp2);
+    const unsigned s = page < c.pages ? nvme_io(queue(c), c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, prp2)
+                                      : ~0u;
     if (s)
         atomicCAS(c.error, 0, s);
 }
@@ -659,6 +661,7 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
+    c.pages = pages;
     void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
                       (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty,
                       (void**) &c.l2_hits, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
