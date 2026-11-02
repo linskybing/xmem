@@ -447,15 +447,14 @@ bool faults(size_t page_len)
         const auto t0 = std::chrono::steady_clock::now();
         while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t0) < 6e-9 * xmem::TIMEOUT_NS)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        const bool live = cudaStreamQuery(0) == cudaSuccess;
-        const unsigned e = xmem::error(c);
-        printf("faults, no slot left (%s): error 0x%x after %.1f s, page() gave a page %llu, %s\n", n2 ? "L2" : "no L2",
-               e, seconds(t0), wrong[0], live ? "returned" : "HUNG");
-        if (!live) {  // its kernel spins: nothing after this can run
-            printf("CACHE FAILED\n");
+        if (cudaStreamQuery(0) != cudaSuccess) {  // its kernel spins: nothing after this can run (error() would wait too)
+            printf("faults, no slot left (%s): HUNG\nCACHE FAILED\n", n2 ? "L2" : "no L2");
             fflush(stdout);
             _exit(1);
         }
+        const unsigned e = xmem::error(c);
+        printf("faults, no slot left (%s): error 0x%x after %.1f s, page() gave a page %llu\n", n2 ? "L2" : "no L2", e,
+               seconds(t0), wrong[0]);
         ok = ok && e == xmem::TIMEOUT && !wrong[0];
     }
     cudaFree(wrong);
