@@ -2,8 +2,8 @@
 // a promoted page's slot as its shadow) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
 // which one lane decides and the whole warp copies pages between tiers. Reads and writes of a page in L2 are
 // served there, over PCIe, until it has been accessed PROMOTE times; then it is copied to L1 and its L2 slot stays
-// as a shadow, so evicting it again costs nothing unless it was written. Dirty pages reach the SSD from
-// host RAM, never from VRAM (an SSD reading VRAM is a peer read that consumer root complexes may not route).
+// as a shadow, so evicting it again costs nothing unless it was written. With a host tier, dirty pages reach the SSD
+// from host RAM (an SSD reading VRAM is a peer read that some root complexes do not route); without one, from VRAM.
 #pragma once
 #include <algorithm>
 #include <cstdio>
@@ -20,7 +20,7 @@ constexpr unsigned MPS = 4096;       // NVMe memory page: PRP entries point at p
 constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries after PRP1, pages up to 64 KiB
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
-constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1 (EXP-opt-vm promote sweep)
+constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1
 constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed, so the hand passes it once more
 constexpr uint8_t FREQ_MAX = 15;  // freq saturates here
 constexpr uint8_t BAD = 2;        // l1_dirty: the page's SSD read failed: never written back or kept in L2
@@ -109,7 +109,7 @@ __device__ inline bool in_range(const cache& c, uint64_t p)
 // n references on page p, wherever it is; returns its location. A page with references is not moved, so its
 // data is read after this (read before, a slot recycled away from p and back would pass with stale data). acquire: for
 // callers that read the page with plain loads, which this SM's L1 could serve from the slot's previous page (an acquire
-// invalidates the L1; cursor::release's fence does too, but before the reference: EXP-F11).
+// invalidates the L1; cursor::release's fence does too, but before the reference).
 __device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1, bool acquire = false)
 {
     unsigned long long w;
@@ -180,7 +180,7 @@ __device__ inline void seen(const cache& c, uint64_t p)
 
 // For a warp that keeps finding no slot (one lane calls it, t0 = 0 at first): true once the cache has an error and
 // the warp has waited TIMEOUT_NS. Slots kept by commands that timed out are never freed: when all are, it would wait
-// forever (EXP-G6a); without an error every slot comes free again, so waiting is safe.
+// forever; without an error every slot comes free again, so waiting is safe.
 __device__ inline bool give_up(const cache& c, uint64_t& t0)
 {
     const uint64_t t = now();
@@ -189,16 +189,16 @@ __device__ inline bool give_up(const cache& c, uint64_t& t0)
     return t - t0 > TIMEOUT_NS && vload(*c.error);
 }
 
-// A free L2 slot for page q, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets
-// a second chance (mix: 15% fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write
-// (mixed reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes. The hand halves the
-// freq of each page it passes; a clean q (admit) less frequent than the first page the hand meets is not admitted:
-// returns CLAIMED (frequency admission as in TinyLFU; mix: 19% fewer SSD reads in simulation, none if q is compared
-// with the page actually evicted, which is the least used one). A dirty page whose write fails stays in its slot,
-// dirty, and the hand moves on; once the cache has an error, dirty pages are passed over (their writes would fail
-// too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports. One whose
-// write timed out is dropped at once and its slot is never used again (kept in place with a reference, it could never
-// be locked, and a reader promoting it would wait forever: EXP-G6a). When none is left, CLAIMED (see give_up).
+// A free L2 slot for page q, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets a
+// second chance (fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write (fewer SSD
+// writes); after that any page not in use goes. The hand halves the freq of each page it passes; a clean q (admit) less
+// frequent than the first page the hand meets is not admitted: returns CLAIMED (frequency admission as in TinyLFU;
+// compared with the page actually evicted, always the least used one, it would save no reads). A dirty page whose write
+// fails stays in its slot, dirty, and the hand moves on; once the cache has an error, dirty pages are passed over
+// (their writes would fail too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error
+// already reports. One whose write timed out is dropped at once and its slot is never used again (kept in place with a
+// reference, it could never be locked, and a reader promoting it would wait forever). When none is left, CLAIMED (see
+// give_up).
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     uint64_t t0 = 0;
@@ -364,7 +364,7 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
 
 // v once its load has returned: the shuffle needs the value, so the lane waits for the load before the warp syncs
 // and the reference goes (a load still in flight would read the slot after an evictor refilled it; a fence does
-// the same at 17% of L1-hit throughput).
+// the same at a fraction of the L1-hit throughput).
 template <class T> __device__ inline T landed(T v)
 {
     static_assert(sizeof(T) <= 8, "scalar T");
@@ -406,7 +406,7 @@ template <class T, bool KEEP = false>
 __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
-    if (!KEEP && !in_range(c, p)) {  // the cursor checks before it takes: a second check cost P1 3% (EXP-lf-verify)
+    if (!KEEP && !in_range(c, p)) {  // the cursor checks before it takes; a second check slows its hit path
         slot = CLAIMED;
         return;
     }
@@ -478,7 +478,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             seen(c, p);
             if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
                 c.l1_dirty[i] = BAD;
-            // without a host tier a page read once goes first (mix: 6% fewer SSD reads); after a timeout the SSD may
+            // without a host tier a page read once goes first (fewer SSD reads); after a timeout the SSD may
             // still write slot i, so one more reference keeps it from being given to another page
             install(c, i, p, refs + (s == TIMEOUT), c.n2);
         }
@@ -554,7 +554,7 @@ public:
     }
 
     // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it
-    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element (nullptr past the array, or
+    // (e.g. 16-byte vectors, close to plain VRAM speed); returns its first element (nullptr past the array, or
     // when the warp gave up waiting for a slot: see access). No kernel may write the page meanwhile.
     template <class T> __device__ const T* page(uint64_t idx)
     {

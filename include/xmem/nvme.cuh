@@ -122,7 +122,7 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
             atomicExch(&q.sq_lock, 0);
         } else
             __nanosleep(64);
-        if (give_up)  // returning from inside the branch made BFS's warps hang (codegen: EXP-lf-verify)
+        if (give_up)  // returning from inside the branch made BFS's warps hang (codegen)
             return NOT_SENT;
     }
     while (vload(q.done[id]) != gen + 1) {
