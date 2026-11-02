@@ -1,117 +1,171 @@
-# xmem: GPU-initiated extended memory (VRAM + host RAM + SSD) on consumer GPUs
+# xmem
 
-GPU threads read and write a large array whose pages live in VRAM, host RAM or an NVMe SSD. The SSD keeps its
-Linux filesystem; the CPU sets things up and stays off the per-request path.
+GPU-initiated extended memory for CUDA: GPU threads read and write an array larger than VRAM whose pages live in
+VRAM, pinned host RAM or an NVMe SSD, and submit the SSD's commands themselves.
 
-## Data path
+xmem works on GeForce GPUs, and Linux keeps the SSD and its other partitions.
 
-| Access | Path |
+## How it works
+
+```mermaid
+flowchart LR
+    T["GPU threads"] -->|hit| L1["L1: VRAM"]
+    L1 -->|miss| L2["L2: pinned host RAM"]
+    L2 -->|"64 accesses: promote"| L1
+    L1 -->|evict| L2
+    L2 -->|"miss: NVMe read on a GPU-owned queue"| SSD[("NVMe SSD")]
+    SSD -->|"DMA into VRAM"| L1
+    L2 -->|"dirty: NVMe write"| SSD
+```
+
+- L2 pages are read and written in place over PCIe; after 64 accesses a page moves to L1 and keeps its L2 slot as a
+  shadow, so evicting it again costs nothing unless it was written.
+- On a miss, a GPU thread writes an NVMe read into its own submission queue and rings the doorbell; the SSD writes the
+  page and the completion straight into VRAM, where the GPU polls for it.
+- L2 evicts by clock with a second chance and frequency admission; dirty pages are written to the SSD from host RAM,
+  or from VRAM when there is no L2.
+- Submission queues are in host RAM and completion queues in VRAM, because root complexes route peer writes into GPU
+  memory more widely than peer reads of it.
+- The CPU sets up memory and queues, then stays off the request path.
+
+Kernel side:
+
+| File | Role |
 |---|---|
-| VRAM hit (L1) | GPU memory |
-| VRAM miss, RAM hit (L2) | the lanes read or write the element in pinned host RAM over PCIe (in place; a write marks the page dirty); after 64 such accesses the warp copies the page into VRAM and the RAM slot stays as its shadow |
-| RAM miss | a GPU thread writes an NVMe read into its own queue and rings the doorbell; the SSD DMAs into the VRAM page through its BAR1 bus address and posts the completion into VRAM, where the GPU polls it |
-| VRAM eviction | the page goes to RAM (victim tier): back to its shadow if it has one (copied only if written), else to a free or evicted RAM slot (clock; a page hit since the hand passed gets a second chance), unless it is clean and accessed less often than the page at the hand, which stays (frequency admission; the page is still on the SSD); dirty RAM pages are written to the SSD from RAM |
-
-Lanes of a warp look up their pages together; the warp copies pages between tiers (lanes interleaved, so PCIe sees
-whole 128-byte requests) and keeps several SSD reads in flight. `xmem::cursor` keeps each lane's page referenced
-across consecutive reads (no lookup, no atomics while the lane stays on its page; lanes may diverge);
-`cursor::page(idx)` hands out the held page's address for the caller's own loads (16-byte vectors over a whole page:
-97% of plain VRAM when everything fits in L1), and `cursor::try_page(idx)` the same only if the page is in L1 now
-(nullptr otherwise), so a kernel can work on those while some of its warps bring in the rest (a warp copies a page
-with the lanes that ask: let all of them ask). Call `xmem::access(c, idx, v, store)` once for lanes that read and
-lanes that write: lanes split across separate read and write calls copy pages with fewer lanes and wait apart.
-`xmem::flush` writes every dirty page to the SSD and then sends an NVMe Flush, so the data survives power loss; no
-filesystem is involved, the array is the partition's blocks.
-I/O errors are never silent: the first failed command's status stays in the cache until it is rebuilt
-(`xmem::error(c)`, `store::error()`; apps check it after their kernels). A read that fails (after two retries) leaves
-its page marked bad: served as it is until it leaves L1, then dropped, never kept in L2 or written back. A write that
-fails leaves its page dirty in L2 (flush tries it again; eviction passes dirty pages over once there is an error, and
-drops one unwritten only after two turns of the hand find nothing else); without a host tier a failed eviction write
-drops the page. A command with no completion within 10 s marks its queue dead: later commands on it fail at once (also
-one written but not yet sent to the SSD), and the slot it was reading into or writing from is never reused (the SSD may
-still access it; a page whose write timed out stays there, dirty, in L1, and is dropped from L2); the controller then
-needs a reset. So does a completion naming no command of its queue. Once every slot is kept so, a warp that finds none
-for 10 s gives up: its access changes nothing, `cursor::page` and `fill` return nullptr, and a dirty page leaving L1
-with no L2 slot left is dropped. An index past the array changes nothing and reports OUT_OF_RANGE.
-
-Writes leave from host RAM because a peer read of VRAM through BAR1 may not be routed by consumer root complexes,
-while peer writes into BAR1 are the common case; for the same reason each submission queue is one 4 KiB page of host
-RAM (the SSD reads it) and each completion queue is in VRAM (the SSD writes it). CPU role: reserve queues, pin memory,
-create queues, prefetch into RAM when useful, revoke, handle errors.
-
-## Why this works on GeForce
-
-`nvidia_p2p_get_pages_persistent` finds memory by GPU virtual address through a third-party P2P object in the
-owning client; the CUDA user-space driver creates none on GeForce, so the call fails with -EINVAL.
-`0002-nvidia-p2p-get-pages-fd.patch` adds `nvidia_p2p_get_pages_fd`: it takes the fd from
-`cuMemExportToShareableHandle` (or a Vulkan OPAQUE_FD export), imports the memory into the GPU's internal RM client
-and maps it through the BAR1 P2P object RM already keeps per GPU. `xmem.ko` pins that way and returns the bus
-addresses, so a peer device can write into VRAM (`tests/pins.cu`).
-Linux keeps the SSD: `0001-nvme-pci-reserve-io-queues.patch` asks the controller for `reserved_queues` extra I/O
-queues that Linux never creates, and `nvme_pci_peer_queue()` creates a pair on one of those IDs with interrupts off.
-`xmem.ko` calls it only for rings inside memory the same open file pinned, and deletes the queues before unpinning
-when the file is closed (also when the process dies).
+| `kernel/0001-nvme-pci-reserve-io-queues.patch` | Linux 7.3 `nvme`: `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them. |
+| `kernel/0002-nvidia-p2p-get-pages-fd.patch` | open-gpu-kernel-modules 595.112.07: `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`. |
+| `kernel/xmem.c` | `/dev/xmem`: pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes. |
 
 ## Layout
 
-| Dir | Contents |
+| Path | Contents |
 |---|---|
-| `kernel/` | `xmem.c` (pin VRAM and host pages, create GPU queues), `0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3), `0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07), `Makefile` |
-| `include/xmem/` | `nvme.cuh` (GPU threads submit NVMe commands and wait for them), `cache.cuh` (L1/L2/SSD pages behind `xmem::access` / `read` / `write` / `cursor`, `xmem::flush`), `host.h` (`xmem::device`: pins, queues and doorbells for a partition), `emu.cuh` (an NVMe controller played by the GPU, for machines without an SSD), `store.h` (`xmem::store`: the high-level object: SSD from the environment, L1/L2 sized from free VRAM and RAM, data put before the cache goes to L2 and reaches the SSD only if L2 is too small) |
-| `bench/` | `ssd.cu` (fill / check / random reads on a real SSD); `vm.cu`, `bfs.cu` (tiers, queues and BFS against an NVMe controller played by the GPU, with a set latency, IOPS and bandwidth ceiling, for machines without an SSD) |
-| `tests/` | `pins.cu` (bus addresses of pinned VRAM and host pages; refused requests), `nvme_soft.cu`, `cache_soft.cu` + `softnvme.h` (queue protocol and the three tiers against a CPU-emulated controller, for machines without an SSD) |
+| `include/xmem/` | The header-only library: `cache.cuh` (tiers and device API), `nvme.cuh` (GPU NVMe queues), `host.h` (`xmem::device`: pins, queues and doorbells for a partition), `store.h` (`xmem::store`), `emu.cuh` (an NVMe controller played by the GPU). |
+| `kernel/` | The patches and the `xmem` module. |
+| `tests/` | Correctness tests; `softnvme.h` is an NVMe controller played by a CPU thread. |
+| `bench/` | Benchmarks on a real or emulated SSD. |
 
-## Build and run
+## Requirements
+
+- Linux 7.3 source, and open-gpu-kernel-modules 595.112.07 source matching the installed driver.
+- CUDA toolkit.
+- An NVMe SSD with a partition no filesystem uses, or none (see `XMEM_EMU` and `XMEM_SOFT`).
+
+## Build
+
+`NVSRC` and `LINUX_SRC` are the two source trees above.
 
 ```sh
-# NVSRC = open-gpu-kernel-modules 595.112.07, same version as the installed driver
-patch -d $NVSRC -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C $NVSRC modules -j
-make -C kernel NVSRC=$NVSRC KSRC=/path/to/linux-7.3   # kernel/nvme/*.ko and kernel/xmem.ko
+patch -d "$NVSRC" -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C "$NVSRC" modules -j
+make -C kernel NVSRC="$NVSRC" KSRC="$LINUX_SRC"   # kernel/nvme/*.ko and kernel/xmem.ko
+make                                               # tests and benchmarks into build/
+```
+
+Load the modules:
+
+```sh
 sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
-sudo insmod $NVSRC/kernel-open/nvidia.ko && sudo insmod $NVSRC/kernel-open/nvidia-uvm.ko
-sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved_queues=8   # after modprobe nvme_auth
+sudo insmod "$NVSRC/kernel-open/nvidia.ko" && sudo insmod "$NVSRC/kernel-open/nvidia-uvm.ko"
+sudo modprobe nvme_auth
+sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved_queues=8
 sudo insmod kernel/xmem.ko
-nvcc -O2 -arch=native tests/pins.cu -lcuda -o pins && sudo ./pins 64       # MiB of VRAM to test
-nvcc -O2 -arch=native -Iinclude tests/nvme_soft.cu -lcuda -o nvme_soft && ./nvme_soft
-nvcc -O2 -arch=native -Iinclude tests/cache_soft.cu -lcuda -o cache_soft && ./cache_soft   # args: L1 L2 pages threads reads
-nvcc -O3 -arch=native -Iinclude bench/vm.cu -lcuda -o vm      # stress checks (field "wrong" must be 0):
-./vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000    # 20% writes, 60 us, 1M IOPS, 7 GB/s
-./vm page 4096 16384 262144 16384 16 8 60000 5 1000000 7000     # whole pages through cursor::page
-nvcc -O3 -arch=native -Iinclude bench/bfs.cu -lcuda -o bfs && ./bfs 22 16 8192 32768 8 60000 1000000 2 1024 7000
-XMEM_PAGE=16384 ./bfs 22 16 512 2048 8 60000 1000000 2         # 4096 warps on 512 L1 slots
 ```
 
-If the root filesystem is on the SSD, the nvme modules cannot be reloaded: install them, rebuild the initramfs and
-boot with `nvme.reserved_queues=N`.
+If the root filesystem is on the SSD, install the nvme modules, rebuild the initramfs and boot with
+`nvme.reserved_queues=N` instead.
 
-On the SSD (`fill` overwrites the partition; `xmem::device` refuses a mounted one or an array larger than it):
+## Usage
 
-```sh
-nvcc -O2 -arch=native -Iinclude bench/ssd.cu -lcuda -o ssd
-export XMEM_PART=nvme0n1p3 XMEM_QUEUES=8     # a partition no filesystem uses; reserved_queues >= XMEM_QUEUES
-export XMEM_PAGE=4096                        # page bytes, 512 to 65536; benches and tests read it too
-sudo -E ./ssd fill 262144 && sudo -E ./ssd check 262144 4096 16384      # 1 GiB
-sudo -E ./ssd rand 262144 4096 0 && sudo -E ./ssd rand 262144 4096 16384  # without and with the host tier
+```cpp
+#include "xmem/store.h"
+
+__global__ void fill(xmem::cache c, uint64_t n)
+{
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        xmem::write<uint64_t>(c, i, i);
+}
+
+int main()
+{
+    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // XMEM_EMU=1: the emulator's kernel never ends, so load ours first
+    cudaFree(0);
+    const uint64_t pages = 1 << 20;
+    xmem::store st(pages);  // the SSD from XMEM_PART or XMEM_EMU=1; L1 and L2 sized from free VRAM and RAM
+    cudaStream_t s;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    st.open();
+    st.start();
+    fill<<<256, 256, 0, s>>>(st.get(), pages * xmem::page_bytes(st.get()) / sizeof(uint64_t));
+    xmem::flush(st.get(), s);  // dirty pages to the SSD, then an NVMe Flush
+    cudaStreamSynchronize(s);
+    const unsigned err = st.error();
+    st.stop();
+    return err != 0;
+}
 ```
 
-Without an NVMe SSD, `XMEM_SOFT=1` lets a CPU thread play the controller (`tests/softnvme.h`) on any block device:
-the GPU side is unchanged and the pages really reach the disk, but timings are the CPU's, not an SSD's.
+Device API (`cache.cuh`):
 
-```sh
-sudo -E env XMEM_SOFT=1 XMEM_PART=loop0p2 ./ssd fill 131072 && sudo -E env XMEM_SOFT=1 XMEM_PART=loop0p2 ./ssd check 131072 4096 16384
-```
+| Call | Use |
+|---|---|
+| `xmem::read<T>(c, i)`, `xmem::write<T>(c, i, v)` | One element. |
+| `xmem::access<T>(c, i, v, store)` | Lanes that read and lanes that write, in one call; separate calls copy pages with fewer lanes. |
+| `xmem::cursor` | Keeps each lane's page across accesses; `page(i)` returns the whole page for the caller's own loads, `try_page(i)` only if it is in L1. |
+| `xmem::flush(c, stream)` | Writes every dirty page, then sends an NVMe Flush. |
+| `xmem::error(c)` | The first failed command's status, 0 if none. |
 
-`bench/ssd.sh` runs the setup checks, the tests and fill / check / rand per page size in one go and prints the
-machine's details with them (environment: see the script): `sudo -E bench/ssd.sh | tee ssd.log`.
+`xmem::store` puts data made before the cache in L2 (`put`, `commit`) and writes it to the SSD only if L2 is too
+small; `tests/store.cu` shows the whole sequence. With neither `XMEM_PART` nor `XMEM_EMU` there is no SSD, and every
+page must be put before `open()`.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `XMEM_PART` | | Partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted. |
+| `XMEM_QUEUES` | 8 | GPU queues; at most `reserved_queues`. |
+| `XMEM_PAGE` | 4096 | Page bytes, a power of two from 512 to 65536, not below the drive's block. |
+| `XMEM_NVME`, `XMEM_QID` | from sysfs | Controller PCI address and first free queue ID, where sysfs lacks them (multipath). |
+| `XMEM_EMU` | 0 | `xmem::store`: 1 runs an SSD played by the GPU over host RAM, with `XMEM_EMU_LAT_NS`, `XMEM_EMU_IOPS`, `XMEM_EMU_MBPS`. |
+| `XMEM_HOST_RESERVE_GIB` | 4 | `xmem::store`: host RAM left free when sizing L2. |
+| `XMEM_VRAM_RESERVE_MIB` | 512 | `xmem::store`: VRAM left free when sizing L1. |
+| `XMEM_SOFT` | 0 | `bench/ssd`: 1 lets a CPU thread play the controller on any block device. |
+
+`XMEM_TIMEOUT_NS` (default 10 s) is set at build time.
+
+## Tests and benchmarks
+
+| Command | Checks |
+|---|---|
+| `sudo build/tests/pins 64` | Bus addresses of pinned VRAM and host pages, and refused requests (needs the modules). |
+| `build/tests/nvme_soft` | The GPU queue protocol against a CPU-played controller. |
+| `build/tests/cache_soft` | The three tiers, warm start and fault handling against a CPU-played controller. |
+| `build/tests/store 65536` | `xmem::store` end to end, on the SSD the environment names (none, `XMEM_EMU` or `XMEM_PART`). |
+| `sudo -E build/bench/ssd fill\|check\|rand ...` | Fill, check and random reads on `XMEM_PART`. |
+| `build/bench/vm ...`, `build/bench/bfs ...` | Tiers, queues and BFS against a GPU-played SSD with a set latency, IOPS and bandwidth. |
+| `sudo -E bench/ssd.sh` | Setup checks, tests and SSD runs per page size, in one log. |
+
+Each program's arguments are in its header comment. A stress check:
+`build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000` must report 0 in the `wrong` column.
+
+## Errors
+
+- The first failed command's status stays in the cache; check `xmem::error` or `store::error()` after your kernels.
+- A read that fails after two retries leaves its page bad: served until it leaves L1, then dropped.
+- A write that fails leaves its page dirty, and `xmem::flush` tries it again.
+- A command with no completion within `XMEM_TIMEOUT_NS`, or a completion for an unknown command, marks its queue dead:
+  later commands on it fail at once, slots the SSD may still access are never reused, and the controller needs a reset.
+- After an error, eviction may drop dirty pages unwritten, and a warp that finds no free slot for `XMEM_TIMEOUT_NS`
+  gives up: its access changes nothing and `cursor::page` returns `nullptr`.
+- An index past the array changes nothing and reports `OUT_OF_RANGE`.
 
 ## Limits
 
-- Pinned VRAM at any time is bounded by BAR1 (256 MiB without Resizable BAR; all of VRAM with it).
-- Addresses are mapped for the SSD (`nvidia_p2p_dma_map_pages`, `dma_map_page`), so the IOMMU may stay on; checked on
-  the dev VM only without an IOMMU (there they equal the bus addresses).
-- A controller reset deletes the GPU's queues; the GPU sees timeouts.
-- Pages are 512 B to 64 KiB (`XMEM_PAGE`, not below the drive's block; under 4 KiB slots share 4 KiB pieces, over
-  8 KiB each slot has a PRP list in host RAM, read by the SSD). With
-  fewer L1 slots than warps that access the cache, warps wait for slots: correct, but far slower.
-- The page table is in VRAM, 9 bytes per page of the array (2.25 GiB for 1 TiB of 4 KiB pages).
-- The direct path trusts the GPU program, which builds NVMe commands; untrusted programs use the broker in `bam`.
+- Pinned VRAM is bounded by BAR1: 256 MiB without Resizable BAR.
+- Bus addresses go through the DMA API, but only systems without an IOMMU have been tested.
+- A controller reset deletes the GPU's queues.
+- With fewer L1 slots than warps using the cache, warps wait for slots.
+- The page table takes 9 bytes of VRAM per page.
+- The GPU program builds NVMe commands itself, so it must be trusted.
+
+Tested on an RTX 4070 SUPER with a WD SN850, including NVMe writes from VRAM.
