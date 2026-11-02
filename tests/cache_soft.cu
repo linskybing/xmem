@@ -161,6 +161,13 @@ __global__ void reread(xmem::cache c, uint64_t first, uint64_t n, unsigned times
             (void) xmem::read<uint64_t>(c, p * words(c) + xmem::lane_id());
 }
 
+// One warp asks a cursor for page p; got_page: whether it got it.
+__global__ void one_page(xmem::cache c, uint64_t p, unsigned long long* got_page)
+{
+    xmem::cursor cur(c);
+    *got_page = cur.page<uint64_t>(p * words(c)) != nullptr;
+}
+
 __global__ void past_end(xmem::cache c, unsigned long long* got_page)
 {
     (void) xmem::read<uint64_t>(c, c.pages * words(c));
@@ -243,7 +250,7 @@ size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool f
 // fail reports the error and keeps the pages dirty in the cache (still read right), so a flush after the faults stop
 // writes them; (2) a page whose read failed is dropped when it leaves L1, not moved to L2 (where it would be served
 // later), so once reads work again it reads right; (3) a controller that stops answering times the warps out (TIMEOUT) instead of hanging them, and I/O on the
-// queues after that fails at once; (4)-(7) controller faults and a bad index, below. True if all hold.
+// queues after that fails at once; (4)-(8) controller faults and a bad index, below. True if all hold.
 bool faults(size_t page_len)
 {
     const uint64_t pages = 4096;
@@ -418,6 +425,38 @@ bool faults(size_t page_len)
         printf("faults, past the array: error 0x%x, bytes past the page table changed %u, page() gave a page %llu\n", e,
                touched, wrong[0]);
         ok = ok && e == xmem::OUT_OF_RANGE && !touched && !wrong[0];
+    }
+    // (8) every slot kept by a command that timed out (the controller stops answering): reads fill L1 (32 slots, no L2;
+    // a cursor's page() then returns nullptr), or L1 evictions write back L2's 8 dirty pages. Warps that then find no
+    // slot give up after TIMEOUT_NS (the cache has an error) instead of waiting forever.
+    for (uint32_t n2 : {0u, 8u}) {
+        soft_device d(fd, page_len, n2 ? 64 : 32, n2, pages);
+        const xmem::cache& c = d.get();
+        if (n2) {
+            flip<<<64, 256>>>(c, 3200, 72);  // L1 and L2 full of dirty pages
+            CK(cudaDeviceSynchronize() == cudaSuccess);
+        }
+        d.controller().stalled = true;
+        wrong[0] = 0;
+        if (n2)
+            flip<<<64, 256>>>(c, 3300, 64);
+        else {
+            check<<<64, 256>>>(c, 3300, 64, false, wrong + 1);  // what it reads is not checked
+            one_page<<<1, 32>>>(c, 3400, wrong);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t0) < 6e-9 * xmem::TIMEOUT_NS)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool live = cudaStreamQuery(0) == cudaSuccess;
+        const unsigned e = xmem::error(c);
+        printf("faults, no slot left (%s): error 0x%x after %.1f s, page() gave a page %llu, %s\n", n2 ? "L2" : "no L2",
+               e, seconds(t0), wrong[0], live ? "returned" : "HUNG");
+        if (!live) {  // its kernel spins: nothing after this can run
+            printf("CACHE FAILED\n");
+            fflush(stdout);
+            _exit(1);
+        }
+        ok = ok && e == xmem::TIMEOUT && !wrong[0];
     }
     cudaFree(wrong);
     close(fd);

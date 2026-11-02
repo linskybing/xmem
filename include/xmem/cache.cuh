@@ -178,6 +178,17 @@ __device__ inline void seen(const cache& c, uint64_t p)
         c.freq[p] = f + 1;
 }
 
+// For a warp that keeps finding no slot (one lane calls it, t0 = 0 at first): true once the cache has an error and
+// the warp has waited TIMEOUT_NS. Slots kept by commands that timed out are never freed: when all are, it would wait
+// forever (EXP-G6a); without an error every slot comes free again, so waiting is safe.
+__device__ inline bool give_up(const cache& c, uint64_t& t0)
+{
+    const uint64_t t = now();
+    if (!t0)
+        t0 = t;
+    return t - t0 > TIMEOUT_NS && vload(*c.error);
+}
+
 // A free L2 slot for page q, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets
 // a second chance (mix: 15% fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write
 // (mixed reads and writes: +12%, a third fewer SSD writes); after that any page not in use goes. The hand halves the
@@ -187,9 +198,10 @@ __device__ inline void seen(const cache& c, uint64_t p)
 // dirty, and the hand moves on; once the cache has an error, dirty pages are passed over (their writes would fail
 // too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error already reports. One whose
 // write timed out is dropped at once and its slot is never used again (kept in place with a reference, it could never
-// be locked, and a reader promoting it would wait forever: EXP-G6a).
+// be locked, and a reader promoting it would wait forever: EXP-G6a). When none is left, CLAIMED (see give_up).
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
+    uint64_t t0 = 0;
     for (uint32_t step = 0;; step++) {
         uint32_t j = 0, got = 0;
         if (lane_id() == leader) {
@@ -221,6 +233,8 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                     got = !s;
                 }
             }
+            if (!got && step >= 2 * c.n2 + 64 && give_up(c, t0))
+                got = 2;  // a dirty q is then dropped (evict_l1), a loss c.error already reports
         }
         if ((got = __shfl_sync(mask, got, leader)))
             return got == 2 ? CLAIMED : __shfl_sync(mask, j, leader);
@@ -380,8 +394,9 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
 // and released at once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one
 // reference on its page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in
 // one atomic; each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are
-// dropped (slot CLAIMED), so warps that each hold some pages cannot block one another. use: what the caller does with
-// the page.
+// dropped (slot CLAIMED), so warps that each hold some pages cannot block one another. A warp that gives up waiting
+// for a slot (give_up) does nothing for the lanes still missing, as past the array, and gives them slot BUSY. use: what
+// the caller does with the page.
 enum page_use : uint8_t {
     ELEMENT,    // an element: an L2 page is read in place until it earns promotion
     WHOLE,      // reads all of it: an L2 page is promoted at once (reading it in place would move as many bytes)
@@ -434,6 +449,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         c.freq[p] = f + 1;
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
+    uint64_t t0 = 0;  // when the warp began finding no slot (see give_up)
     for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
         for (unsigned t = miss; t && __popc(reads) < batch; t &= t - 1) {
@@ -473,10 +489,20 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         if (!KEEP && reads >> lane & 1)
             unref(c, p);
         miss &= ~(got | reads);
-        if (miss && !(got | reads)) {
+        if (got | reads)
+            t0 = 0;
+        else if (miss) {
             if (KEEP && lane == head && i != CLAIMED) {  // never wait holding pages: the slot another warp needs
                 unref(c, p, refs);
                 i = CLAIMED;
+            }
+            bool stop = false;
+            if (lane == __ffs(mask) - 1)
+                stop = give_up(c, t0);
+            if (__shfl_sync(mask, stop, __ffs(mask) - 1)) {
+                if (miss >> lane & 1)
+                    i = BUSY;  // nothing done for its group
+                break;
             }
             __nanosleep(256);
         }
@@ -528,8 +554,8 @@ public:
     }
 
     // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it
-    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element (nullptr past the array).
-    // No kernel may write the page meanwhile.
+    // (e.g. 16-byte vectors: a full scan at 97% of plain VRAM); returns its first element (nullptr past the array, or
+    // when the warp gave up waiting for a slot: see access). No kernel may write the page meanwhile.
     template <class T> __device__ const T* page(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
@@ -537,7 +563,8 @@ public:
         if (!in_range(c_, byte >> c_.shift))
             return nullptr;
         while (byte >> c_.shift != page_)
-            take(byte, v, WHOLE);  // retried while L1 has no slot to give
+            if (!take(byte, v, WHOLE))  // retried while L1 has no slot to give
+                return nullptr;
         return (const T*) data_;
     }
 
@@ -572,7 +599,7 @@ public:
 
     // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
     // stores before the cursor moves on (appends, output pages): one not cached is not read from the SSD first.
-    // nullptr past the array.
+    // nullptr as for page.
     template <class T> __device__ T* fill(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
@@ -580,7 +607,8 @@ public:
         if (!in_range(c_, byte >> c_.shift))
             return nullptr;
         do
-            take(byte, v, OVERWRITE);
+            if (!take(byte, v, OVERWRITE))
+                return nullptr;
         while (byte >> c_.shift != page_);
         return (T*) data_;
     }
@@ -588,14 +616,15 @@ public:
 private:
     static constexpr uint64_t NONE = ~0ull;
 
-    // Holds element idx's page (writing v there to OVERWRITE it, which marks it dirty).
-    template <class T> __device__ void take(uint64_t idx, T& v, page_use use)
+    // Holds element idx's page (writing v there to OVERWRITE it, which marks it dirty); false if the warp gave up.
+    template <class T> __device__ bool take(uint64_t idx, T& v, page_use use)
     {
         release();
         uint32_t slot;
         access<T, true>(c_, idx, v, use == OVERWRITE, slot, use);
-        page_ = slot == CLAIMED ? NONE : idx * sizeof(T) >> c_.shift;  // CLAIMED: let go while waiting for a slot
+        page_ = slot == CLAIMED || slot == BUSY ? NONE : idx * sizeof(T) >> c_.shift;  // CLAIMED: let go to wait
         data_ = (slot & TIER) == L2 ? c_.l2 + ((size_t) (slot & ~TIER) << c_.shift) : c_.l1 + ((size_t) slot << c_.shift);
+        return slot != BUSY;
     }
 
     __device__ void release()
