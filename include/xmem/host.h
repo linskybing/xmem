@@ -29,7 +29,7 @@
 
 namespace xmem {
 
-struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; };  // pci: DMA device
+struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
@@ -108,7 +108,7 @@ public:
         cuck(cuMemSetAccess(vram_, vram_len_, &access, 1), "VRAM access");
         cuck(cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0), "export VRAM");
         std::vector<uint64_t> vbus(vram_len_ >> 16);
-        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data(), dma_dev, 0};
+        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data(), dma_dev, 0, (uint64_t) vram_};
         if (ioctl(fd_, XMEM_PIN, &pin))
             fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
         close(vfd);
