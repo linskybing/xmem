@@ -29,6 +29,19 @@
 
 namespace xmem {
 
+// Makes stream s wait, on no SM and no CPU, until a queue that has completed `done` commands has posted n more: the
+// controller posts in ring order, so the phase bit of the last one's entry (DW3 bit 16) flips last. cq: the queue's
+// completion ring in VRAM. Kernels launched on s after this find their completions posted (nvme_take does not wait).
+// shortcut: no timeout, a controller that never answers stalls s; a watchdog that flips the slot is needed before
+// this runs unattended.
+inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
+{
+    const uint64_t last = done + n - 1;
+    const bool one = !(last / QD & 1);  // the phase a new entry carries on this pass of the ring
+    return cuStreamWaitValue32(s, cq + last % QD * 16 + 12, one ? 1u << 16 : ~(1u << 16),
+                               one ? CU_STREAM_WAIT_VALUE_AND : CU_STREAM_WAIT_VALUE_NOR);
+}
+
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };

@@ -91,19 +91,21 @@ __device__ inline unsigned timed_out(nvme_queue& q, unsigned s = TIMEOUT)
     return s;
 }
 
-// One command (nblocks in LBA units, at most 65536); returns the NVMe status (0 = success), TIMEOUT (sent, not
-// completed in time) or NOT_SENT (never sent: the queue timed out before, or did before this entry was published).
-__device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
-                                   uint64_t prp1, uint64_t prp2)
+// First half of a command (nblocks in LBA units, at most 65536): writes its entry and publishes it. Returns its ring
+// position for nvme_take, or NO_POS when it was never sent (the queue timed out before, or did before this entry was
+// published). A kernel may end between the halves, so nothing has to stay on an SM while the SSD works.
+constexpr unsigned long long NO_POS = ~0ull;
+__device__ inline unsigned long long nvme_submit(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
+                                                 uint64_t prp1, uint64_t prp2)
 {
     if (vload(q.dead))
-        return NOT_SENT;
+        return NO_POS;
     const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
     while (vload(q.free[id]) != gen)  // the id's previous command has been consumed
         if (now() - t0 > TIMEOUT_NS || vload(q.dead))
-            return timed_out(q, NOT_SENT);  // its ring entry is never written: nothing after it is published
+            return timed_out(q, 0), NO_POS;  // its ring entry is never written: nothing after it is published
 
     uint4* e = q.sq + pos % QD * 4;
     e[0] = make_uint4(op | id << 16, nsid, 0, 0);
@@ -123,8 +125,18 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
         } else
             __nanosleep(64);
         if (give_up)  // returning from inside the branch made BFS's warps hang (codegen)
-            return NOT_SENT;
+            return NO_POS;
     }
+    return pos;
+}
+
+// Second half: the NVMe status (0 = success) of the command nvme_submit put at pos, or TIMEOUT (not completed in time).
+// It waits only if the completion is not posted yet: after a stream-ordered wait for it (host.h, nvme_wait) it returns
+// at once.
+__device__ inline unsigned nvme_take(nvme_queue& q, unsigned long long pos)
+{
+    const unsigned id = pos % IDS, gen = pos / IDS;
+    const uint64_t t0 = now();
     while (vload(q.done[id]) != gen + 1) {
         if (!vload(q.cq_lock) && atomicCAS(&q.cq_lock, 0, 1) == 0) {
             nvme_reap(q);
@@ -138,6 +150,14 @@ __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uin
     __threadfence();
     atomicExch(&q.free[id], gen + 1);
     return s;
+}
+
+// One command, waited for in place; returns the NVMe status, TIMEOUT (sent, not completed in time) or NOT_SENT.
+__device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
+                                   uint64_t prp1, uint64_t prp2)
+{
+    const unsigned long long pos = nvme_submit(q, nsid, op, lba, nblocks, prp1, prp2);
+    return pos == NO_POS ? NOT_SENT : nvme_take(q, pos);
 }
 
 }  // namespace xmem
