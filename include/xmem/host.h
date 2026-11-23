@@ -60,7 +60,7 @@ public:
         if (!part)
             fail("set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3");
         const std::string sys = std::string("/sys/class/block/") + part;
-        const bool whole = access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
+        const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
         const std::string disk = whole ? sys : sys + "/..";
         const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
         c_.shift = page_shift();
