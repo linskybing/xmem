@@ -1,7 +1,7 @@
 // Host setup of xmem::cache on an NVMe SSD that Linux keeps: pins VRAM (completion queues + L1)
 // and host RAM (submission queues + L2) through /dev/xmem, creates GPU queues on reserved queue
 // IDs (0001 patch, nvme.reserved_queues) and maps the controller's doorbells into the GPU.
-// Environment: XMEM_PART, the partition that holds the array (e.g. nvme0n1p3; must not be mounted),
+// Environment: XMEM_PART, the partition or whole namespace that holds the array (e.g. nvme0n1p3; must not be mounted),
 // XMEM_QUEUES, GPU queues (default 8), and XMEM_PAGE, page bytes (default 4096, see page_shift).
 // The rest comes from sysfs: start LBA, LBA size, largest transfer, namespace, controller PCI address
 // and the first queue ID above Linux's own; XMEM_NVME (PCI address) and XMEM_QID override the last two
@@ -59,7 +59,9 @@ public:
         const char* part = getenv("XMEM_PART");
         if (!part)
             fail("set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3");
-        const std::string sys = std::string("/sys/class/block/") + part, disk = sys + "/..";
+        const std::string sys = std::string("/sys/class/block/") + part;
+        const bool whole = access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
+        const std::string disk = whole ? sys : sys + "/..";
         const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
         c_.shift = page_shift();
         const size_t page = page_bytes(c_);
@@ -81,7 +83,7 @@ public:
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
         const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
         const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
-        c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
+        c_.lba0 = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
         if (c_.nq > 16)
             fail("at most 16 queues (one 64 KiB VRAM page of page-aligned completion queues)");
