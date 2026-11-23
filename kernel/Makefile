@@ -1,17 +1,26 @@
 # make NVSRC=<open-gpu-kernel-modules 595.112.07 with 0002, built> KSRC=<linux-7.3 source>
 #   -> nvme/nvme.ko, nvme/nvme-core.ko (0001: reserved_queues, nvme_pci_peer_queue) and xmem.ko
 obj-m := xmem.o
-# STOCK=1: stock nvidia.ko (no 0002), NVSRC = its source dir holding nvidia/nv-p2p.h and Module.symvers
+# STOCK=1: stock nvidia.ko (no 0002); NVSRC = its source dir holding nvidia/nv-p2p.h, NVSYM = its Module.symvers
+# ALT=1: the patched nvme-pci as its own module xmem_nvme (driver name xmem_nvme, no device table, so it binds only by
+#   driver_override) beside a stock nvme.ko that stays loaded (a system that boots from NVMe); PATCH: the 0001 for KSRC
 ccflags-y := -I$(NVSRC)/kernel-open/nvidia -I$(NVSRC)/nvidia $(if $(STOCK),-DXMEM_STOCK_P2P)
+NVSYM ?= $(NVSRC)/kernel-open/Module.symvers
+PATCH ?= 0001-nvme-pci-reserve-io-queues.patch
 KDIR ?= /lib/modules/$(shell uname -r)/build
 .PHONY: all nvme clean
 all: nvme
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules \
-		KBUILD_EXTRA_SYMBOLS="$(NVSRC)/kernel-open/Module.symvers $(CURDIR)/nvme/Module.symvers"
+		KBUILD_EXTRA_SYMBOLS="$(NVSYM) $(CURDIR)/nvme/Module.symvers"
 nvme:
-	test -f "$(NVSRC)/kernel-open/Module.symvers" && test -f "$(KSRC)/drivers/nvme/host/pci.c"
+	test -f "$(NVSYM)" && test -f "$(KSRC)/drivers/nvme/host/pci.c"
 	rm -rf nvme && cp -r $(KSRC)/drivers/nvme/host nvme
-	patch -d nvme -p4 < 0001-nvme-pci-reserve-io-queues.patch
+	patch -d nvme -p4 < $(PATCH)
+ifdef ALT
+	sed -i 's/^\t\.name\t\t= "nvme",/\t.name\t\t= "xmem_nvme",/; /^MODULE_DEVICE_TABLE(pci, nvme_id_table);/d' nvme/pci.c
+	grep -q '"xmem_nvme"' nvme/pci.c
+	printf 'obj-m := xmem_nvme.o\nxmem_nvme-y := pci.o\n' > nvme/Makefile
+endif
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/nvme modules
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
