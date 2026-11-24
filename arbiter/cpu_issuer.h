@@ -96,8 +96,8 @@ public:
         }
         if (!q)
             return false;
-        uint64_t piece[16];
-        const unsigned n = ex_.pieces(c, piece, 16);
+        uint64_t piece[64];  // up to 256 KiB in 4 KiB pieces; the Extents' max transfer sets the real limit
+        const unsigned n = ex_.pieces(c, piece, 64);
         if (n == 0 || n * NVME_PAGE != c.bytes || n > 1 + 4096 / 8)
             throw std::logic_error("cpu issuer: command pieces do not match its size");
         const unsigned id = q->free.back();

@@ -40,6 +40,7 @@ struct Config {
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more
     bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
     double ewma_alpha = 0.02;      //   its weight per completion
+    bool fifo = false;             // baseline: commands go in arrival order across tenants (no fairness, no caps)
     bool charge_to_cause = false;  // with calibrate: a read's extra time while writes are in flight is charged to the
                                    //   writers (per-write interference cost), not to the reader (README)
 };
@@ -74,6 +75,7 @@ public:
         if (t.q.empty())
             t.start = std::max(v_, t.finish);  // a tenant that was idle starts at the current virtual time
         t.q.push_back(x);
+        if (c_.fifo) order_.push_back(x.tenant);
     }
 
     // The next command to send, or false when none may go now (drive full, all empty, or every backlogged tenant capped).
@@ -87,7 +89,13 @@ public:
                 t.used = 0;
         }
         T* best = nullptr;
+        if (c_.fifo) {
+            if (order_.empty()) return false;
+            best = &t_[order_.front()];
+            order_.pop_front();
+        }
         for (T& t : t_) {
+            if (c_.fifo) break;
             if (t.q.empty() || (c_.static_partition && t.inflight >= t.slots) ||
                 (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate))
                 continue;
@@ -174,6 +182,7 @@ private:
     std::vector<double> ratio_;  // per class: observed / predicted, EWMA (1 without calibration)
     double interf_ = 0, pending_ = 0;  // charge_to_cause: per-write charge (EWMA), reads' extra time since the last write
     unsigned writes_ = 0;              // writes in flight
+    std::deque<uint32_t> order_;       // fifo: tenants in command arrival order
     double v_ = 0, win0_ = 0;
     unsigned inflight_ = 0;
 };
