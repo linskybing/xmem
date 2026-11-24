@@ -111,6 +111,7 @@ public:
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        prop.allocFlags.gpuDirectRDMACapable = 1;  // stock nvidia_p2p_get_pages_persistent refuses VMM memory without it (EINVAL)
         size_t gran;
         cuck(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
         vram_len_ = ((64 << 10) + (size_t) n1 * page + gran - 1) / gran * gran;
