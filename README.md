@@ -174,3 +174,9 @@ Each program's arguments are in its header comment. A stress check:
 - The GPU program builds NVMe commands itself, so it must be trusted.
 
 Tested on an RTX 4070 SUPER with a WD SN850, including NVMe writes from VRAM.
+
+Known issue (H100 box, 2026-11-24, not fixed): GPU threads that wait in `nvme_take` for completions not yet posted can
+hit the 10 s command timeout when many wait at once (`nvme_io` with 8 blocks x 63 threads per drive at 3 drives; one
+persistent block with 18 lanes each taking its own queue; once at 1 drive, 16 KiB). The stream-ordered path (take only
+after `nvme_wait`) has not shown it. Cause unknown; see xmem-3tier EXP-H2 prereg-h3.md change e and
+raw/comp-b-single-sm-20261124.txt.
