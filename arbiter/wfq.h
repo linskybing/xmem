@@ -1,0 +1,133 @@
+// Node-level P2P issue point: weighted fair queuing of tenants' NVMe commands in device time.
+// One Wfq per drive. Tenants enqueue commands; the issuer asks pick() for the next command whenever the drive has fewer
+// than `depth` commands in flight, and reports each completion with done(). Data never passes through here: a command
+// carries the VRAM bus addresses (PRPs) the SSD DMAs into.
+// Cost of a command = c0 + slope x bytes for its class (read / write), from measured latency, so a tenant's share is
+// of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
+// tag max(V, its last finish tag); finish = start + cost / weight; the command with the smallest start tag goes next; V is
+// the start tag of the command last dispatched. Work-conserving by construction: an idle tenant's share goes to the others.
+// Ablation switches (Config): bytes instead of device time; no lending (a tenant may not use more than its weight's share
+// of a window even when the others are idle); a static queue partition (tenant t only on its own slice of the depth).
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <stdexcept>
+#include <vector>
+
+namespace xmem::arbiter {
+
+struct Cmd {
+    uint32_t tenant;
+    uint8_t op;            // NVMe opcode: 0x02 read, 0x01 write
+    uint64_t lba;
+    uint32_t bytes;
+    uint64_t prp1, prp2;   // VRAM bus addresses (P2P); the arbiter never touches the data
+    uint64_t tag;          // caller's id, returned on completion
+};
+
+struct Class { double c0_ns, ns_per_byte; };  // measured: latency = c0 + slope x bytes
+
+struct Config {
+    unsigned depth = 378;          // commands in flight on the drive (the matched depth of EXP-H2)
+    Class read{0, 0}, write{0, 0};
+    bool bytes_only = false;       // ablation: account bytes, not device time
+    bool lending = true;           // ablation off: cap each tenant at its share of every window
+    double window_ns = 1e6;        //   the window for that cap
+    double device_rate = 1;        //   device time the drive serves per ns of wall time (its parallelism), calibrated
+    bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more
+};
+
+class Wfq {
+public:
+    Wfq(Config c, std::vector<double> weights) : c_(c), t_(weights.size())
+    {
+        if (weights.empty() || c.depth == 0)
+            throw std::invalid_argument("arbiter: no tenants or depth 0");
+        double sum = 0;
+        for (double w : weights) {
+            if (!(w > 0))
+                throw std::invalid_argument("arbiter: weights must be > 0");
+            sum += w;
+        }
+        for (size_t i = 0; i < t_.size(); i++) {
+            t_[i].w = weights[i];
+            t_[i].share = weights[i] / sum;
+            t_[i].slots = std::max(1u, unsigned(c.depth * t_[i].share));
+        }
+    }
+
+    // A tenant's command, validated at this boundary (the tenant is not trusted).
+    void enqueue(const Cmd& x)
+    {
+        if (x.tenant >= t_.size() || x.bytes == 0 || (x.op != 0x01 && x.op != 0x02))
+            throw std::invalid_argument("arbiter: bad command");
+        T& t = t_[x.tenant];
+        // shortcut: std::deque allocates a block every few hundred commands; a fixed ring per tenant once the issuer exists
+        if (t.q.empty())
+            t.start = std::max(v_, t.finish);  // a tenant that was idle starts at the current virtual time
+        t.q.push_back(x);
+    }
+
+    // The next command to send, or false when none may go now (drive full, all empty, or every backlogged tenant capped).
+    bool pick(double now_ns, Cmd& out)
+    {
+        if (inflight_ >= c_.depth)
+            return false;
+        if (!c_.lending && now_ns - win0_ >= c_.window_ns) {
+            win0_ = now_ns;
+            for (T& t : t_)
+                t.used = 0;
+        }
+        T* best = nullptr;
+        for (T& t : t_) {
+            if (t.q.empty() || (c_.static_partition && t.inflight >= t.slots) ||
+                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate))
+                continue;
+            if (!best || t.start < best->start)
+                best = &t;
+        }
+        if (!best)
+            return false;
+        out = best->q.front();
+        best->q.pop_front();
+        const double cost = this->cost(out);
+        v_ = best->start;
+        best->finish = best->start + cost / best->w;
+        best->start = best->finish;  // the next command of a still-backlogged tenant
+        best->used += cost;
+        best->inflight++, inflight_++;
+        best->served += cost;
+        return true;
+    }
+
+    void done(uint32_t tenant)
+    {
+        if (tenant >= t_.size() || !t_[tenant].inflight)
+            throw std::logic_error("arbiter: completion without a command in flight");
+        t_[tenant].inflight--, inflight_--;
+    }
+
+    double cost(const Cmd& x) const
+    {
+        if (c_.bytes_only)
+            return x.bytes;
+        const Class& k = x.op == 0x01 ? c_.write : c_.read;
+        return k.c0_ns + k.ns_per_byte * x.bytes;
+    }
+    double served(uint32_t tenant) const { return t_.at(tenant).served; }  // accounted cost dispatched so far
+    unsigned inflight() const { return inflight_; }
+
+private:
+    struct T {
+        double w = 1, share = 1, start = 0, finish = 0, used = 0, served = 0;
+        unsigned slots = 1, inflight = 0;
+        std::deque<Cmd> q;
+    };
+    Config c_;
+    std::vector<T> t_;
+    double v_ = 0, win0_ = 0;
+    unsigned inflight_ = 0;
+};
+
+}  // namespace xmem::arbiter
