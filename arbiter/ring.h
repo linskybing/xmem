@@ -1,0 +1,58 @@
+// Per-tenant request and completion rings between a tenant process and the arbiter: single producer, single consumer,
+// fixed capacity, in shared memory (the caller maps it, e.g. shm_open + mmap; the layout is trivially copyable).
+// Requests name an extent the tenant registered and an offset in it, never a bus address.
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <type_traits>
+
+namespace xmem::arbiter {
+
+struct Req {
+    uint64_t tag;     // the tenant's id, returned in its completion
+    uint64_t lba;     // relative to the tenant's drive extent
+    uint64_t offset;  // bytes into the VRAM extent
+    uint32_t extent;  // an extent id the tenant registered
+    uint32_t bytes;
+    uint8_t op;       // 0x02 read, 0x01 write
+};
+
+struct Cpl {
+    uint64_t tag;
+    uint16_t status;  // NVMe status, or 0xffff: rejected by the arbiter's checks
+};
+
+constexpr uint16_t REJECTED = 0xffff;
+
+template <class T, unsigned N> struct Ring {
+    static_assert((N & (N - 1)) == 0 && std::is_trivially_copyable_v<T>, "power-of-two capacity, plain entries");
+    std::atomic<uint64_t> head{0}, tail{0};  // consumer advances head, producer advances tail
+    T slot[N];
+
+    bool push(const T& x)
+    {
+        const uint64_t t = tail.load(std::memory_order_relaxed);
+        if (t - head.load(std::memory_order_acquire) == N)
+            return false;
+        slot[t % N] = x;
+        tail.store(t + 1, std::memory_order_release);
+        return true;
+    }
+    bool pop(T& x)
+    {
+        const uint64_t h = head.load(std::memory_order_relaxed);
+        if (h == tail.load(std::memory_order_acquire))
+            return false;
+        x = slot[h % N];
+        head.store(h + 1, std::memory_order_release);
+        return true;
+    }
+};
+
+// One tenant's shared region: requests in, completions out.
+template <unsigned N = 1024> struct TenantRings {
+    Ring<Req, N> req;
+    Ring<Cpl, N> cpl;
+};
+
+}  // namespace xmem::arbiter

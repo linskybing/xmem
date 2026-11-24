@@ -162,6 +162,28 @@ int main()
         check(rel(s[0], 0.5) > 0.05, "without calibration, interference breaks the device-time band (a known limit)");
     }
 
+    puts("E. charge interference to its cause (C's drive; the reader runs alone for 20 ms, then the writer joins; cap 32)");
+    {
+        Tenant late = wr16; late.on = 2e7;
+        struct Arm { const char* name; double x; bool cause; } arms[] = {
+            {"no interference (baseline)", 1.0, false}, {"charge to victim (ablation)", 2.0, false}, {"charge to cause", 2.0, true}};
+        double base_rd = 0, vic_rd = 0, cause_rd = 0, cause_charge = 0;
+        const double wbase = sim::service(c.classes, 0x01, 16384);
+        for (const Arm& a : arms) {
+            Config k = c32; k.calibrate = true; k.charge_to_cause = a.cause;
+            auto r = sim::run(k, c32.classes, {rd16, late}, Opts{P, 1.05e9, 5e7, 0, a.x});
+            auto sd = sim::shares(r);
+            const double rd = r.commands[0] / 1.0, wr = r.commands[1] / 1.0;  // per second (1 s window)
+            printf("  %-28s reads %.0f/s, writes %.0f/s, device time %.3f / %.3f, write charged %.1f us (base %.1f)\n",
+                   a.name, rd, wr, sd[0], sd[1], (wbase + (a.cause ? r.interference_ns : 0)) / 1e3, wbase / 1e3);
+            if (a.x == 1.0) base_rd = rd; else if (!a.cause) vic_rd = rd; else cause_rd = rd, cause_charge = r.interference_ns;
+        }
+        printf("  reader's read rate vs baseline: charge to victim %.3f, charge to cause %.3f\n", vic_rd / base_rd,
+               cause_rd / base_rd);
+        check(cause_rd > vic_rd, "charging the cause leaves the reader more of its reads than charging the victim");
+        check(cause_charge > 0.5 * wbase, "the writer's charged cost rises by the interference it causes");
+    }
+
     puts("D. static partition (ablation), cap 32, 1:1");
     {
         Config sp = c32; sp.static_partition = true;

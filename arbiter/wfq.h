@@ -1,7 +1,7 @@
 // Node-level P2P issue point: weighted fair queuing of tenants' NVMe commands in device time.
 // One Wfq per drive. Tenants enqueue commands; the issuer asks pick() for the next command whenever the drive has fewer
 // than `depth` commands in flight, and reports each completion with done(). Data never passes through here: a command
-// carries the VRAM bus addresses (PRPs) the SSD DMAs into.
+// names VRAM (extent, offset) the SSD DMAs into by P2P.
 // Cost of a command = c0 + slope x bytes for its class (op and size bucket; parameters are configuration, fitted from
 // measured latency), so a tenant's share is of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
 // tag max(V, its last finish tag); finish = start + cost / weight; the command with the smallest start tag goes next; V is
@@ -22,7 +22,8 @@ struct Cmd {
     uint8_t op;            // NVMe opcode: 0x02 read, 0x01 write
     uint64_t lba;
     uint32_t bytes;
-    uint64_t prp1, prp2;   // VRAM bus addresses (P2P); the arbiter never touches the data
+    uint32_t extent;       // the tenant's registered VRAM extent (extent.h) and the byte offset in it: the issuer
+    uint64_t offset;       //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
     uint64_t tag;          // caller's id, returned on completion
 };
 
@@ -39,6 +40,8 @@ struct Config {
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more
     bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
     double ewma_alpha = 0.02;      //   its weight per completion
+    bool charge_to_cause = false;  // with calibrate: a read's extra time while writes are in flight is charged to the
+                                   //   writers (per-write interference cost), not to the reader (README)
 };
 
 class Wfq {
@@ -101,29 +104,43 @@ public:
         best->start = best->finish;  // the next command of a still-backlogged tenant
         best->used += cost;
         best->inflight++, inflight_++;
+        if (out.op == 0x01) {
+            writes_++;
+            if (c_.calibrate && c_.charge_to_cause) {  // this write's share of the reads' extra time since the last write
+                interf_ += c_.ewma_alpha * (pending_ - interf_);
+                pending_ = 0;
+            }
+        }
         best->served += cost;
         return true;
     }
 
-    void done(uint32_t tenant)
+    void done(uint32_t tenant, uint8_t op)
     {
-        if (tenant >= t_.size() || !t_[tenant].inflight)
+        if (tenant >= t_.size() || !t_[tenant].inflight || (op == 0x01 && !writes_))
             throw std::logic_error("arbiter: completion without a command in flight");
         t_[tenant].inflight--, inflight_--;
+        writes_ -= op == 0x01;
     }
     // A completion with the command and its observed dispatch -> completion time. The observation is the command's
     // device time only while the drive does not queue behind its channels (depth <= the drive's parallelism): the
     // calibration assumes that, so it is meant for the capped depth.
     void done(uint32_t tenant, const Cmd& x, double observed_ns)
     {
-        done(tenant);
+        const bool behind_write = writes_ > (x.op == 0x01 ? 1u : 0u);  // another write in flight at completion
+        done(tenant, x.op);
         const Class* k = find(x);
-        if (!c_.calibrate || !k || c_.bytes_only)
+        if (!c_.calibrate || !k || c_.bytes_only || !(observed_ns > 0))
             return;
         double& r = ratio_[k - c_.classes.data()];
         const double model = k->c0_ns + k->ns_per_byte * x.bytes;
-        if (model > 0 && observed_ns > 0)
-            r += c_.ewma_alpha * (observed_ns / model - r);
+        if (!(model > 0))
+            return;
+        if (c_.charge_to_cause && x.op == 0x02 && behind_write) {  // extra over the read's calibrated base goes to writers
+            pending_ += std::max(0.0, observed_ns - model * r);
+            return;
+        }
+        r += c_.ewma_alpha * (observed_ns / model - r);  // the class's own (base) cost
     }
 
     double cost(const Cmd& x) const
@@ -131,8 +148,10 @@ public:
         if (c_.bytes_only)
             return x.bytes;
         const Class* k = find(x);
-        return (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
+        const double base = (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
+        return x.op == 0x01 && c_.calibrate && c_.charge_to_cause ? base + interf_ : base;
     }
+    double interference() const { return interf_; }  // per-write charge for reads' extra time (charge_to_cause)
     double ratio(size_t cls) const { return ratio_.at(cls); }  // the calibration's current correction per class
     const Class* find(const Cmd& x) const
     {
@@ -153,6 +172,8 @@ private:
     Config c_;
     std::vector<T> t_;
     std::vector<double> ratio_;  // per class: observed / predicted, EWMA (1 without calibration)
+    double interf_ = 0, pending_ = 0;  // charge_to_cause: per-write charge (EWMA), reads' extra time since the last write
+    unsigned writes_ = 0;              // writes in flight
     double v_ = 0, win0_ = 0;
     unsigned inflight_ = 0;
 };

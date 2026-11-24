@@ -36,6 +36,8 @@ struct Result {
     std::vector<std::vector<double>> dispatch_ns; // when each command left the arbiter
     std::vector<std::vector<double>> bucket;      // [bucket][tenant] device time
     double bytes_done = 0;                        // completed bytes in [from, horizon)
+    double interference_ns = 0;                   // the arbiter's per-write interference charge at the end
+    std::vector<double> commands;                 // commands completed per tenant in [from, horizon)
 };
 
 inline double service(const std::vector<Class>& dev, uint8_t op, uint32_t bytes)
@@ -62,6 +64,7 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
     r.device_ns.assign(ts.size(), 0);
     r.latency_ns.resize(ts.size());
     r.dispatch_ns.resize(ts.size());
+    r.commands.assign(ts.size(), 0);
     unsigned writes = 0;  // writes in service
     double now = 0;
     auto start = [&](const Job& j) {
@@ -106,10 +109,11 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
             q.done(j.c.tenant, j.c, now - j.sent);
             out[j.c.tenant]--;
             r.latency_ns[j.c.tenant].push_back(now - j.enq);
-            if (now >= o.from) r.bytes_done += j.c.bytes;
+            if (now >= o.from) r.bytes_done += j.c.bytes, r.commands[j.c.tenant]++;
             if (!fifo.empty()) { Job k = fifo.front(); fifo.pop_front(); start(k); }
         }
     }
+    r.interference_ns = q.interference();
     return r;
 }
 

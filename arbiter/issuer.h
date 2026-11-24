@@ -13,10 +13,12 @@
 
 namespace xmem::arbiter {
 
+struct Done { Cmd c; double observed_ns; uint16_t status; };  // a completion: the command, dispatch -> completion, NVMe status
+
 struct Issuer {
     virtual ~Issuer() = default;
-    virtual bool submit(const Cmd& c) = 0;                       // false: the queue is full now
-    virtual unsigned reap(uint64_t* tags, uint32_t* tenants, unsigned max) = 0;  // completions since the last call
+    virtual bool submit(const Cmd& c, double now_ns) = 0;    // false: the queue is full now
+    virtual unsigned reap(Done* out, unsigned max, double now_ns) = 0;  // completions since the last call
     virtual unsigned errors() const = 0;
 };
 
@@ -30,15 +32,17 @@ inline Kind choose(double idle_cores, double rate)
 }
 
 // Moves commands from the arbiter to the issuer and completions back; one call per poll of the issue loop.
-inline void step(Wfq& q, Issuer& is, double now_ns)
+// `notify` hands each completion back to its tenant (the tenant ring's completion side).
+template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& notify)
 {
-    uint64_t tags[64];
-    uint32_t ten[64];
-    for (unsigned n; (n = is.reap(tags, ten, 64)) > 0;)
-        for (unsigned i = 0; i < n; i++)
-            q.done(ten[i]);
+    Done d[64];
+    for (unsigned n; (n = is.reap(d, 64, now_ns)) > 0;)
+        for (unsigned i = 0; i < n; i++) {
+            q.done(d[i].c.tenant, d[i].c, d[i].observed_ns);
+            notify(d[i]);
+        }
     for (Cmd c; q.pick(now_ns, c);)
-        if (!is.submit(c))
+        if (!is.submit(c, now_ns))
             throw std::runtime_error("arbiter: issuer full below the arbiter's depth");  // depth must fit the queues
 }
 
