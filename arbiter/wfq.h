@@ -25,6 +25,7 @@ struct Cmd {
     uint32_t extent;       // the tenant's registered VRAM extent (extent.h) and the byte offset in it: the issuer
     uint64_t offset;       //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
     uint64_t tag;          // caller's id, returned on completion
+    double charged = 0;    // set by the arbiter at dispatch: the cost it counts against the in-flight budget
 };
 
 // One cost class: commands with this op and bytes <= max_bytes cost c0_ns + ns_per_byte x bytes. The first match wins.
@@ -32,6 +33,8 @@ struct Class { uint8_t op; uint32_t max_bytes; double c0_ns, ns_per_byte; };
 
 struct Config {
     unsigned depth = 378;          // commands in flight on the drive (the matched depth of EXP-H2)
+    double inflight_budget_ns = 0; // > 0: the sum of the per-class cost of commands in flight stays <= this (a command
+                                   //   whose cost does not fit waits; one always goes when nothing is in flight)
     std::vector<Class> classes;    // at least one per op the tenants use; see config.h for the file format
     bool bytes_only = false;       // ablation: account bytes, not device time
     bool lending = true;           // ablation off: cap each tenant at its share of every window
@@ -89,15 +92,15 @@ public:
                 t.used = 0;
         }
         T* best = nullptr;
-        if (c_.fifo) {
-            if (order_.empty()) return false;
+        if (c_.fifo) {  // arrival order: the oldest command goes or nothing does
+            if (order_.empty() || !fits(t_[order_.front()].q.front())) return false;
             best = &t_[order_.front()];
             order_.pop_front();
         }
         for (T& t : t_) {
             if (c_.fifo) break;
             if (t.q.empty() || (c_.static_partition && t.inflight >= t.slots) ||
-                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate))
+                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) || !fits(t.q.front()))
                 continue;
             if (!best || t.start < best->start)
                 best = &t;
@@ -106,6 +109,8 @@ public:
             return false;
         out = best->q.front();
         best->q.pop_front();
+        out.charged = service(out);
+        inflight_cost_ += out.charged;
         const double cost = this->cost(out);
         v_ = best->start;
         best->finish = best->start + cost / best->w;
@@ -137,6 +142,7 @@ public:
     {
         const bool behind_write = writes_ > (x.op == 0x01 ? 1u : 0u);  // another write in flight at completion
         done(tenant, x.op);
+        inflight_cost_ = std::max(0.0, inflight_cost_ - x.charged);
         const Class* k = find(x);
         if (!c_.calibrate || !k || c_.bytes_only || !(observed_ns > 0))
             return;
@@ -159,7 +165,18 @@ public:
         const double base = (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
         return x.op == 0x01 && c_.calibrate && c_.charge_to_cause ? base + interf_ : base;
     }
-    double interference() const { return interf_; }  // per-write charge for reads' extra time (charge_to_cause)
+    double interference() const { return interf_; }
+    double inflight_cost() const { return inflight_cost_; }
+    // the class model's predicted service time (calibrated if calibration is on), whatever the accounting mode
+    double service(const Cmd& x) const
+    {
+        const Class* k = find(x);
+        return (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
+    }
+    bool fits(const Cmd& x) const
+    {
+        return c_.inflight_budget_ns <= 0 || inflight_ == 0 || inflight_cost_ + service(x) <= c_.inflight_budget_ns;
+    }  // per-write charge for reads' extra time (charge_to_cause)
     double ratio(size_t cls) const { return ratio_.at(cls); }  // the calibration's current correction per class
     const Class* find(const Cmd& x) const
     {
@@ -183,6 +200,7 @@ private:
     double interf_ = 0, pending_ = 0;  // charge_to_cause: per-write charge (EWMA), reads' extra time since the last write
     unsigned writes_ = 0;              // writes in flight
     std::deque<uint32_t> order_;       // fifo: tenants in command arrival order
+    double inflight_cost_ = 0;         // sum of `charged` over commands in flight
     double v_ = 0, win0_ = 0;
     unsigned inflight_ = 0;
 };

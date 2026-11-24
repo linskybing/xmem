@@ -38,6 +38,7 @@ struct Result {
     double bytes_done = 0;                        // completed bytes in [from, horizon)
     double interference_ns = 0;                   // the arbiter's per-write interference charge at the end
     std::vector<double> commands;                 // commands completed per tenant in [from, horizon)
+    std::vector<double> inflight_mean;            // per tenant: mean commands on the drive (time average from `from`)
 };
 
 inline double service(const std::vector<Class>& dev, uint8_t op, uint32_t bytes)
@@ -65,6 +66,9 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
     r.latency_ns.resize(ts.size());
     r.dispatch_ns.resize(ts.size());
     r.commands.assign(ts.size(), 0);
+    r.inflight_mean.assign(ts.size(), 0);
+    std::vector<unsigned> on_drive(ts.size(), 0);
+    double last = 0;
     unsigned writes = 0;  // writes in service
     double now = 0;
     auto start = [&](const Job& j) {
@@ -93,6 +97,7 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
             r.dispatch_ns[c.tenant].push_back(now);
             Job j{c, enq[c.tenant].front(), now};
             enq[c.tenant].pop_front(); queued[c.tenant]--;
+            on_drive[c.tenant]++;
             if (busy.size() < o.channels) start(j); else fifo.push_back(j);
         }
         double next = o.horizon;
@@ -102,11 +107,13 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
             if (t.on > now) next = std::min(next, t.on);
             if (t.off > now) next = std::min(next, t.off);
         }
-        now = next;
+        if (now >= o.from) for (size_t i = 0; i < ts.size(); i++) r.inflight_mean[i] += on_drive[i] * (next - std::max(now, last));
+        last = now = next;
         for (; !busy.empty() && busy.top().end <= now; busy.pop()) {
             const Job j = busy.top().j;
             if (j.c.op == 0x01) writes--;
             q.done(j.c.tenant, j.c, now - j.sent);
+            on_drive[j.c.tenant]--;
             out[j.c.tenant]--;
             r.latency_ns[j.c.tenant].push_back(now - j.enq);
             if (now >= o.from) r.bytes_done += j.c.bytes, r.commands[j.c.tenant]++;
@@ -114,6 +121,7 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
         }
     }
     r.interference_ns = q.interference();
+    for (double& m : r.inflight_mean) m /= (o.horizon - o.from);
     return r;
 }
 

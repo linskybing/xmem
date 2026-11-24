@@ -204,6 +204,33 @@ int main()
         }
     }
 
+    puts("F. in-flight budget in device time (classes = work per command: 4K 0.3215 us, 128K 9.165 us, as fitted on the box)");
+    {
+        std::istringstream in("depth 2016\nclass read 4096 321.5 0\nclass read 131072 9165 0\n");
+        Config w = parse_config(in);
+        const std::vector<Class> dev = w.classes;
+        Config cap = w; cap.depth = 504;
+        Config bud = w; bud.inflight_budget_ns = 504 * 321.5;  // B0
+        Tenant g4{1, 0x02, 4096}; g4.backlog = 2048;
+        auto rc = sim::run(cap, dev, {g4}, Opts{P, 2.05e8, 5e7});
+        auto rb = sim::run(bud, dev, {g4}, Opts{P, 2.05e8, 5e7});
+        printf("  4K only: count cap 504 -> %.0f cmds/s, %.1f in flight; budget B0 -> %.0f cmds/s, %.1f in flight\n",
+               rc.commands[0] / 0.155, rc.inflight_mean[0], rb.commands[0] / 0.155, rb.inflight_mean[0]);
+        check(std::fabs(rb.commands[0] / rc.commands[0] - 1) < 0.01 && std::fabs(rb.inflight_mean[0] - rc.inflight_mean[0]) < 1,
+              "with 4 KiB-only traffic, budget B0 behaves as the count cap 504");
+        Tenant g128{1, 0x02, 131072}; g128.backlog = 2048;
+        auto r128 = sim::run(bud, dev, {g128}, Opts{P, 2.05e8, 5e7});
+        const double want = 504 * 321.5 / 9165;
+        printf("  greedy 128K under B0: %.1f in flight (B0 / cost = %.1f); under the count cap: 504\n", r128.inflight_mean[0], want);
+        check(r128.inflight_mean[0] <= want + 1 && r128.inflight_mean[0] >= want - 1, "a 128 KiB tenant gets ~B0 / cost(128K) commands in flight");
+        Tenant light{1, 0x02, 4096}; light.qd = 1;
+        auto rl = sim::run(bud, dev, {light, g128}, Opts{P, 2.05e8, 5e7});
+        auto rlc = sim::run(cap, dev, {light, g128}, Opts{P, 2.05e8, 5e7});
+        printf("  light QD1 4K beside greedy 128K: p99 %.2f us under B0, %.2f us under the count cap\n", p99(rl.latency_ns[0]) / 1e3,
+               p99(rlc.latency_ns[0]) / 1e3);
+        check(p99(rl.latency_ns[0]) < p99(rlc.latency_ns[0]), "the budget shortens the light tenant's wait beside a 128 KiB tenant");
+    }
+
     puts("5. validation");
     bool threw = false;
     try { Wfq q(c, {1}); q.enqueue({0, 0x02, 0, 1 << 20, 0, 0, 0}); } catch (const std::invalid_argument&) { threw = true; }
