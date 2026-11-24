@@ -1,0 +1,51 @@
+// Arbiter configuration from a text file: one setting per line, '#' starts a comment.
+//   depth N | bytes_only 0|1 | lending 0|1 | static_partition 0|1 | window_ns X | device_rate X
+//   class read|write MAX_BYTES C0_NS NS_PER_BYTE     (repeat; the first class matching op and size wins)
+#pragma once
+#include <istream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include "wfq.h"
+
+namespace xmem::arbiter {
+
+inline Config parse_config(std::istream& in)
+{
+    Config c;
+    std::string line;
+    for (unsigned n = 1; std::getline(in, line); n++) {
+        if (auto h = line.find('#'); h != std::string::npos)
+            line.erase(h);
+        std::istringstream f(line);
+        std::string key;
+        if (!(f >> key))
+            continue;
+        auto bad = [&] { throw std::invalid_argument("arbiter config line " + std::to_string(n) + ": " + line); };
+        auto flag = [&](bool& b) { int v; if (!(f >> v) || (v != 0 && v != 1)) bad(); b = v; };
+        if (key == "depth") { if (!(f >> c.depth) || !c.depth) bad(); }
+        else if (key == "bytes_only") flag(c.bytes_only);
+        else if (key == "lending") flag(c.lending);
+        else if (key == "static_partition") flag(c.static_partition);
+        else if (key == "window_ns") { if (!(f >> c.window_ns) || !(c.window_ns > 0)) bad(); }
+        else if (key == "device_rate") { if (!(f >> c.device_rate) || !(c.device_rate > 0)) bad(); }
+        else if (key == "class") {
+            std::string op;
+            Class k{};
+            if (!(f >> op >> k.max_bytes >> k.c0_ns >> k.ns_per_byte) || (op != "read" && op != "write") ||
+                k.c0_ns < 0 || k.ns_per_byte < 0)
+                bad();
+            k.op = op == "read" ? 0x02 : 0x01;
+            c.classes.push_back(k);
+        } else
+            bad();
+        std::string extra;
+        if (f >> extra)
+            bad();
+    }
+    if (c.classes.empty())
+        throw std::invalid_argument("arbiter config: no class");
+    return c;
+}
+
+}  // namespace xmem::arbiter

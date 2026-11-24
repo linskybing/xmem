@@ -2,8 +2,8 @@
 // One Wfq per drive. Tenants enqueue commands; the issuer asks pick() for the next command whenever the drive has fewer
 // than `depth` commands in flight, and reports each completion with done(). Data never passes through here: a command
 // carries the VRAM bus addresses (PRPs) the SSD DMAs into.
-// Cost of a command = c0 + slope x bytes for its class (read / write), from measured latency, so a tenant's share is
-// of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
+// Cost of a command = c0 + slope x bytes for its class (op and size bucket; parameters are configuration, fitted from
+// measured latency), so a tenant's share is of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
 // tag max(V, its last finish tag); finish = start + cost / weight; the command with the smallest start tag goes next; V is
 // the start tag of the command last dispatched. Work-conserving by construction: an idle tenant's share goes to the others.
 // Ablation switches (Config): bytes instead of device time; no lending (a tenant may not use more than its weight's share
@@ -26,11 +26,12 @@ struct Cmd {
     uint64_t tag;          // caller's id, returned on completion
 };
 
-struct Class { double c0_ns, ns_per_byte; };  // measured: latency = c0 + slope x bytes
+// One cost class: commands with this op and bytes <= max_bytes cost c0_ns + ns_per_byte x bytes. The first match wins.
+struct Class { uint8_t op; uint32_t max_bytes; double c0_ns, ns_per_byte; };
 
 struct Config {
     unsigned depth = 378;          // commands in flight on the drive (the matched depth of EXP-H2)
-    Class read{0, 0}, write{0, 0};
+    std::vector<Class> classes;    // at least one per op the tenants use; see config.h for the file format
     bool bytes_only = false;       // ablation: account bytes, not device time
     bool lending = true;           // ablation off: cap each tenant at its share of every window
     double window_ns = 1e6;        //   the window for that cap
@@ -60,7 +61,7 @@ public:
     // A tenant's command, validated at this boundary (the tenant is not trusted).
     void enqueue(const Cmd& x)
     {
-        if (x.tenant >= t_.size() || x.bytes == 0 || (x.op != 0x01 && x.op != 0x02))
+        if (x.tenant >= t_.size() || x.bytes == 0 || (x.op != 0x01 && x.op != 0x02) || !find(x))
             throw std::invalid_argument("arbiter: bad command");
         T& t = t_[x.tenant];
         // shortcut: std::deque allocates a block every few hundred commands; a fixed ring per tenant once the issuer exists
@@ -112,8 +113,15 @@ public:
     {
         if (c_.bytes_only)
             return x.bytes;
-        const Class& k = x.op == 0x01 ? c_.write : c_.read;
-        return k.c0_ns + k.ns_per_byte * x.bytes;
+        const Class* k = find(x);
+        return k->c0_ns + k->ns_per_byte * x.bytes;
+    }
+    const Class* find(const Cmd& x) const
+    {
+        for (const Class& k : c_.classes)
+            if (k.op == x.op && x.bytes <= k.max_bytes)
+                return &k;
+        return nullptr;
     }
     double served(uint32_t tenant) const { return t_.at(tenant).served; }  // accounted cost dispatched so far
     unsigned inflight() const { return inflight_; }
