@@ -74,6 +74,11 @@ sudo insmod kernel/xmem.ko
 If the root filesystem is on the SSD, install the nvme modules, rebuild the initramfs and boot with
 `nvme.reserved_queues=N` instead.
 
+With a stock nvidia.ko (data-center GPUs, `make -C kernel STOCK=1`), xmem.ko pins VRAM with
+`nvidia_p2p_get_pages_persistent` by CUDA virtual address. That call returns EINVAL for `cuMemCreate` memory unless the
+allocation sets `allocFlags.gpuDirectRDMACapable = 1` (H100, driver 595.45.04); `include/xmem/host.h` sets it.
+`cudaMalloc` memory pins without it. `tests/pins` does not pass the address yet, so it fails under STOCK=1.
+
 ## Usage
 
 ```cpp
