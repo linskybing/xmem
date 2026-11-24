@@ -7,7 +7,7 @@
 // env: ARB_PART (block device, e.g. nvme1n1, whole namespace), ARB_QUEUES (6), ARB_QDEPTH (63), ARB_CORES (45,46,47:
 //      arbiter, then tenants round robin)
 // prints per tenant: tenant,kind,op,bytes,weight,commands,iops,gbps,p50_us,p99_us,charged_share,rejected
-//        then: total,iops,gbps,inflight_cap,depth_used,issuer_errors
+//        then: total,iops,gbps,inflight_cap,depth_used,issuer_errors; then per class: class,op,bytes,n,mean_dispatch_to_completion_us
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <pthread.h>
@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -35,6 +36,21 @@ static uint64_t num(const std::string& p) { uint64_t v; std::ifstream f(p); if (
 static void pin_to(int cpu) { cpu_set_t m; CPU_ZERO(&m); CPU_SET(cpu, &m); pthread_setaffinity_np(pthread_self(), sizeof m, &m); }
 
 struct Spec { bool qd; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
+
+// Records dispatch -> completion per (op, bytes) while measuring: the calibration-validity check (prereg-k2.md change b).
+struct Recording : Issuer {
+    Issuer& in; std::atomic<bool>& on;
+    std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;
+    Recording(Issuer& i, std::atomic<bool>& m) : in(i), on(m) {}
+    bool submit(const Cmd& c, double t) override { return in.submit(c, t); }
+    unsigned reap(Done* out, unsigned max, double t) override
+    {
+        const unsigned n = in.reap(out, max, t);
+        if (on) for (unsigned i = 0; i < n; i++) { auto& o = obs[{out[i].c.op, out[i].c.bytes}]; o.first += out[i].observed_ns; o.second++; }
+        return n;
+    }
+    unsigned errors() const override { return in.errors(); }
+};
 constexpr unsigned RING = 4096;
 constexpr uint64_t EXTENT = 64ull << 20;
 
@@ -133,7 +149,8 @@ int main(int argc, char** argv)
             }
         }
     });
-    std::thread arb([&]() { pin_to(cores[0]); while (!stop) serve(rp, ex, q, is, now_ns()); });
+    Recording rec(is, measuring);
+    std::thread arb([&]() { pin_to(cores[0]); while (!stop) serve(rp, ex, q, rec, now_ns()); });
     std::this_thread::sleep_for(std::chrono::seconds(1));  // warm-up: calibration settles, queues fill
     std::vector<double> served0(sp.size());
     for (uint32_t t = 0; t < sp.size(); t++) served0[t] = q.served(t);
@@ -159,6 +176,8 @@ int main(int argc, char** argv)
                l.empty() ? 0.0 : l[l.size() * 99 / 100], ssum > 0 ? served[t] / ssum : 0.0, (unsigned long long) rejected[t].load());
     }
     printf("total,%.0f,%.3f,%u,%u,%u\n", tot_ops, tot_bytes, nq * qd, cfg.depth, is.errors());
+    for (auto& [k, v] : rec.obs)  // per class: mean dispatch -> completion while measuring
+        printf("class,%s,%u,%llu,%.1f\n", k.first == 0x01 ? "w" : "r", k.second, v.second, v.first / v.second / 1e3);
     (void) t_start;
     return is.errors() ? 3 : 0;
 }
