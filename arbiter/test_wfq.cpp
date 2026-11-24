@@ -1,7 +1,7 @@
 // Tests of the arbiter against the simulated drive (sim.h). No GPU, no drive.
 //   c++ -std=c++17 -O2 -Wall arbiter/test_wfq.cpp -o /tmp/test_wfq && /tmp/test_wfq
-// The drive and the arbiter use the same cost classes here (the arbiter's model is exact); 32 channels; the arbiter
-// hands out at most `depth` commands, so the drive's FIFO holds depth - 32.
+// Drive: 32 channels with a FIFO behind them (the arbiter's depth - 32 waits there). Unless a test says otherwise the
+// arbiter's cost model equals the drive's.
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -11,6 +11,7 @@
 #include "sim.h"
 
 using namespace xmem::arbiter;
+using sim::Opts;
 using sim::Tenant;
 
 static const char* kConf = R"(
@@ -23,33 +24,24 @@ device_rate 32
 window_ns 1000000
 )";
 static const unsigned P = 32;
+static int fails = 0;
 
-static Config conf()
-{
-    std::istringstream in(kConf);
-    return parse_config(in);
-}
-
+static void check(bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
+static Config conf() { std::istringstream in(kConf); return parse_config(in); }
 static double rel(double share, double want) { return std::fabs(share - want) / want; }
-
-static double p99(std::vector<double> v)
+static double p99(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() * 99 / 100]; }
+// shares of device time; the drive's cost classes are `dev` (default: the arbiter's own)
+static std::vector<double> two(const Config& c, Tenant a, Tenant b, Opts o = {}, const std::vector<Class>* dev = nullptr)
 {
-    std::sort(v.begin(), v.end());
-    return v[v.size() * 99 / 100];
+    return sim::shares(sim::run(c, dev ? *dev : c.classes, {a, b}, o));
 }
-
-// weighted device-time shares of two greedy tenants, measured after a 50 ms warm-up over 1 s
-static std::vector<double> two(Config c, Tenant a, Tenant b)
-{
-    return sim::shares(sim::run(c, c.classes, P, {a, b}, 1.05e9, 5e7));
-}
+// the arbiter's model off by factor f for class k; the drive keeps the true classes
+static Config skew(Config c, size_t k, double f) { c.classes[k].c0_ns *= f; c.classes[k].ns_per_byte *= f; return c; }
 
 int main()
 {
     const Config c = conf();
-    Tenant rd16{1, 0x02, 16384}, wr16{1, 0x01, 16384}, rd4{1, 0x02, 4096}, rd128{1, 0x02, 131072};
-    int fails = 0;
-    auto check = [&](bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; };
+    const Tenant rd16{1, 0x02, 16384}, wr16{1, 0x01, 16384}, rd4{1, 0x02, 4096}, rd128{1, 0x02, 131072};
 
     puts("1. weighted device-time shares (want within 5% of the weight share)");
     auto s = two(c, rd16, rd16);
@@ -75,25 +67,21 @@ int main()
     printf("  bytes, read 4K beside read 128K, 1:1: %.3f / %.3f\n", s[0], s[1]);
 
     puts("3. lending (tenant 1 idle in [0.30, 0.60) s)");
-    Tenant on = rd16, offon = rd16; offon.on = 0; offon.off = 3e8;
-    Tenant back = rd16; back.on = 6e8;  // the same tenant returning: modelled as tenant 1 off then tenant 2 on
     {
-        // device time per tenant while tenant 1 is idle, and right after it returns
-        auto r_idle = sim::run(c, c.classes, P, {on, offon}, 6e8, 3.2e8);
-        double busy = (r_idle.device_ns[0] + r_idle.device_ns[1]) / (P * (6e8 - 3.2e8));
-        printf("  lending on, while idle: drive busy %.3f (tenant 0 alone)\n", busy);
-        check(busy > 0.97, "an idle tenant's share goes to the backlogged one");
+        Tenant on = rd16, offon = rd16; offon.off = 3e8;
+        auto busy = [&](const Config& k) {
+            auto r = sim::run(k, k.classes, {on, offon}, Opts{P, 6e8, 3.2e8});
+            return (r.device_ns[0] + r.device_ns[1]) / (P * (6e8 - 3.2e8));
+        };
+        double lend = busy(c);
         Config nl = c; nl.lending = false;
-        auto r_cap = sim::run(nl, nl.classes, P, {on, offon}, 6e8, 3.2e8);
-        double busy_cap = (r_cap.device_ns[0] + r_cap.device_ns[1]) / (P * (6e8 - 3.2e8));
-        printf("  lending off (ablation), while idle: drive busy %.3f\n", busy_cap);
-        check(busy_cap > 0.4 && busy_cap < 0.6, "no lending holds a lone tenant near its share (the idle share is wasted)");
-        // return: tenant 1 comes back at 0.60 s. One round = the time the drive takes to turn over the arbiter's depth:
-        // (depth / P) x service. Its first dispatch must come within one service time (the next freed slot), and its
-        // share over [1, 11) rounds after the return must be within 5% of its weight.
+        double cap = busy(nl);
+        printf("  while idle: drive busy %.3f with lending, %.3f without (ablation)\n", lend, cap);
+        check(lend > 0.97, "an idle tenant's share goes to the backlogged one");
+        check(cap > 0.4 && cap < 0.6, "no lending holds a lone tenant near its share (the idle share is wasted)");
         const double svc = sim::service(c.classes, 0x02, 16384), round = double(c.depth) / P * svc;
         Tenant ret = rd16; ret.on = 6e8;
-        auto r1 = sim::run(c, c.classes, P, {on, ret}, 6e8 + 11 * round, 6e8 + round);
+        auto r1 = sim::run(c, c.classes, {on, ret}, Opts{P, 6e8 + 11 * round, 6e8 + round});
         auto sr = sim::shares(r1);
         double first = r1.dispatch_ns[1].empty() ? 1e300 : r1.dispatch_ns[1].front() - 6e8;
         printf("  returning tenant: first dispatch %.1f us after return (one service %.1f us, one round %.1f us); "
@@ -102,20 +90,96 @@ int main()
         check(rel(sr[1], 0.5) <= 0.05, "the returning tenant has its share back after one round");
     }
 
-    puts("4. QD1 light tenant beside a greedy one (assumption: the drive's FIFO holds depth - 32 commands)");
-    for (unsigned depth : {32u, 64u, 256u}) {
-        Config d = c; d.depth = depth;
-        Tenant light{1, 0x02, 4096}; light.qd = 1;
-        Tenant greedy{1, 0x02, 131072}; greedy.backlog = 1024;
-        auto r = sim::run(d, d.classes, P, {light, greedy}, 1.05e9, 5e7);
-        const double sg = sim::service(d.classes, 0x02, 131072), sl = sim::service(d.classes, 0x02, 4096);
-        // bound: the light command waits for the drive's FIFO ahead of it to drain through P channels, then one
-        // in-service command to end, then its own service
-        const double bound = double(depth - P) / P * sg + sg + sl;
-        const double l99 = p99(r.latency_ns[0]);
-        printf("  depth %3u: light p99 %.2f ms (bound %.2f ms; solo %.2f ms), greedy commands %zu\n", depth, l99 / 1e6,
-               bound / 1e6, sl / 1e6, r.latency_ns[1].size());
-        check(l99 <= bound, "light p99 within the FIFO-depth bound");
+    puts("A. depth cap: QD1 4K light tenant beside a greedy 128K one (drive FIFO = cap - 32)");
+    {
+        struct Row { unsigned depth; double tput, p99; };
+        std::vector<Row> rows;
+        const double sg = sim::service(c.classes, 0x02, 131072), sl = sim::service(c.classes, 0x02, 4096);
+        bool bound_ok = true;
+        for (unsigned depth : {16u, 24u, 32u, 40u, 48u, 64u, 128u, 256u, 1024u, 16384u}) {
+            Config d = c; d.depth = depth;
+            Tenant light{1, 0x02, 4096}; light.qd = 1;
+            Tenant greedy{1, 0x02, 131072}; greedy.backlog = std::max(1024u, 2 * depth);
+            auto r = sim::run(d, d.classes, {light, greedy}, Opts{P, 5.5e8, 5e7});
+            rows.push_back({depth, r.bytes_done / 5e8, p99(r.latency_ns[0])});  // bytes / ns = GB/s
+            if (depth >= P && rows.back().p99 > double(depth - P) / P * sg + sg + sl) bound_ok = false;
+        }
+        double peak = 0;
+        for (const Row& x : rows) peak = std::max(peak, x.tput);
+        const Row* pick = nullptr;
+        for (const Row& x : rows) {
+            printf("  cap %5u: %.2f GB/s (%.3f of peak), light p99 %.3f ms\n", x.depth, x.tput, x.tput / peak, x.p99 / 1e6);
+            if (!pick && x.tput >= 0.95 * peak) pick = &x;
+        }
+        printf("  smallest cap with >= 95%% of peak: %u (light p99 %.3f ms) vs uncapped 16384 (light p99 %.3f ms): %.0fx lower\n",
+               pick->depth, pick->p99 / 1e6, rows.back().p99 / 1e6, rows.back().p99 / pick->p99);
+        printf("  note: this simulated drive saturates at its 32 channels by construction; the real curve needs the box\n");
+        check(pick->p99 * 10 < rows.back().p99, "capping device in-flight cuts the light tail > 10x at >= 95% of peak");
+        check(bound_ok, "light p99 within the FIFO-depth bound at every cap >= 32");
+    }
+
+    puts("B. model mismatch: read 16K beside write 16K, 1:1, cap 32 (no drive FIFO), the arbiter's write class off by f");
+    Config c32 = c; c32.depth = 32;
+    const double rround = sim::service(c.classes, 0x02, 16384);  // cap 32 on 32 channels: a round is one read service
+    for (double f : {0.5, 0.8, 1.2, 1.5}) {
+        Config m = skew(c32, 2, f);  // class 2: write <= 16 KiB
+        s = two(m, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        Config mc = m; mc.calibrate = true;
+        auto rc = sim::run(mc, c32.classes, {rd16, wr16}, Opts{P, 2e7, 0, 1e5});  // 0.1 ms buckets from t = 0
+        size_t conv = rc.bucket.size();  // the first bucket after which every bucket stays inside 5%
+        for (size_t k = rc.bucket.size(); k-- > 0;) {
+            if (rel(sim::shares(rc.bucket[k])[0], 0.5) > 0.05) break;
+            conv = k;
+        }
+        auto s2 = two(mc, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        printf("  f %.1f: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f (error %.1f%%), inside 5%% "
+               "from %.1f ms = %.0f rounds\n", f, s[0], s[1], 100 * rel(s[0], 0.5), s2[0], s2[1], 100 * rel(s2[0], 0.5),
+               conv * 0.1, conv * 1e5 / rround);
+        if (f == 0.5 || f == 1.5) check(rel(s[0], 0.5) > 0.05, "a 50% model error breaks the band without calibration");
+        check(rel(s2[0], 0.5) <= 0.05, "calibration brings the shares back inside 5%");
+    }
+    {
+        Config m = skew(skew(c32, 0, 0.8), 2, 1.2);  // read 20% low, write 20% high
+        s = two(m, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        Config mc = m; mc.calibrate = true;
+        auto s2 = two(mc, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        printf("  read x0.8 and write x1.2: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f\n", s[0], s[1],
+               100 * rel(s[0], 0.5), s2[0], s2[1]);
+        check(rel(s2[0], 0.5) <= 0.05, "calibration corrects opposite errors on two classes");
+    }
+
+    puts("C. interference the linear model cannot express: a read takes 2x while any write is in service (cap 32)");
+    {
+        Opts o{P, 1.05e9, 5e7, 0, 2.0};
+        s = two(c32, rd16, wr16, o);
+        Config cc = c32; cc.calibrate = true;
+        auto s2 = two(cc, rd16, wr16, o);
+        printf("  read beside write 1:1: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f (error %.1f%%)\n",
+               s[0], s[1], 100 * rel(s[0], 0.5), s2[0], s2[1], 100 * rel(s2[0], 0.5));
+        printf("  limit: the writer causes the reader's extra device time, but device time is charged to the reader;\n"
+               "  calibration equalises device time, so the reader then gets fewer commands through: who should pay is a\n"
+               "  policy question this model does not answer\n");
+        check(rel(s[0], 0.5) > 0.05, "without calibration, interference breaks the device-time band (a known limit)");
+    }
+
+    puts("D. static partition (ablation), cap 32, 1:1");
+    {
+        Config sp = c32; sp.static_partition = true;
+        Tenant idle = rd16; idle.on = 2e9;  // never active in the run
+        auto busy = [&](const Config& k) {
+            auto r = sim::run(k, k.classes, {rd16, idle}, Opts{P, 5.5e8, 5e7});
+            return r.device_ns[0] / (P * 5e8);
+        };
+        double sh = busy(c32), st = busy(sp);
+        printf("  tenant 1 idle: drive busy %.3f shared, %.3f static\n", sh, st);
+        check(sh > 0.97 && st < 0.55, "a static partition wastes an idle tenant's slots");
+        // observation, not a claim: with the cap at the drive's 32 channels each slot is one channel busy full-time, so
+        // slot shares are device-time shares here; on a real drive a slot is not a fixed slice of device time
+        for (unsigned depth : {32u, 64u}) {
+            Config k = sp; k.depth = depth;
+            auto both = two(k, rd4, rd128, Opts{P, 1.05e9, 5e7});
+            printf("  both active, 4K / 128K, static, cap %u: device time %.3f / %.3f\n", depth, both[0], both[1]);
+        }
     }
 
     puts("5. validation");

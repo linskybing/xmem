@@ -37,6 +37,8 @@ struct Config {
     double window_ns = 1e6;        //   the window for that cap
     double device_rate = 1;        //   device time the drive serves per ns of wall time (its parallelism), calibrated
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more
+    bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
+    double ewma_alpha = 0.02;      //   its weight per completion
 };
 
 class Wfq {
@@ -51,6 +53,7 @@ public:
                 throw std::invalid_argument("arbiter: weights must be > 0");
             sum += w;
         }
+        ratio_.assign(c.classes.size(), 1.0);
         for (size_t i = 0; i < t_.size(); i++) {
             t_[i].w = weights[i];
             t_[i].share = weights[i] / sum;
@@ -108,14 +111,29 @@ public:
             throw std::logic_error("arbiter: completion without a command in flight");
         t_[tenant].inflight--, inflight_--;
     }
+    // A completion with the command and its observed dispatch -> completion time. The observation is the command's
+    // device time only while the drive does not queue behind its channels (depth <= the drive's parallelism): the
+    // calibration assumes that, so it is meant for the capped depth.
+    void done(uint32_t tenant, const Cmd& x, double observed_ns)
+    {
+        done(tenant);
+        const Class* k = find(x);
+        if (!c_.calibrate || !k || c_.bytes_only)
+            return;
+        double& r = ratio_[k - c_.classes.data()];
+        const double model = k->c0_ns + k->ns_per_byte * x.bytes;
+        if (model > 0 && observed_ns > 0)
+            r += c_.ewma_alpha * (observed_ns / model - r);
+    }
 
     double cost(const Cmd& x) const
     {
         if (c_.bytes_only)
             return x.bytes;
         const Class* k = find(x);
-        return k->c0_ns + k->ns_per_byte * x.bytes;
+        return (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
     }
+    double ratio(size_t cls) const { return ratio_.at(cls); }  // the calibration's current correction per class
     const Class* find(const Cmd& x) const
     {
         for (const Class& k : c_.classes)
@@ -134,6 +152,7 @@ private:
     };
     Config c_;
     std::vector<T> t_;
+    std::vector<double> ratio_;  // per class: observed / predicted, EWMA (1 without calibration)
     double v_ = 0, win0_ = 0;
     unsigned inflight_ = 0;
 };

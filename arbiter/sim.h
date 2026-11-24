@@ -1,6 +1,8 @@
 // Trace-driven simulated drive for the arbiter's tests. The drive holds up to `depth` commands handed to it by the
 // arbiter: `channels` in service, the rest waiting in its FIFO. A command's service time comes from the drive's own cost
-// classes (they may differ from the arbiter's model). Tenants: greedy (keeps `backlog` commands queued at the arbiter),
+// classes (they may differ from the arbiter's model), fixed when its service starts; `read_x_with_write` multiplies a
+// read's service time while any write is in service (device-side interference no linear model expresses). The arbiter
+// sees each command's dispatch -> completion time. Tenants: greedy (keeps `backlog` commands queued at the arbiter),
 // closed-loop QD-n (n outstanding from enqueue to completion), each active only inside [on, off).
 #pragma once
 #include <cmath>
@@ -21,10 +23,19 @@ struct Tenant {
     double on = 0, off = 1e300;
 };
 
+struct Opts {
+    unsigned channels = 32;
+    double horizon = 1.05e9, from = 5e7;  // device time counts for service starting in [from, horizon)
+    double bucket_ns = 0;                 // > 0: also device time per tenant per bucket of this length (from 0)
+    double read_x_with_write = 1;
+};
+
 struct Result {
-    std::vector<double> device_ns;                // device time used per tenant over [from, to)
+    std::vector<double> device_ns;                // device time used per tenant over [from, horizon)
     std::vector<std::vector<double>> latency_ns;  // per completed command, enqueue -> completion
     std::vector<std::vector<double>> dispatch_ns; // when each command left the arbiter
+    std::vector<std::vector<double>> bucket;      // [bucket][tenant] device time
+    double bytes_done = 0;                        // completed bytes in [from, horizon)
 };
 
 inline double service(const std::vector<Class>& dev, uint8_t op, uint32_t bytes)
@@ -35,29 +46,38 @@ inline double service(const std::vector<Class>& dev, uint8_t op, uint32_t bytes)
     throw std::invalid_argument("sim: no device class for the command");
 }
 
-// Runs until `horizon`; device time is counted for service that starts in [from, horizon).
-inline Result run(const Config& arb, const std::vector<Class>& dev, unsigned channels, const std::vector<Tenant>& ts,
-                  double horizon, double from = 0)
+inline Result run(const Config& arb, const std::vector<Class>& dev, const std::vector<Tenant>& ts, const Opts& o = {})
 {
     std::vector<double> w;
     for (const Tenant& t : ts) w.push_back(t.weight);
     Wfq q(arb, w);
-    struct Job { uint32_t tenant; double enq, svc; };
-    struct Run { double end; uint32_t tenant; double enq; };
+    struct Job { Cmd c; double enq, sent; };
+    struct Run { double end; Job j; };
     struct Later { bool operator()(const Run& a, const Run& b) const { return a.end > b.end; } };
-    std::priority_queue<Run, std::vector<Run>, Later> busy;  // in service
-    std::deque<Job> fifo;                                    // handed to the drive, waiting for a channel
-    std::vector<std::deque<double>> enq(ts.size());          // enqueue times of commands still at the arbiter
+    std::priority_queue<Run, std::vector<Run>, Later> busy;
+    std::deque<Job> fifo;
+    std::vector<std::deque<double>> enq(ts.size());
     std::vector<unsigned> queued(ts.size(), 0), out(ts.size(), 0);
-    Result r{std::vector<double>(ts.size(), 0), std::vector<std::vector<double>>(ts.size()),
-             std::vector<std::vector<double>>(ts.size())};
+    Result r;
+    r.device_ns.assign(ts.size(), 0);
+    r.latency_ns.resize(ts.size());
+    r.dispatch_ns.resize(ts.size());
+    unsigned writes = 0;  // writes in service
     double now = 0;
     auto start = [&](const Job& j) {
-        busy.push({now + j.svc, j.tenant, j.enq});
-        if (now >= from) r.device_ns[j.tenant] += j.svc;
+        double svc = service(dev, j.c.op, j.c.bytes);
+        if (j.c.op == 0x02 && writes) svc *= o.read_x_with_write;
+        if (j.c.op == 0x01) writes++;
+        busy.push({now + svc, j});
+        if (now >= o.from) r.device_ns[j.c.tenant] += svc;
+        if (o.bucket_ns > 0) {
+            const size_t b = size_t(now / o.bucket_ns);
+            if (r.bucket.size() <= b) r.bucket.resize(b + 1, std::vector<double>(ts.size(), 0));
+            r.bucket[b][j.c.tenant] += svc;
+        }
     };
-    while (now < horizon) {
-        for (uint32_t i = 0; i < ts.size(); i++) {  // tenants top up
+    while (now < o.horizon) {
+        for (uint32_t i = 0; i < ts.size(); i++) {
             const Tenant& t = ts[i];
             if (now < t.on || now >= t.off) continue;
             const unsigned want = t.qd ? t.qd : t.backlog;
@@ -66,13 +86,13 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, unsigned cha
                 enq[i].push_back(now); queued[i]++; out[i]++;
             }
         }
-        for (Cmd c; q.pick(now, c);) {  // the arbiter hands commands to the drive
+        for (Cmd c; q.pick(now, c);) {
             r.dispatch_ns[c.tenant].push_back(now);
-            Job j{c.tenant, enq[c.tenant].front(), service(dev, c.op, c.bytes)};
+            Job j{c, enq[c.tenant].front(), now};
             enq[c.tenant].pop_front(); queued[c.tenant]--;
-            if (busy.size() < channels) start(j); else fifo.push_back(j);
+            if (busy.size() < o.channels) start(j); else fifo.push_back(j);
         }
-        double next = horizon;  // next event: a completion, a tenant switching on / off, or the cap's window edge
+        double next = o.horizon;
         if (!busy.empty()) next = std::min(next, busy.top().end);
         if (!arb.lending) next = std::min(next, (std::floor(now / arb.window_ns) + 1) * arb.window_ns);
         for (const Tenant& t : ts) {
@@ -81,22 +101,26 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, unsigned cha
         }
         now = next;
         for (; !busy.empty() && busy.top().end <= now; busy.pop()) {
-            const Run x = busy.top();
-            q.done(x.tenant); out[x.tenant]--;
-            r.latency_ns[x.tenant].push_back(now - x.enq);
-            if (!fifo.empty()) { Job j = fifo.front(); fifo.pop_front(); start(j); }
+            const Job j = busy.top().j;
+            if (j.c.op == 0x01) writes--;
+            q.done(j.c.tenant, j.c, now - j.sent);
+            out[j.c.tenant]--;
+            r.latency_ns[j.c.tenant].push_back(now - j.enq);
+            if (now >= o.from) r.bytes_done += j.c.bytes;
+            if (!fifo.empty()) { Job k = fifo.front(); fifo.pop_front(); start(k); }
         }
     }
     return r;
 }
 
-inline std::vector<double> shares(const Result& r)
+inline std::vector<double> shares(const std::vector<double>& d)
 {
     double sum = 0;
-    for (double d : r.device_ns) sum += d;
+    for (double x : d) sum += x;
     std::vector<double> s;
-    for (double d : r.device_ns) s.push_back(sum > 0 ? d / sum : 0);
+    for (double x : d) s.push_back(sum > 0 ? x / sum : 0);
     return s;
 }
+inline std::vector<double> shares(const Result& r) { return shares(r.device_ns); }
 
 }  // namespace xmem::arbiter::sim

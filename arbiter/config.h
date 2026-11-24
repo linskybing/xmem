@@ -1,5 +1,6 @@
 // Arbiter configuration from a text file: one setting per line, '#' starts a comment.
-//   depth N | bytes_only 0|1 | lending 0|1 | static_partition 0|1 | window_ns X | device_rate X
+//   depth N | bytes_only 0|1 | lending 0|1 | static_partition 0|1 | window_ns X | device_rate X | calibrate 0|1 |
+//   ewma_alpha X
 //   class read|write MAX_BYTES C0_NS NS_PER_BYTE     (repeat; the first class matching op and size wins)
 #pragma once
 #include <istream>
@@ -27,6 +28,8 @@ inline Config parse_config(std::istream& in)
         else if (key == "bytes_only") flag(c.bytes_only);
         else if (key == "lending") flag(c.lending);
         else if (key == "static_partition") flag(c.static_partition);
+        else if (key == "calibrate") flag(c.calibrate);
+        else if (key == "ewma_alpha") { if (!(f >> c.ewma_alpha) || !(c.ewma_alpha > 0 && c.ewma_alpha <= 1)) bad(); }
         else if (key == "window_ns") { if (!(f >> c.window_ns) || !(c.window_ns > 0)) bad(); }
         else if (key == "device_rate") { if (!(f >> c.device_rate) || !(c.device_rate > 0)) bad(); }
         else if (key == "class") {
