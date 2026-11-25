@@ -1,9 +1,11 @@
 // Arbiter server: owns one drive's CPU-issued P2P issuer and the fair queue; tenants are other processes (arb_tenant).
-// Each tenant connects to the unix socket, sends Hello + its VRAM export fd; the server imports and maps the memory, pins
-// it through xmem.ko by its own address, registers the extent and the tenant's LBA range, and answers with the name of
+// Each tenant connects to the unix socket, sends Hello, its VRAM export fd and the /dev/xmem fd that holds its pin of that
+// memory, then the pin's bus addresses. The server imports and maps the memory (so it stays allocated if the tenant dies),
+// keeps the xmem fd open (so the pin does too), registers the extent and the tenant's LBA range, and answers with the name of
 // the tenant's shared-memory ring. Once all N tenants are in, it sends each a start byte and serves. A tenant whose
 // socket closes is dead: its queued requests are dropped, its completions discarded, its extent stays pinned until exit
 // (its in-flight commands may still land there). Data SSD <-> VRAM by P2P only. Run as root, outside MPS.
+// Why the tenant pins: nvidia_p2p_get_pages_persistent refuses imported VMM memory (EINVAL, with or without MPS).
 //   arb_server CONFIG SECONDS weight:lba_lo_GiB:lba_hi_GiB [...]   (one per tenant id 0..N-1)
 // env: ARB_PART, ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63), ARB_CORE (45), ARB_WARM (2 s before measuring)
 // prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then  server,window_s,issuer_errors
@@ -63,8 +65,6 @@ int main(int argc, char** argv)
     cuInit(0);
     CUdevice cd; CUcontext ctx;
     cuDeviceGet(&cd, 0); cuDevicePrimaryCtxRetain(&ctx, cd); cuCtxSetCurrent(ctx);
-    const int pin_fd = open("/dev/xmem", O_RDWR);
-    if (pin_fd < 0) die("open /dev/xmem");
     Extents ex(lba, std::min<uint64_t>(num(sys + "/queue/max_hw_sectors_kb") * 1024, 131072));
 
     // registration: every tenant id once, its memory imported, mapped and pinned for this controller
@@ -77,10 +77,15 @@ int main(int argc, char** argv)
         const int s = accept(ls, nullptr, nullptr);
         if (s < 0) die("accept");
         Hello h{};
-        const int vfd = recv_fd(s, &h, sizeof h);
+        int fds[4] = {-1, -1, -1, -1};
+        const int nf = recv_fds(s, &h, sizeof h, fds);
+        const int vfd = fds[0];  // fds[1]: the tenant's /dev/xmem file, held open on purpose (never closed: the pin)
         Reply rp{0, lba, {}};
-        auto refuse = [&](const char* why) { fprintf(stderr, "arb_server: refused a tenant: %s\n", why); send(s, &rp, sizeof rp, 0); close(s); if (vfd >= 0) close(vfd); };
-        if (vfd < 0) { refuse("no fd"); continue; }
+        auto refuse = [&](const char* why) {
+            fprintf(stderr, "arb_server: refused a tenant: %s\n", why); send(s, &rp, sizeof rp, 0); close(s);
+            for (int f : fds) if (f >= 0) close(f);
+        };
+        if (nf != 2) { refuse("expected two fds"); continue; }
         if (h.tenant >= ts.size() || ts[h.tenant].sock >= 0) { refuse("unknown or duplicate tenant id"); continue; }
         if (!h.bytes || h.bytes % GPU_PAGE || h.bytes > (1ull << 30)) { refuse("bad extent size"); continue; }
         CUmemGenericAllocationHandle mh; CUdeviceptr va;
@@ -89,8 +94,9 @@ int main(int argc, char** argv)
         CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         if (cuMemSetAccess(va, h.bytes, &acc, 1)) { refuse("access"); continue; }
         std::vector<uint64_t> vb(h.bytes / GPU_PAGE);
-        xmem::xmem_pin p{vfd, 0, h.bytes, (uint64_t) vb.data(), dma, 0, (uint64_t) va};
-        if (ioctl(pin_fd, XMEM_PIN, &p)) { refuse("pin"); continue; }
+        // shortcut: bus addresses as the tenant read them from its pin; tenants are root here. A kernel query of the pins
+        // held by xfd (so a tenant cannot name another's memory) once tenants are untrusted.
+        if (recv(s, vb.data(), vb.size() * 8, MSG_WAITALL) != ssize_t(vb.size() * 8)) { refuse("bus addresses"); continue; }
         const uint32_t id = ex.add({h.tenant, h.bytes, vb});
         if (id != got) die("extent ids out of step");  // shortcut: one extent per tenant, registered in arrival order
         ex.drive(h.tenant, {ts[h.tenant].lo / lba, (ts[h.tenant].hi - ts[h.tenant].lo) / lba});
@@ -99,7 +105,7 @@ int main(int argc, char** argv)
         snprintf(rp.shm, sizeof rp.shm, "%s", shm_name(h.tenant).c_str());
         if (send(s, &rp, sizeof rp, 0) != sizeof rp) die("reply");
         ts[h.tenant].sock = s;
-        close(vfd);
+        close(vfd);  // the mapping keeps the memory; xfd stays open for the server's lifetime (the pin)
         got++;
     }
     CpuP2P is(bdf, dma, uint16_t(linux_q + 1), nq, qd, nsid, lba, ex);

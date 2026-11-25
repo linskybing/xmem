@@ -1,7 +1,8 @@
 // Arbiter tenant: one process (an MPS client when run under MPS) that allocates an RDMA-capable VMM extent, hands its fd
+// pins it through its own /dev/xmem file for the drive's controller, hands both fds and the bus addresses
 // to arb_server over the unix socket, waits for the start byte, and keeps N requests outstanding on its ring.
 //   arb_tenant ID KIND OP BYTES N LBA_SPAN_GiB SECONDS     KIND greedy|qd (same meaning as bench_arbiter), OP r|w
-// env: ARB_SOCK, ARB_WARM (2 s, not measured), ARB_EXTENT_MB (64), ARB_CORE (pin, optional)
+// env: ARB_PART (the drive, for its PCI address), ARB_SOCK, ARB_WARM (2 s, not measured), ARB_EXTENT_MB (64), ARB_CORE (pin, optional)
 // prints: tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,max_gap_ms,rejected
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
 #include <cuda.h>
@@ -14,6 +15,15 @@
 #include <random>
 #include <vector>
 
+#include <sys/ioctl.h>
+
+#include <climits>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+
+#include "extent.h"
+#include "xmem/host.h"
 #include "xproc.h"
 
 using namespace xmem::arbiter;
@@ -44,12 +54,26 @@ int main(int argc, char** argv)
     CUmemGenericAllocationHandle h; int vfd;
     if (cuMemCreate(&h, ext, &prop, 0)) die("cuMemCreate (RDMA-capable)");
     if (cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) die("export");
+    CUdeviceptr va;
+    CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+    if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) die("map");
+    const char* part = getenv("ARB_PART");
+    char pci[PATH_MAX];
+    unsigned dom, bus, dv, fn;
+    if (!part || !realpath((std::string("/sys/class/block/") + part + "/device/device").c_str(), pci) ||
+        sscanf(strrchr(pci, '/') + 1, "%x:%x:%x.%x", &dom, &bus, &dv, &fn) != 4) die("ARB_PART: no PCI address");
+    const int xfd = open("/dev/xmem", O_RDWR);
+    std::vector<uint64_t> vb(ext / GPU_PAGE);
+    xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), dom << 16 | bus << 8 | dv << 3 | fn, 0, (uint64_t) va};
+    if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) { fprintf(stderr, "arb_tenant: pin: %s\n", strerror(errno)); exit(1); }
 
     const int s = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un a = addr(sockp);
     for (int i = 0; connect(s, (sockaddr*) &a, sizeof a); i++) { if (i > 600) die("connect"); usleep(100000); }
     Hello hl{id, ext};
-    send_fd(s, &hl, sizeof hl, vfd);
+    const int fds[2] = {vfd, xfd};
+    send_fds(s, &hl, sizeof hl, fds, 2);
+    if (send(s, vb.data(), vb.size() * 8, 0) != ssize_t(vb.size() * 8)) die("send bus addresses");
     Reply rp{};
     if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0) die("refused by the server");
     const uint32_t extent = rp.ok - 1;

@@ -1,5 +1,5 @@
 // Cross-process hand-over between tenant processes and the arbiter server: a unix socket carries a tenant's hello (id,
-// extent bytes) and its VRAM export fd (SCM_RIGHTS); the server answers with the name of the tenant's shared-memory ring.
+// extent bytes), its VRAM export fd and its pinned /dev/xmem fd (SCM_RIGHTS); the server answers with the name of the tenant's shared-memory ring.
 #pragma once
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -19,6 +19,8 @@ namespace xmem::arbiter {
 constexpr unsigned XRING = 4096;
 using XRings = TenantRings<XRING>;
 
+// Hello comes with two fds (the VRAM export, the tenant's /dev/xmem file holding the pin), then bytes / 64 KiB bus
+// addresses. The server holds the xmem fd, so the pin outlives the tenant.
 struct Hello { uint32_t tenant; uint64_t bytes; };
 struct Reply { int32_t ok; uint32_t lba; char shm[64]; };  // ok: extent id + 1, or 0 refused; lba: the drive's LBA bytes
 
@@ -45,30 +47,32 @@ inline sockaddr_un addr(const std::string& path)
     return a;
 }
 
-inline void send_fd(int sock, const void* data, size_t len, int fd)
+// Data plus up to 4 fds in one message (SCM_RIGHTS).
+inline void send_fds(int sock, const void* data, size_t len, const int* fds, unsigned n)
 {
     iovec io{(void*) data, len};
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
     msghdr m{};
-    m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = sizeof ctl;
+    m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = CMSG_SPACE(n * sizeof(int));
     cmsghdr* c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET, c->cmsg_type = SCM_RIGHTS, c->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(c), &fd, sizeof(int));
-    if (sendmsg(sock, &m, 0) != (ssize_t) len) throw std::runtime_error("sendmsg");
+    c->cmsg_level = SOL_SOCKET, c->cmsg_type = SCM_RIGHTS, c->cmsg_len = CMSG_LEN(n * sizeof(int));
+    memcpy(CMSG_DATA(c), fds, n * sizeof(int));
+    if (n > 4 || sendmsg(sock, &m, 0) != (ssize_t) len) throw std::runtime_error("sendmsg");
 }
 
-inline int recv_fd(int sock, void* data, size_t len)
+// Returns how many fds came (into fds[0..3]), or -1.
+inline int recv_fds(int sock, void* data, size_t len, int* fds)
 {
     iovec io{data, len};
-    char ctl[CMSG_SPACE(sizeof(int))] = {};
+    char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
     msghdr m{};
     m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = sizeof ctl;
     if (recvmsg(sock, &m, MSG_WAITALL) != (ssize_t) len) return -1;
     cmsghdr* c = CMSG_FIRSTHDR(&m);
     if (!c || c->cmsg_type != SCM_RIGHTS) return -1;
-    int fd;
-    memcpy(&fd, CMSG_DATA(c), sizeof(int));
-    return fd;
+    const int n = int((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+    memcpy(fds, CMSG_DATA(c), n * sizeof(int));
+    return n;
 }
 
 }  // namespace xmem::arbiter
