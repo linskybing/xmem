@@ -229,6 +229,12 @@ int main()
         printf("  light QD1 4K beside greedy 128K: p99 %.2f us under B0, %.2f us under the count cap\n", p99(rl.latency_ns[0]) / 1e3,
                p99(rlc.latency_ns[0]) / 1e3);
         check(p99(rl.latency_ns[0]) < p99(rlc.latency_ns[0]), "the budget shortens the light tenant's wait beside a 128 KiB tenant");
+        Config sb = bud; sb.static_partition = true;
+        Tenant idle4 = g4; idle4.on = 2e9;  // never active in the run
+        auto rs = sim::run(sb, dev, {g128, idle4}, Opts{P, 2.05e8, 5e7});
+        auto rw = sim::run(bud, dev, {g128, idle4}, Opts{P, 2.05e8, 5e7});
+        printf("  greedy 128K beside an idle tenant, 1:1, B0: %.1f in flight shared, %.1f static\n", rw.inflight_mean[0], rs.inflight_mean[0]);
+        check(rs.inflight_mean[0] <= want / 2 + 1 && rw.inflight_mean[0] >= want - 1, "static under a budget holds a tenant to its share of B");
     }
 
     puts("5. validation");

@@ -40,7 +40,8 @@ struct Config {
     bool lending = true;           // ablation off: cap each tenant at its share of every window
     double window_ns = 1e6;        //   the window for that cap
     double device_rate = 1;        //   device time the drive serves per ns of wall time (its parallelism), calibrated
-    bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more
+    bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more, and with a
+                                   //   budget B, B x w_t / sum(w) of in-flight cost (one command always goes when it has none)
     bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
     double ewma_alpha = 0.02;      //   its weight per completion
     bool fifo = false;             // baseline: commands go in arrival order across tenants (no fairness, no caps)
@@ -99,7 +100,8 @@ public:
         }
         for (T& t : t_) {
             if (c_.fifo) break;
-            if (t.q.empty() || (c_.static_partition && t.inflight >= t.slots) ||
+            if (t.q.empty() || (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
+                 t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
                 (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) || !fits(t.q.front()))
                 continue;
             if (!best || t.start < best->start)
@@ -111,6 +113,7 @@ public:
         best->q.pop_front();
         out.charged = service(out);
         inflight_cost_ += out.charged;
+        best->cost_in += out.charged;
         const double cost = this->cost(out);
         v_ = best->start;
         best->finish = best->start + cost / best->w;
@@ -128,6 +131,15 @@ public:
         return true;
     }
 
+    // A tenant that went away: its queued commands are dropped (those in flight complete as usual). Returns how many.
+    size_t drop(uint32_t tenant)
+    {
+        if (tenant >= t_.size()) return 0;
+        const size_t n = t_[tenant].q.size();
+        t_[tenant].q.clear();
+        if (c_.fifo) order_.erase(std::remove(order_.begin(), order_.end(), tenant), order_.end());
+        return n;
+    }
     void done(uint32_t tenant, uint8_t op)
     {
         if (tenant >= t_.size() || !t_[tenant].inflight || (op == 0x01 && !writes_))
@@ -143,6 +155,7 @@ public:
         const bool behind_write = writes_ > (x.op == 0x01 ? 1u : 0u);  // another write in flight at completion
         done(tenant, x.op);
         inflight_cost_ = std::max(0.0, inflight_cost_ - x.charged);
+        t_[tenant].cost_in = std::max(0.0, t_[tenant].cost_in - x.charged);
         const Class* k = find(x);
         if (!c_.calibrate || !k || c_.bytes_only || !(observed_ns > 0))
             return;
@@ -190,7 +203,7 @@ public:
 
 private:
     struct T {
-        double w = 1, share = 1, start = 0, finish = 0, used = 0, served = 0;
+        double w = 1, share = 1, start = 0, finish = 0, used = 0, served = 0, cost_in = 0;  // cost_in: charged cost in flight
         unsigned slots = 1, inflight = 0;
         std::deque<Cmd> q;
     };
