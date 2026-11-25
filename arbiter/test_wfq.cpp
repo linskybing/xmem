@@ -237,6 +237,68 @@ int main()
         check(rs.inflight_mean[0] <= want / 2 + 1 && rw.inflight_mean[0] >= want - 1, "static under a budget holds a tenant to its share of B");
     }
 
+    puts("G. reserved floor with lending (reserve 1), B0 = 504 x 321.5 ns, against the full arbiter (b) and static");
+    {
+        std::istringstream in("depth 2016\nclass read 4096 321.5 0\nclass read 16384 1153 0\nclass read 131072 9165 0\n");
+        Config b = parse_config(in); b.inflight_budget_ns = 504 * 321.5;
+        const std::vector<Class> dev = b.classes;
+        Config st = b; st.static_partition = true;
+        Config rs = b; rs.reserve = true;
+        Config ri = rs; ri.reserve_inflight = true;
+        Tenant light{1, 0x02, 4096}; light.qd = 1;
+        Tenant g128{1, 0x02, 131072}; g128.backlog = 2048;
+        const Opts o{P, 2.05e8, 5e7};
+        auto w1 = [&](const Config& k) { return sim::run(k, dev, {light, g128}, o); };
+        auto rb = w1(b), rt = w1(st), rr = w1(rs);
+        auto gb = [](const sim::Result& r) { return r.commands[1]; };
+        printf("  W1 light p99 / greedy commands: b %.2f us / %.0f, static %.2f us / %.0f, reserve %.2f us / %.0f\n",
+               p99(rb.latency_ns[0]) / 1e3, gb(rb), p99(rt.latency_ns[0]) / 1e3, gb(rt), p99(rr.latency_ns[0]) / 1e3, gb(rr));
+        check(gb(rr) >= 0.95 * gb(rb), "W1: reserve keeps >= 0.95 of (b)'s greedy throughput");
+        printf("  observation, the candidate's prediction: reserve's light p99 is %.2fx static's, %.2fx (b)'s\n",
+               p99(rr.latency_ns[0]) / p99(rt.latency_ns[0]), p99(rr.latency_ns[0]) / p99(rb.latency_ns[0]));
+        // the drive queues behind its channels only when more is in flight than it has channels (the box drive does at
+        // B = 324 us: ~35 x 128 KiB in flight); with 8 channels the sim does too
+        for (unsigned ch : {8u, 4u}) {
+            const Opts q8{ch, 2.05e8, 5e7};
+            auto b8 = sim::run(b, dev, {light, g128}, q8), t8 = sim::run(st, dev, {light, g128}, q8), r8 = sim::run(rs, dev, {light, g128}, q8);
+            auto i8 = sim::run(ri, dev, {light, g128}, q8);
+            printf("  %u channels, W1 light p99 / greedy commands: b %.2f us / %.0f, static %.2f us / %.0f, reserve %.2f us / %.0f, "
+                   "reserve_inflight %.2f us / %.0f\n", ch, p99(b8.latency_ns[0]) / 1e3, b8.commands[1], p99(t8.latency_ns[0]) / 1e3,
+                   t8.commands[1], p99(r8.latency_ns[0]) / 1e3, r8.commands[1], p99(i8.latency_ns[0]) / 1e3, i8.commands[1]);
+            if (ch == 8) {
+                check(p99(r8.latency_ns[0]) > 1.2 * p99(t8.latency_ns[0]), "observation pinned: reserve lends a QD1 tenant's slice (nothing queued while its command is in flight), so its p99 stays (b)'s");
+                check(p99(i8.latency_ns[0]) <= 1.2 * p99(t8.latency_ns[0]) && i8.commands[1] <= 1.05 * t8.commands[1],
+                      "observation pinned: reserve_inflight gives static's p99 and static's greedy throughput on W1");
+            }
+        }
+        Tenant a16{3, 0x02, 16384}, c16{1, 0x02, 16384}; a16.backlog = c16.backlog = 1024;
+        auto w3 = sim::run(rs, dev, {a16, c16}, o);
+        const double sh = w3.device_ns[0] / (w3.device_ns[0] + w3.device_ns[1]);
+        printf("  W3 3:1 16K: reserve device-time share %.3f / %.3f\n", sh, 1 - sh);
+        check(rel(sh, 0.75) <= 0.05, "W3: reserve holds 3:1 within 5%");
+        Tenant idle = c16; idle.on = 2e9;  // never active in the run
+        Tenant lone = c16; lone.backlog = 1024;
+        auto lb = sim::run(b, dev, {lone, idle}, o), lr = sim::run(rs, dev, {lone, idle}, o);
+        printf("  lone 16K beside an idle 1:1 tenant: reserve %.3f of (b)'s commands\n", lr.commands[0] / lb.commands[0]);
+        check(lr.commands[0] >= 0.95 * lb.commands[0], "lone tenant: reserve is work-conserving (>= 0.95)");
+        auto li = sim::run(ri, dev, {lone, idle}, o);
+        check(li.commands[0] >= 0.95 * lb.commands[0], "lone tenant: reserve_inflight is work-conserving (>= 0.95)");
+        auto w3i = sim::run(ri, dev, {a16, c16}, o);
+        check(rel(w3i.device_ns[0] / (w3i.device_ns[0] + w3i.device_ns[1]), 0.75) <= 0.05, "W3: reserve_inflight holds 3:1 within 5%");
+        // a returning owner: a QD1 4K tenant off for the first 100 ms (its slice lent to the greedy one), then on
+        Tenant back = light; back.on = 1e8;
+        const Opts q8{8, 2.05e8, 5e7};  // a drive that queues behind its channels
+        auto rr8 = sim::run(rs, dev, {light, g128}, q8);
+        for (const Config* k : {&rs, &ri}) {
+            auto r = sim::run(*k, dev, {back, g128}, q8);
+            printf("  returning owner (on at 100 ms, 8 channels), %s: first command %.2f us, p99 %.2f us\n", k == &rs ? "reserve" : "reserve_inflight",
+                   r.latency_ns[0].empty() ? -1.0 : r.latency_ns[0][0] / 1e3, p99(r.latency_ns[0]) / 1e3);
+            if (k == &rs)
+                check(!r.latency_ns[0].empty() && r.latency_ns[0][0] <= 2 * p99(rr8.latency_ns[0]),
+                      "returning owner: its first command waits no longer than 2x reserve's steady W1 p99");
+        }
+    }
+
     puts("5. validation");
     bool threw = false;
     try { Wfq q(c, {1}); q.enqueue({0, 0x02, 0, 1 << 20, 0, 0, 0}); } catch (const std::invalid_argument&) { threw = true; }

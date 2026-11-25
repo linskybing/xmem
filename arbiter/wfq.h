@@ -42,6 +42,11 @@ struct Config {
     double device_rate = 1;        //   device time the drive serves per ns of wall time (its parallelism), calibrated
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more, and with a
                                    //   budget B, B x w_t / sum(w) of in-flight cost (one command always goes when it has none)
+    bool reserve = false;          // with a budget B: tenant t owns a slice R_t = B x w_t / sum(w) of in-flight cost and may
+                                   //   always fill it (even past B: the owner reclaims at dispatch); it may borrow beyond
+                                   //   R_t only while every other tenant with commands queued keeps its unused slice free
+                                   //   (reservation + share, as mClock, in work units)
+    bool reserve_inflight = false; //   variant: a tenant with commands in flight (not only queued) also keeps its slice
     bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
     double ewma_alpha = 0.02;      //   its weight per completion
     bool fifo = false;             // baseline: commands go in arrival order across tenants (no fairness, no caps)
@@ -102,7 +107,8 @@ public:
             if (c_.fifo) break;
             if (t.q.empty() || (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
                  t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
-                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) || !fits(t.q.front()))
+                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) ||
+                !(c_.reserve && c_.inflight_budget_ns > 0 ? may_go(t) : fits(t.q.front())))
                 continue;
             if (!best || t.start < best->start)
                 best = &t;
@@ -207,6 +213,18 @@ private:
         unsigned slots = 1, inflight = 0;
         std::deque<Cmd> q;
     };
+    // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
+    bool may_go(const T& t) const
+    {
+        const double c = service(t.q.front()), b = c_.inflight_budget_ns;
+        if (!t.inflight || t.cost_in + c <= b * t.share)
+            return true;
+        double held = 0;  // the unused slices of the other tenants that have commands queued
+        for (const T& u : t_)
+            if (&u != &t && (!u.q.empty() || (c_.reserve_inflight && u.inflight)))
+                held += std::max(0.0, b * u.share - u.cost_in);
+        return inflight_cost_ + c + held <= b;
+    }
     Config c_;
     std::vector<T> t_;
     std::vector<double> ratio_;  // per class: observed / predicted, EWMA (1 without calibration)

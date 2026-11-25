@@ -1,5 +1,5 @@
 // Arbiter configuration from a text file: one setting per line, '#' starts a comment.
-//   depth N | bytes_only 0|1 | lending 0|1 | static_partition 0|1 | window_ns X | device_rate X | calibrate 0|1 |
+//   depth N | bytes_only 0|1 | lending 0|1 | static_partition 0|1 | reserve 0|1 | reserve_inflight 0|1 | window_ns X | device_rate X | calibrate 0|1 |
 //   ewma_alpha X | charge_to_cause 0|1 | fifo 0|1 | inflight_budget_us X
 //   class read|write MAX_BYTES C0_NS NS_PER_BYTE     (repeat; the first class matching op and size wins)
 #pragma once
@@ -28,6 +28,8 @@ inline Config parse_config(std::istream& in)
         else if (key == "bytes_only") flag(c.bytes_only);
         else if (key == "lending") flag(c.lending);
         else if (key == "static_partition") flag(c.static_partition);
+        else if (key == "reserve") flag(c.reserve);
+        else if (key == "reserve_inflight") flag(c.reserve_inflight);
         else if (key == "calibrate") flag(c.calibrate);
         else if (key == "charge_to_cause") flag(c.charge_to_cause);
         else if (key == "fifo") flag(c.fifo);
