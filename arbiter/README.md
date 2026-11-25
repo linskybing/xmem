@@ -15,7 +15,7 @@ touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this 
 | `extent.h` | Tenants' registered VRAM extents (bus address per 64 KiB GPU page) and drive extents; every request is checked (owner, range, alignment, LBA range, size) before it becomes a command; PRP pieces from (extent, offset). |
 | `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot) and `serve()`, the loop from tenant rings through the arbiter to the issuer and back. Run on the H100 box (drive 15 under xmem_nvme, 32 queues), see below. |
 | `bench_arbiter.cu` | One process: the issuer, the arbiter and tenants as threads (greedy, QD-n, idle); prints per-tenant IOPS, GB/s, p50 / p99, charged share, and per class dispatch -> completion. |
-| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates an RDMA-capable VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd and the bus addresses over a unix socket; requests and completions go through a shared-memory ring. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
+| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates an RDMA-capable VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd and the bus addresses over a unix socket; requests and completions go through a shared-memory ring. Trusted tenants only: the bus addresses come from the tenant (see Open fix). A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
 | `test_extent.cpp` | Tests of the rings, the extent checks and the arbiter <-> issuer loop with a fake issuer. |
 | `test_wfq.cpp` | Tests against the simulated drive: weighted shares (read / read, read / write, 4 KiB / 128 KiB), the byte-accounting ablation, lending and a returning tenant, a depth-cap sweep (throughput and a QD1 tenant's p99 beside a greedy one), model mismatch with and without online calibration, read-under-write interference, the static-partition ablation, input validation. |
 
@@ -55,5 +55,15 @@ Known limits: the server takes tenants' bus addresses from root tenants (`nvidia
 VMM memory, so the tenant pins); a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix;
 calibration from completion times did not hold on read / write mixes.
 
+## Open fix: a kernel-side pin query (needed before tenants are untrusted)
+
+In-process, requests name (extent, offset) and the arbiter builds every PRP from addresses it pinned itself, so a tenant
+never names a bus address. Cross-process this does NOT hold yet: the server cannot pin imported VMM memory, so each tenant
+pins its own extent and sends the bus addresses with its `/dev/xmem` fd, and the server takes them on trust. A malicious
+tenant could pass any address and aim the drive's DMA at another tenant's or the host's memory. Every cross-process row so
+far is labelled "trusted tenants (addresses from tenant)". The fix: an xmem.ko ioctl on the handed-over fd that returns the
+bus addresses of the pins held under that file, so the server reads them from the kernel and ignores the tenant's list.
+The SIGKILL fault cell tests that the server and the other tenants survive a tenant's death, not forged addresses.
+
 Not written yet: the `Resident` issuer (a persistent block in a green context of reserved SMs) and `Stream` (wraps
-`host.h`'s `nvme_wait` path); a kernel query of a pin's bus addresses for untrusted tenants.
+`host.h`'s `nvme_wait` path); the pin query above.
