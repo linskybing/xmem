@@ -62,9 +62,10 @@ slices of tenants with nothing queued, and keeps WFQ order within each allowance
 work units. The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
 tenant process goes through). On a drive that queues behind its channels the sim shows `reserve` matching the plain budget
 on a QD1 tenant's p99 (its slice is lent whenever its one command is in flight) and `reserve_inflight` matching the static
-partition. On the box, the static partition at B = 324 us lands on the budget frontier's B = 162 point: the light tenant's
-wait is set by the greedy tenant's work in flight in the drive, and these schemes move along that frontier rather than off
-it (EXP-H2 prereg-k2.md change d).
+partition. On the box (EXP-H2 change d, 91 W1 reps): `reserve` equals the plain budget (620 vs 623 us), `reserve_inflight`
+gives 422 us at 0.944 throughput, and the static partition lands on the budget's B = 162 point. Every arm measured lies on or
+above the plain budget's frontier (light p99 against throughput): on this drive no issue-point policy gets below it; policies
+only choose the operating point. B ~200-240 us is a better point than 324 (0.982 at 320 us, 0.997 at 384 us).
 
 ## Open fix: a kernel-side pin query (needed before tenants are untrusted)
 
