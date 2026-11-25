@@ -6,14 +6,16 @@ touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this 
 
 | File | What it is |
 |---|---|
-| `wfq.h` | Per-drive weighted fair queuing in device time (start-time fair queuing; cost = c0 + slope x bytes per class, a class being an op and a size bucket), a cap on commands in flight on the drive (`depth`), optional online calibration (EWMA of observed / predicted time per class, valid while the cap keeps the drive from queueing behind its channels), and three switches for ablation: byte accounting, no lending (window cap), static queue partition. |
+| `wfq.h` | Per-drive weighted fair queuing in device time (start-time fair queuing; cost = c0 + slope x bytes per class, a class being an op and a size bucket), a cap on commands in flight on the drive (`depth`), optional online calibration (EWMA of observed / predicted time per class, valid while the cap keeps the drive from queueing behind its channels), an in-flight budget in device time (`inflight_budget_us`), a FIFO baseline, and three switches for ablation: byte accounting, no lending (window cap), static partition (of the count slots and of the budget). |
 | `config.h` | The configuration file format and parser (settings and cost classes; parameters are inputs, not code). |
 | `placeholder.conf` | A configuration with placeholder values, not fitted on any drive. |
 | `issuer.h` | The issuer interface (`submit` / `reap`), the slack rule that picks one, and the loop step between arbiter and issuer. |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them, service time from its own cost classes; greedy, closed-loop QD-n and on / off tenants). |
 | `ring.h` | Per-tenant request / completion rings (single producer, single consumer) for shared memory; requests name a registered extent and an offset, never a bus address. |
 | `extent.h` | Tenants' registered VRAM extents (bus address per 64 KiB GPU page) and drive extents; every request is checked (owner, range, alignment, LBA range, size) before it becomes a command; PRP pieces from (extent, offset). |
-| `cpu_issuer.h` | UNTESTED: the CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot) and `serve()`, the loop from tenant rings through the arbiter to the issuer and back. Not compiled or run yet. |
+| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot) and `serve()`, the loop from tenant rings through the arbiter to the issuer and back. Run on the H100 box (drive 15 under xmem_nvme, 32 queues), see below. |
+| `bench_arbiter.cu` | One process: the issuer, the arbiter and tenants as threads (greedy, QD-n, idle); prints per-tenant IOPS, GB/s, p50 / p99, charged share, and per class dispatch -> completion. |
+| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates an RDMA-capable VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd and the bus addresses over a unix socket; requests and completions go through a shared-memory ring. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
 | `test_extent.cpp` | Tests of the rings, the extent checks and the arbiter <-> issuer loop with a fake issuer. |
 | `test_wfq.cpp` | Tests against the simulated drive: weighted shares (read / read, read / write, 4 KiB / 128 KiB), the byte-accounting ablation, lending and a returning tenant, a depth-cap sweep (throughput and a QD1 tenant's p99 beside a greedy one), model mismatch with and without online calibration, read-under-write interference, the static-partition ablation, input validation. |
 
@@ -43,6 +45,15 @@ time a read spends behind writes is charged to the reader. With `charge_to_cause
 only from reads that complete while no write is in flight, and the extra time of reads that overlap a write is charged
 to the writers as a per-write interference cost (EWMA). Only the read-behind-write pair is modelled.
 
+## On the box (EXP-H2 K2, xmem-3tier prereg-k2.md; numbers there)
+
+Run on one Gen4 drive of the H100 box with the CPU-issued issuer: the knee (504 in flight), the count cap and the in-flight
+budget (B = 324 us of work in flight keeps 0.999 of fifo throughput with a light QD1 4 KiB tenant at ~9x its solo p99
+beside a greedy 128 KiB one; 2x solo was not reachable at full throughput), ablations at that B, and the cross-process
+server under MPS beside a GEMM tenant. Cost classes are work units fitted on that drive (1 / solo command rate).
+Known limits: the server takes tenants' bus addresses from root tenants (`nvidia_p2p_get_pages_persistent` refuses imported
+VMM memory, so the tenant pins); a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix;
+calibration from completion times did not hold on read / write mixes.
+
 Not written yet: the `Resident` issuer (a persistent block in a green context of reserved SMs) and `Stream` (wraps
-`host.h`'s `nvme_wait` path); the tenant side's import / pin of VRAM extents and the socket hand-over; calibration of
-`Class` and `device_rate` from measured latency on a drive.
+`host.h`'s `nvme_wait` path); a kernel query of a pin's bus addresses for untrusted tenants.
