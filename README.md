@@ -40,7 +40,7 @@ Kernel side:
 
 | Path | Contents |
 |---|---|
-| `include/xmem/` | The header-only library: `cache.cuh` (tiers and device API), `nvme.cuh` (GPU NVMe queues), `host.h` (`xmem::device`: pins, queues and doorbells for a partition), `store.h` (`xmem::store`), `emu.cuh` (an NVMe controller played by the GPU). |
+| `include/xmem/` | The header-only library: `cache.cuh` (tiers and device API), `nvme.cuh` (GPU NVMe queues), `host.h` (`xmem::device`: pins, queues and doorbells for a partition), `store.h` (`xmem::store`), `emu.cuh` (an NVMe controller played by the GPU), `split.h` (`xmem::split`: how work over data that a GPU and CPU threads both read in place is divided at each step), `split_run.cuh` (`xmem::split::runner`: runs such work; the caller gives the GPU and CPU halves of each sync point, the runner times them and tunes the division). |
 | `kernel/` | The patches and the `xmem` module. |
 | `tests/` | Correctness tests; `softnvme.h` is an NVMe controller played by a CPU thread. |
 | `bench/` | Benchmarks on a real or emulated SSD. |
@@ -141,6 +141,8 @@ page must be put before `open()`.
 | `build/tests/nvme_soft` | The GPU queue protocol against a CPU-played controller. |
 | `build/tests/cache_soft` | The three tiers, warm start and fault handling against a CPU-played controller. |
 | `build/tests/store 65536` | `xmem::store` end to end, on the SSD the environment names (none, `XMEM_EMU` or `XMEM_PART`). |
+| `build/tests/split` | `xmem::split` policies on synthetic steps (no GPU work). |
+| `build/tests/split_run` | `xmem::split::runner`: a GPU kernel and a CPU loop sum one pinned host array exactly, and the division converges. |
 | `sudo -E build/bench/ssd fill\|check\|rand ...` | Fill, check and random reads on `XMEM_PART`. |
 | `build/bench/vm ...`, `build/bench/bfs ...` | Tiers, queues and BFS against a GPU-played SSD with a set latency, IOPS and bandwidth. |
 | `sudo -E bench/ssd.sh` | Setup checks, tests and SSD runs per page size, in one log. |

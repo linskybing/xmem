@@ -1,0 +1,174 @@
+// xmem::split: how `total` units of work over data that two readers can process in place (reader 0 takes the first
+// units, reader 1 the rest, e.g. a GPU over PCIe and CPU threads over pinned host RAM) are divided at each step, per
+// context `key` (any small integer whose steps behave alike). After a step the caller reports what it measured.
+#pragma once
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace xmem::split {
+
+struct step {
+    int key = 0;
+    std::vector<long> counts;   // units per reader
+    double first_done = 0;      // share of the step's sync points at which reader 0 had finished before reader 1
+    std::vector<double> rates;  // units per second per reader, 0 when not measured
+    double seconds = 0;         // wall time of the whole step
+};
+
+class policy {
+public:
+    virtual ~policy() = default;
+    virtual std::vector<long> choose(int key, long total) = 0;
+    virtual void observe(const step& s) = 0;
+};
+
+inline long grains(double units, long total, long grain) {
+    return std::clamp(static_cast<long>(units), 0L, total) / grain * grain;
+}
+
+inline std::vector<long> two(long first, long total) { return {first, total - first}; }
+
+// Reader 0 gets `first` units at every step (negative: all of them).
+class fixed : public policy {
+public:
+    explicit fixed(long first, long grain = 1) : first_(first), grain_(grain) {}
+    std::vector<long> choose(int, long total) override {
+        return two(first_ < 0 ? total : grains(first_, total, grain_), total);
+    }
+    void observe(const step&) override {}
+
+private:
+    long first_, grain_;
+};
+
+// Per key (shared: one for every key), units move toward the reader that finished later, the move halving whenever its
+// direction flips, so both finish together; a new key starts on the line through the two nearest tuned keys.
+class finish_order : public policy {
+public:
+    explicit finish_order(long start, bool shared = false, long grain = 1) : start_(start), shared_(shared), grain_(grain) {}
+
+    std::vector<long> choose(int key, long total) override {
+        key = shared_ ? 0 : key;
+        total_ = total;
+        if (!at_.count(key) && !order_.empty()) {
+            std::vector<int> near = order_;
+            std::stable_sort(near.begin(), near.end(), [&](int a, int b) { return std::abs(a - key) < std::abs(b - key); });
+            int a = near[0], b = near.size() > 1 ? near[1] : near[0];
+            double guess = a == b ? at_[a] : at_[a] + double(at_[b] - at_[a]) * (key - a) / (b - a);
+            at_[key] = grains(guess, total, grain_);
+            moves_[key] = {std::max(grain_, grains(total / 32, total, grain_)), -1};
+            order_.push_back(key);
+        }
+        auto it = at_.find(key);
+        return two(it == at_.end() ? grains(start_, total, grain_) : it->second, total);
+    }
+
+    void observe(const step& s) override {
+        int key = shared_ ? 0 : s.key;
+        long first = s.counts[0];
+        int more = first < total_ && s.first_done > 0.5;  // with nothing for reader 1 it waits: give it units back
+        auto [move, last] = moves_.count(key) ? moves_[key] : std::pair{std::max(grain_, grains(total_ / 8, total_, grain_)), -1};
+        if (last != -1 && last != more) move = std::max(grain_, grains(move / 2, total_, grain_));
+        if (!at_.count(key)) order_.push_back(key);
+        at_[key] = grains(first + (more ? move : -move), total_, grain_);
+        moves_[key] = {move, more};
+    }
+
+    const std::map<int, long>& at() const { return at_; }
+
+private:
+    long start_, total_ = 0;
+    bool shared_;
+    long grain_;
+    std::map<int, long> at_;
+    std::map<int, std::pair<long, int>> moves_;  // move, last direction (-1: none yet)
+    std::vector<int> order_;                     // keys in the order they were first tuned
+};
+
+// Per key, the candidate with the lowest measured step time. Each other candidate is measured again EVERY steps with
+// that key, twice as late after each time it measures slower (at most LATEST), so a loser costs little and a change is
+// still found; a probe replaces its old time. A candidate not measured at this key takes its time relative to the others
+// from the nearest key that measured more candidates (neighbouring keys behave alike). Only
+// the candidate that chose a step observes it.
+class fastest_of : public policy {
+public:
+    static constexpr long FIRST = 16, EVERY = 64, LATEST = 256;
+    static constexpr double KEEP = 0.8;  // weight of the old time in a candidate's moving average
+
+    explicit fastest_of(std::vector<std::shared_ptr<policy>> candidates) : candidates_(std::move(candidates)) {}
+
+    std::vector<long> choose(int key, long total) override {
+        auto [it, fresh] = state_.try_emplace(key);
+        auto& s = it->second;
+        if (fresh)
+            for (int i = 1; i < int(candidates_.size()); i++) s.due[i] = FIRST + i - 1;
+        s.seen++;
+        int best = argmin(costs(key));
+        last_ = best, probe_ = false;
+        for (auto [i, at] : s.due)
+            if (at <= s.seen && i != best) { last_ = i, probe_ = true; break; }
+        return candidates_[last_]->choose(key, total);
+    }
+
+    void observe(const step& st) override {
+        auto& s = state_[st.key];
+        int i = last_;
+        bool fresh = probe_ || !s.cost.count(i);
+        s.cost[i] = fresh ? st.seconds : KEEP * s.cost[i] + (1 - KEEP) * st.seconds;
+        int best = argmin(costs(st.key));
+        if (probe_) s.gap[i] = best != i ? std::min(LATEST, (s.gap.count(i) ? s.gap[i] : EVERY / 2) * 2) : EVERY;
+        for (int j = 0; j < int(candidates_.size()); j++)
+            if (j != best && (j == i || !s.due.count(j))) s.due[j] = s.seen + (s.gap.count(j) ? s.gap[j] : EVERY);
+        candidates_[i]->observe(st);
+    }
+
+    // This key's step times, completed from the nearest key with more candidates measured, scaled on a shared one.
+    std::map<int, double> costs(int key) const {
+        const auto& own = state_.at(key).cost;
+        const std::map<int, double>* other = nullptr;
+        int dist = 0;
+        for (const auto& [j, s] : state_)
+            if (j != key && s.cost.size() > own.size() && (!other || std::abs(j - key) < dist)) other = &s.cost, dist = std::abs(j - key);
+        if (!other) return own;
+        double scale = 1;
+        for (const auto& [i, t] : own)
+            if (other->count(i)) { scale = t / other->at(i); break; }
+        std::map<int, double> c;
+        for (const auto& [i, t] : *other) c[i] = t * scale;
+        for (const auto& [i, t] : own) c[i] = t;
+        return c;
+    }
+
+    std::map<int, int> best() const {
+        std::map<int, int> b;
+        for (const auto& [k, s] : state_)
+            if (!s.cost.empty()) b[k] = argmin(costs(k));
+        return b;
+    }
+
+    const policy& candidate(int i) const { return *candidates_[i]; }
+
+private:
+    struct key_state {
+        long seen = 0;
+        std::map<int, double> cost;
+        std::map<int, long> gap, due;
+    };
+    static int argmin(const std::map<int, double>& c) {
+        int best = 0;
+        double t = -1;
+        for (auto [i, v] : c)
+            if (t < 0 || v < t) best = i, t = v;
+        return best;
+    }
+    std::vector<std::shared_ptr<policy>> candidates_;
+    std::map<int, key_state> state_;
+    int last_ = 0;
+    bool probe_ = false;
+};
+
+}  // namespace xmem::split
