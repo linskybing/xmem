@@ -3,7 +3,7 @@
 // -> completion rings). Data SSD <-> VRAM by P2P only. Run as root.
 //   bench_arbiter CONFIG SECONDS TENANT [TENANT ...]
 //   TENANT = kind:op:bytes:weight:n:lba_lo_GiB:lba_hi_GiB   kind greedy (n requests kept outstanding) | qd (n outstanding,
-//            latency recorded) ; op r | w ; LBAs are random, bytes-aligned, inside [lo, hi) GiB of the namespace
+//            latency recorded) | idle (a weight that submits nothing) ; op r | w ; LBAs are random, bytes-aligned, inside [lo, hi) GiB of the namespace
 // env: ARB_PART (block device, e.g. nvme1n1, whole namespace), ARB_QUEUES (6), ARB_QDEPTH (63), ARB_CORES (45,46,47:
 //      arbiter, then tenants round robin)
 // prints per tenant: tenant,kind,op,bytes,weight,commands,iops,gbps,p50_us,p99_us,charged_share,rejected
@@ -35,7 +35,7 @@ static double now_ns() { return std::chrono::duration<double, std::nano>(std::ch
 static uint64_t num(const std::string& p) { uint64_t v; std::ifstream f(p); if (!(f >> v)) die("read " + p); return v; }
 static void pin_to(int cpu) { cpu_set_t m; CPU_ZERO(&m); CPU_SET(cpu, &m); pthread_setaffinity_np(pthread_self(), sizeof m, &m); }
 
-struct Spec { bool qd; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
+struct Spec { bool qd, idle; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
 
 // Records dispatch -> completion per (op, bytes) while measuring: the calibration-validity check (prereg-k2.md change b).
 struct Recording : Issuer {
@@ -68,10 +68,10 @@ int main(int argc, char** argv)
         std::istringstream in(s);
         std::string kind, op; Spec x{};
         double lo, hi;
-        if (!(in >> kind >> op >> x.bytes >> x.w >> x.n >> lo >> hi) || (kind != "greedy" && kind != "qd") ||
+        if (!(in >> kind >> op >> x.bytes >> x.w >> x.n >> lo >> hi) || (kind != "greedy" && kind != "qd" && kind != "idle") ||
             (op != "r" && op != "w") || !x.n || x.n > RING / 2 || x.bytes % 4096 || !(x.w > 0) || !(lo < hi))
             die("bad tenant " + std::string(argv[i]));
-        x.qd = kind == "qd", x.op = op == "w" ? 0x01 : 0x02, x.lo = uint64_t(lo * (1ull << 30)), x.hi = uint64_t(hi * (1ull << 30));
+        x.qd = kind == "qd", x.idle = kind == "idle", x.op = op == "w" ? 0x01 : 0x02, x.lo = uint64_t(lo * (1ull << 30)), x.hi = uint64_t(hi * (1ull << 30));
         sp.push_back(x);
     }
     const char* part = getenv("ARB_PART");
@@ -135,6 +135,7 @@ int main(int argc, char** argv)
         std::vector<double> sent(RING);
         unsigned out = 0; uint64_t tag = 0;
         const uint64_t slots = (x.hi - x.lo) / x.bytes, offs = EXTENT / x.bytes;
+        while (!stop && x.idle) std::this_thread::sleep_for(std::chrono::milliseconds(10));  // idle: holds a weight, submits nothing
         while (!stop) {
             while (out < x.n) {
                 Req r{tag, (x.lo + rng() % slots * x.bytes) / lba, rng() % offs * x.bytes, t, x.bytes, x.op};
