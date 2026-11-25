@@ -55,6 +55,17 @@ Known limits: the server takes tenants' bus addresses from root tenants (`nvidia
 VMM memory, so the tenant pins); a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix;
 calibration from completion times did not hold on read / write mixes.
 
+## Reserved floor with lending (`reserve`, `reserve_inflight`)
+
+`reserve 1` gives each tenant a reserved slice B x w_t / sum(w) of in-flight cost that it may always fill, lends unused
+slices of tenants with nothing queued, and keeps WFQ order within each allowance: close to mClock's reservation + share, in
+work units. The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
+tenant process goes through). On a drive that queues behind its channels the sim shows `reserve` matching the plain budget
+on a QD1 tenant's p99 (its slice is lent whenever its one command is in flight) and `reserve_inflight` matching the static
+partition. On the box, the static partition at B = 324 us lands on the budget frontier's B = 162 point: the light tenant's
+wait is set by the greedy tenant's work in flight in the drive, and these schemes move along that frontier rather than off
+it (EXP-H2 prereg-k2.md change d).
+
 ## Open fix: a kernel-side pin query (needed before tenants are untrusted)
 
 In-process, requests name (extent, offset) and the arbiter builds every PRP from addresses it pinned itself, so a tenant
