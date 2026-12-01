@@ -7,3 +7,7 @@ modules.order
 *.log
 kernel/nvme/
 build/
+.env
+.env.*
+*.pem
+*.key
