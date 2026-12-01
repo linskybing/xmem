@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <vector>
 
-struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; };  // pci 0: physical
+struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci 0: physical; va: STOCK=1
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
@@ -52,7 +52,11 @@ int main(int argc, char** argv)
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    int rdma_vmm = 0;
+    if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, dev) == CUDA_SUCCESS && rdma_vmm)
+        prop.allocFlags.gpuDirectRDMACapable = 1;
     CUmemGenericAllocationHandle h;
     CUdeviceptr va;
     CK(cuMemCreate(&h, size, &prop, 0) == CUDA_SUCCESS);
@@ -65,10 +69,10 @@ int main(int argc, char** argv)
     int x = open("/dev/xmem", O_RDWR);
     CK(x >= 0);
     std::vector<uint64_t> pa(pages + 16);
-    xmem_pin not_vram{open("/dev/null", O_RDONLY), 0, size, (uint64_t) pa.data()};
-    xmem_pin too_long{fd, 0, size + PAGE, (uint64_t) pa.data()};
+    xmem_pin not_vram{open("/dev/null", O_RDONLY), 0, size, (uint64_t) pa.data(), 0, 0, 0};
+    xmem_pin too_long{fd, 0, size + PAGE, (uint64_t) pa.data(), 0, 0, (uint64_t) va};
     CK(ioctl(x, XMEM_PIN, &not_vram) != 0 && ioctl(x, XMEM_PIN, &too_long) != 0);
-    xmem_pin pin{fd, 0, size, (uint64_t) pa.data()};
+    xmem_pin pin{fd, 0, size, (uint64_t) pa.data(), 0, 0, (uint64_t) va};
     CK(ioctl(x, XMEM_PIN, &pin) == 0 && pin.entries == pages);
     size_t runs = 1;
     for (size_t i = 1; i < pages; i++)
@@ -125,7 +129,7 @@ int main(int argc, char** argv)
     //    must reach CUDA, and host pages map to their physical addresses. With an IOMMU they are IOVAs.
     const size_t part = std::min<size_t>(size, 2 << 20), parts = part / PAGE;  // BAR1 holds the first pin already
     std::vector<uint64_t> dpa(parts + 16), dhpa(4), back(part / 8);
-    xmem_pin dpin{fd, 0, part, (uint64_t) dpa.data(), gpu, 0};
+    xmem_pin dpin{fd, 0, part, (uint64_t) dpa.data(), gpu, 0, (uint64_t) va};
     xmem_host dhp{(uint64_t) host, 4 * 4096, (uint64_t) dhpa.data(), gpu, 0};
     const bool mapped = ioctl(x, XMEM_PIN, &dpin) == 0 && ioctl(x, XMEM_HOST, &dhp) == 0;
     xmem_queue not_nvme{gpu, 100, 64, dhpa[0], dpa[0]};  // rings mapped for that device, which is no controller

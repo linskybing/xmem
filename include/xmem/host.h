@@ -1,7 +1,7 @@
 // Host setup of xmem::cache on an NVMe SSD that Linux keeps: pins VRAM (completion queues + L1)
 // and host RAM (submission queues + L2) through /dev/xmem, creates GPU queues on reserved queue
 // IDs (0001 patch, nvme.reserved_queues) and maps the controller's doorbells into the GPU.
-// Environment: XMEM_PART, the partition that holds the array (e.g. nvme0n1p3; must not be mounted),
+// Environment: XMEM_PART, the partition or whole namespace that holds the array (e.g. nvme0n1p3; must not be mounted),
 // XMEM_QUEUES, GPU queues (default 8), and XMEM_PAGE, page bytes (default 4096, see page_shift).
 // The rest comes from sysfs: start LBA, LBA size, largest transfer, namespace, controller PCI address
 // and the first queue ID above Linux's own; XMEM_NVME (PCI address) and XMEM_QID override the last two
@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -29,7 +30,20 @@
 
 namespace xmem {
 
-struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; };  // pci: DMA device
+// Makes stream s wait, on no SM and no CPU, until a queue that has completed `done` commands has posted n more: the
+// controller posts in ring order, so the phase bit of the last one's entry (DW3 bit 16) flips last. cq: the queue's
+// completion ring in VRAM. Kernels launched on s after this find their completions posted (nvme_take does not wait).
+inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
+{
+    if (!n)
+        return CUDA_SUCCESS;
+    const uint64_t last = done + n - 1;
+    const bool one = !(last / QD & 1);  // the phase a new entry carries on this pass of the ring
+    return cuStreamWaitValue32(s, cq + last % QD * 16 + 12, one ? 1u << 16 : ~(1u << 16),
+                               one ? CU_STREAM_WAIT_VALUE_AND : CU_STREAM_WAIT_VALUE_NOR);
+}
+
+struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
@@ -46,7 +60,9 @@ public:
         const char* part = getenv("XMEM_PART");
         if (!part)
             fail("set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3");
-        const std::string sys = std::string("/sys/class/block/") + part, disk = sys + "/..";
+        const std::string sys = std::string("/sys/class/block/") + part;
+        const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
+        const std::string disk = whole ? sys : sys + "/..";
         const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
         c_.shift = page_shift();
         const size_t page = page_bytes(c_);
@@ -56,8 +72,8 @@ public:
             fail("XMEM_PAGE is smaller than a logical block of " + std::string(part));
         if (page > num(disk + "/queue/max_hw_sectors_kb") * 1024)
             fail("XMEM_PAGE is larger than the controller's largest transfer");
-        if (mounted(part))
-            fail(std::string(part) + " is mounted");
+        if ((blk_.reset(open((std::string("/dev/") + part).c_str(), O_RDONLY | O_EXCL))) < 0)
+            fail(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
         char pci[PATH_MAX];
         const std::string found = realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "",
                           bdf = getenv("XMEM_NVME") ? getenv("XMEM_NVME") : found;
@@ -68,11 +84,11 @@ public:
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
         const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
         const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
-        c_.lba0 = num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
+        c_.lba0 = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
         if (c_.nq > 16)
             fail("at most 16 queues (one 64 KiB VRAM page of page-aligned completion queues)");
-        if ((fd_ = open("/dev/xmem", O_RDWR)) < 0)
+        if (fd_.reset(open("/dev/xmem", O_RDWR)) < 0)
             fail("open /dev/xmem");
 
         // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.
@@ -92,10 +108,16 @@ public:
         ck(cudaHostGetDevicePointer(&bar_dev, bar_, 0), "BAR0 device pointer");
 
         // VRAM: 64 KiB of completion queues, then L1; pinned through BAR1.
+        CUdevice cudev = 0;
+        int rdma_vmm = 0;
+        cuck(cuCtxGetDevice(&cudev), "cuCtxGetDevice");
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = cudev;
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cudev) == CUDA_SUCCESS && rdma_vmm)
+            prop.allocFlags.gpuDirectRDMACapable = 1;  // required by stock nvidia_p2p_get_pages_persistent; unsupported on GeForce
         size_t gran;
         cuck(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
         vram_len_ = ((64 << 10) + (size_t) n1 * page + gran - 1) / gran * gran;
@@ -104,11 +126,11 @@ public:
         cuck(cuMemCreate(&h, vram_len_, &prop, 0), "cuMemCreate");
         cuck(cuMemAddressReserve(&vram_, vram_len_, 0, 0, 0), "reserve VA");
         cuck(cuMemMap(vram_, vram_len_, 0, h, 0), "map VRAM");
-        CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+        CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, cudev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         cuck(cuMemSetAccess(vram_, vram_len_, &access, 1), "VRAM access");
         cuck(cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0), "export VRAM");
         std::vector<uint64_t> vbus(vram_len_ >> 16);
-        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data(), dma_dev, 0};
+        xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus.data(), dma_dev, 0, (uint64_t) vram_};
         if (ioctl(fd_, XMEM_PIN, &pin))
             fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
         close(vfd);
@@ -173,9 +195,12 @@ public:
     ~device()
     {
         cudaDeviceSynchronize();
-        close(fd_);
-        cudaHostUnregister(bar_);
-        munmap(bar_, bar_len_);
+        fd_.reset(-1);   // delete queues and unpin before releasing O_EXCL on the block device
+        blk_.reset(-1);
+        if (bar_) {
+            cudaHostUnregister(bar_);
+            munmap(bar_, bar_len_);
+        }
     }
     device(const device&) = delete;
     device& operator=(const device&) = delete;
@@ -183,6 +208,15 @@ public:
     const cache& get() const { return c_; }
 
 private:
+    struct unique_fd {
+        int fd = -1;
+        unique_fd() = default;
+        ~unique_fd() { reset(-1); }
+        unique_fd(const unique_fd&) = delete;
+        unique_fd& operator=(const unique_fd&) = delete;
+        int reset(int next) { if (fd >= 0 && fd != next) close(fd); return fd = next; }
+        operator int() const { return fd; }
+    };
     static uint64_t env(const char* name, uint64_t def) { return getenv(name) ? strtoull(getenv(name), nullptr, 0) : def; }
     static uint64_t num(const std::string& path)
     {
@@ -202,21 +236,12 @@ private:
         closedir(d);
         return n;
     }
-    static bool mounted(const char* part)
-    {
-        std::ifstream m("/proc/mounts");
-        std::string dev, rest;
-        while (m >> dev && std::getline(m, rest))
-            if (dev == std::string("/dev/") + part)
-                return true;
-        return false;
-    }
     [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem: " + what); }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }
 
     cache c_{};
-    int fd_ = -1;
+    unique_fd blk_, fd_;  // destroyed in reverse order: /dev/xmem closes before O_EXCL block fd
     void* bar_ = nullptr;
     size_t bar_len_ = 0, vram_len_ = 0;
     CUdeviceptr vram_ = 0;

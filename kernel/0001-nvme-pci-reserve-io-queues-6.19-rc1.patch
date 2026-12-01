@@ -1,0 +1,114 @@
+nvme-pci: reserve I/O queues for a peer device and let it create them
+
+Against Linux 6.19-rc1 (rebase of the 7.3 patch), drivers/nvme/host (applied by kernel/Makefile with patch -p4).
+
+reserved_queues=N asks the controller (Set Features, Number of Queues) for N more
+I/O queues than Linux uses. nvme_pci_peer_queue() creates or deletes a queue pair
+on one of those IDs, above Linux's own, with interrupts off and caller-supplied
+DMA addresses, so a GPU can own the queue while Linux keeps the controller.
+
+--- a/drivers/nvme/host/nvme.h
++++ b/drivers/nvme/host/nvme.h
+@@ -914,6 +914,8 @@
+ 		      unsigned int dword11, void *buffer, size_t buflen,
+ 		      void *result);
+ int nvme_set_queue_count(struct nvme_ctrl *ctrl, int *count);
++struct pci_dev;
++int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
+ void nvme_stop_keep_alive(struct nvme_ctrl *ctrl);
+ int nvme_reset_ctrl(struct nvme_ctrl *ctrl);
+ int nvme_reset_ctrl_sync(struct nvme_ctrl *ctrl);
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -128,6 +128,12 @@
+ module_param_cb(poll_queues, &io_queue_count_ops, &poll_queues, 0644);
+ MODULE_PARM_DESC(poll_queues, "Number of queues to use for polled IO.");
+ 
++static unsigned int reserved_queues;
++module_param(reserved_queues, uint, 0444);
++MODULE_PARM_DESC(reserved_queues,
++	"Number of I/O queues to reserve on the controller for a peer device "
++	"(e.g. a GPU); Linux does not create them.");
++
+ static bool noacpi;
+ module_param(noacpi, bool, 0444);
+ MODULE_PARM_DESC(noacpi, "disable acpi bios quirks");
+@@ -188,6 +194,7 @@
+ 	struct nvme_host_mem_buf_desc *host_mem_descs;
+ 	void **host_mem_desc_bufs;
+ 	unsigned int nr_allocated_queues;
++	unsigned int nr_granted;	/* I/O queues granted; IDs above max_qid serve a peer */
+ 	unsigned int nr_write_queues;
+ 	unsigned int nr_poll_queues;
+ 	struct nvme_descriptor_pools descriptor_pools[];
+@@ -2747,7 +2754,7 @@
+ {
+ 	struct nvme_queue *adminq = &dev->queues[0];
+ 	struct pci_dev *pdev = to_pci_dev(dev->dev);
+-	unsigned int nr_io_queues;
++	unsigned int nr_io_queues, nr_granted;
+ 	unsigned long size;
+ 	int result;
+ 
+@@ -2759,9 +2766,13 @@
+ 	dev->nr_poll_queues = poll_queues;
+ 
+ 	nr_io_queues = dev->nr_allocated_queues - 1;
+-	result = nvme_set_queue_count(&dev->ctrl, &nr_io_queues);
++	nr_granted = nr_io_queues + reserved_queues;
++	result = nvme_set_queue_count(&dev->ctrl, &nr_granted);
+ 	if (result < 0)
+ 		return result;
++	/* Linux takes the low queue IDs; the granted IDs above them stay free. */
++	nr_io_queues = min(nr_io_queues, nr_granted);
++	dev->nr_granted = nr_granted;
+ 
+ 	if (nr_io_queues == 0)
+ 		return 0;
+@@ -4063,6 +4074,46 @@
+ 	.err_handler	= &nvme_err_handler,
+ };
+ 
++/**
++ * nvme_pci_peer_queue - create or delete an I/O queue pair driven by a peer device
++ * @pdev: the controller
++ * @qid: a queue ID above Linux's own, within those granted for reserved_queues
++ * @depth: entries per queue
++ * @sq: DMA address of the contiguous submission queue, 0 to delete the pair
++ * @cq: DMA address of the contiguous completion queue; no interrupts
++ *
++ * The peer writes submission entries, rings the doorbells and polls completions.
++ * Return: 0, a negative errno, or -EIO if the controller refused the command.
++ */
++int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq)
++{
++	struct nvme_dev *dev = pci_get_drvdata(pdev);
++	struct nvme_queue q = { .q_depth = depth, .sq_dma_addr = sq, .cq_dma_addr = cq };
++	int ret;
++
++	if (pdev->driver != &nvme_driver || !dev)
++		return -ENODEV;
++	if (qid < dev->nr_allocated_queues || qid > dev->nr_granted || depth < 2 ||
++	    depth > NVME_CAP_MQES(dev->ctrl.cap) + 1 || dev->io_sqes != NVME_NVM_IOSQES)
++		return -EINVAL;
++	if (nvme_ctrl_state(&dev->ctrl) != NVME_CTRL_LIVE)
++		return -EBUSY;
++	if (!sq) {
++		ret = adapter_delete_sq(dev, qid);
++		ret = adapter_delete_cq(dev, qid) ?: ret;
++	} else {
++		set_bit(NVMEQ_POLLED, &q.flags);
++		ret = adapter_alloc_cq(dev, qid, &q, 0);	/* polled: no interrupt, but some controllers check the vector */
++		if (!ret) {
++			ret = adapter_alloc_sq(dev, qid, &q);
++			if (ret)
++				adapter_delete_cq(dev, qid);
++		}
++	}
++	return ret > 0 ? -EIO : ret;
++}
++EXPORT_SYMBOL_GPL(nvme_pci_peer_queue);
++
+ static int __init nvme_init(void)
+ {
+ 	BUILD_BUG_ON(sizeof(struct nvme_create_cq) != 64);

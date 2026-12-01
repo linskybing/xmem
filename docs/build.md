@@ -18,6 +18,11 @@ make check-host                                    # path registry and conforman
 make rdma                                          # Linux, rdma-core + CUDA: path rdma, tools/rdma_export, its kit
 ```
 
+Optional kernel flags (e.g. data-center GPUs with stock `nvidia.ko` and side-by-side NVMe driver):
+
+- `STOCK=1`: pin GPU pages via `nvidia_p2p_get_pages_persistent` on stock `nvidia.ko` (no `0002-nvidia-p2p-get-pages-fd.patch` needed).
+- `ALT=1`: build the reserved-queue driver as `xmem_nvme.ko` beside the stock `nvme.ko` so only selected drives bind to it (patches provided for Linux 7.3 and 6.19-rc1).
+
 Load the modules:
 
 ```sh

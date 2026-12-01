@@ -23,7 +23,7 @@ MODULE_DESCRIPTION("NVMe queues driven by a GPU, with data in VRAM");
 int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
 
 // pci: domain << 16 | bus << 8 | devfn of the device that will DMA (0: physical addresses)
-struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; };  // out: len / 64 KiB addresses
+struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; __u64 va; };  // out: len / 64 KiB addresses
 struct xmem_host { __u64 va, len, out; __u32 pci, pad; };                     // out: len / 4 KiB addresses
 struct xmem_queue { __u32 pci; __u16 qid, depth; __u64 sq, cq; };  // pci: the controller
 struct xmem_rw { __u64 pa, val; __u32 write; };
@@ -34,7 +34,7 @@ struct xmem_rw { __u64 pa, val; __u32 write; };
 #define VRAM_PAGE (64 << 10)
 
 struct res { struct list_head link; void (*release)(struct res *); };  // released newest first
-struct vram { struct res r; struct nvidia_p2p_page_table *pt; struct pci_dev *peer; struct nvidia_p2p_dma_mapping *map; };
+struct vram { struct res r; struct nvidia_p2p_page_table *pt; struct pci_dev *peer; struct nvidia_p2p_dma_mapping *map; u64 va; };
 struct host { struct res r; unsigned long n; struct pci_dev *peer; dma_addr_t *dma; struct page *pages[]; };
 struct queue { struct res r; struct pci_dev *pdev; u16 qid, depth; };
 struct file_state { struct mutex lock; struct list_head res; };
@@ -64,7 +64,7 @@ static void vram_release(struct res *r)
 	if (v->map)
 		nvidia_p2p_dma_unmap_pages(v->peer, v->pt, v->map);
 	pci_dev_put(v->peer);
-	nvidia_p2p_put_pages_persistent(0, v->pt, 0);
+	nvidia_p2p_put_pages_persistent(v->va, v->pt, 0);
 }
 
 static void host_release(struct res *r)
@@ -170,7 +170,12 @@ static long xmem_pin(struct file_state *s, struct xmem_pin __user *arg)
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v)
 		return -ENOMEM;
+#ifdef XMEM_STOCK_P2P  // stock nvidia.ko (data-center GPUs): pin by the caller's CUDA virtual address, no 0002 patch
+	v->va = x.va;
+	rc = nvidia_p2p_get_pages_persistent(x.va, x.len, &v->pt, 0);
+#else
 	rc = nvidia_p2p_get_pages_fd(x.fd, 0, x.len, &v->pt);
+#endif
 	if (rc) {
 		kfree(v);
 		return rc;
