@@ -1,0 +1,24 @@
+# Configuration
+
+```sh
+# Partition that holds the array; overwritten, and refused if mounted.
+# XMEM_PART=nvme0n1p3   (default: unset)
+# GPU queues; at most reserved_queues.
+XMEM_QUEUES=8
+# Page bytes, a power of two from 512 to 65536, not below the drive's block.
+XMEM_PAGE=4096
+# Controller PCI address and first free queue ID, where sysfs lacks them (multipath); default: from sysfs.
+# XMEM_NVME, XMEM_QID   (default: unset)
+# xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s).
+XMEM_EMU=0
+# bench/ssd: any value (even 0) turns it on; it lets a CPU thread play the controller on any block device.
+# XMEM_SOFT=1           (default: unset)
+# Path instances, name:key=value,...;name:... (e.g. emu:page=16384,slots=64); read by entry points only.
+# XMEM_PATHS=...        (default: unset)
+```
+
+`XMEM_PATHS` also takes `resources:` entries, which are not paths: capacities (`resources:dimm:0=34.3e9`) and alone
+rates (`resources:id=<reader>,rate=...`) for `split/model.h`. `tests/conformance` also takes `write=1` per entry: it
+may overwrite the first pages of that source.
+
+`XMEM_TIMEOUT_NS` (default 10 s) is set at build time.

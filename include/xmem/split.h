@@ -64,7 +64,7 @@ public:
             order_.push_back(key);
         }
         auto it = at_.find(key);
-        return two(it == at_.end() ? grains(start_, total, grain_) : it->second, total);
+        return two(grains(it == at_.end() ? start_ : it->second, total, grain_), total);  // total may be below the tuned share
     }
 
     void observe(const step& s) override {

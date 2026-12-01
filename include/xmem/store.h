@@ -1,9 +1,8 @@
 // xmem::store: `pages` pages of XMEM_PAGE bytes cached in VRAM (L1) and host RAM (L2) over an SSD, which holds only
 // what L2 cannot. The SSD comes from the environment: XMEM_PART, a raw partition of a real SSD (xmem::device); XMEM_EMU=1,
-// one played by the GPU over a host-RAM image (xmem/emu.cuh; latency, IOPS and bandwidth from XMEM_EMU_LAT_NS,
-// XMEM_EMU_IOPS, XMEM_EMU_MBPS); neither, no SSD (every page must fit in L2). Sizes in pages, AUTO by default: L2 = every
-// page if MemAvailable less XMEM_HOST_RESERVE_GIB (4) allows, else what it allows (less the emulator's image); L1 = free
-// VRAM at open() less XMEM_VRAM_RESERVE_MIB (512) and the cache's state.
+// one played by the GPU over a host-RAM image (xmem/emu.cuh; one fixed SSD shape, EMU_*); neither, no SSD (every page
+// must fit in L2). Sizes in pages, AUTO by default: L2 = every page if MemAvailable less HOST_RESERVE allows, else what it
+// allows (less the emulator's image); L1 = free VRAM at open() less VRAM_RESERVE and the cache's state.
 //
 // Order: store(pages); put()/commit() for data made before the cache (into L2 slots while they last; onto the SSD only if
 // not every page fits, and only where it differs from what is there); the app's own VRAM allocations; open(); CUDA graph
@@ -167,7 +166,7 @@ public:
             fail("start() twice");
         started_ = true;
         if (kind_ == EMU)
-            emu_->start(env("XMEM_EMU_LAT_NS", 70000), env("XMEM_EMU_IOPS", 330000), env("XMEM_EMU_MBPS", 680) * 1000000);
+            emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
     }
     void stop()
     {
@@ -207,7 +206,10 @@ private:
         if (e)
             fail(std::string(what) + ": " + cudaGetErrorString(e));
     }
-    static uint64_t env(const char* name, uint64_t def) { return getenv(name) ? strtoull(getenv(name), nullptr, 0) : def; }
+    // Fixed, not knobs: no run varies them. Reserves leave the OS and the caller's own buffers room; the emulated SSD is one
+    // fixed shape that paces tests.
+    static constexpr uint64_t HOST_RESERVE = 4ull << 30, VRAM_RESERVE = 512ull << 20;
+    static constexpr uint64_t EMU_LAT_NS = 70000, EMU_IOPS = 330000, EMU_MBPS = 680;
 
     uint64_t auto_l2() const
     {
@@ -220,7 +222,7 @@ private:
         if (f)
             fclose(f);
         avail *= 1024;
-        const uint64_t reserve = env("XMEM_HOST_RESERVE_GIB", 4) << 30, all = pages_ * page_;
+        const uint64_t reserve = HOST_RESERVE, all = pages_ * page_;
         avail = avail > reserve ? avail - reserve : 0;
         if (avail >= all)
             return pages_;
@@ -232,7 +234,7 @@ private:
     {
         size_t free = 0, total = 0;
         ck(cudaMemGetInfo(&free, &total), "free VRAM");
-        const uint64_t reserve = env("XMEM_VRAM_RESERVE_MIB", 512) << 20, state = pages_ * 9 + l2_ * 6;
+        const uint64_t reserve = VRAM_RESERVE, state = pages_ * 9 + l2_ * 6;
         if (free < reserve + state + 64 * page_)
             fail("not enough free VRAM for L1");
         return std::min(pages_, (free - reserve - state) / (page_ + 10));  // 10 B of state per L1 slot

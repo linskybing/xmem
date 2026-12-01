@@ -25,6 +25,12 @@ int main() {
     p.choose(8, H);  // a new key starts from the tuned one
     assert(std::abs(p.at().at(8) - p.at().at(1)) <= G);
     assert(finish_order(4096, true, G).choose(8, H)[0] == 4096);
+    finish_order t(4096, false, G);  // a share tuned on H units, then a step with half of them (another reader took more)
+    for (int i = 0; i < 6; i++) {
+        first = t.choose(1, H)[0];
+        t.observe(one(1, {first, H - first}, 1.0, 0.01));
+    }
+    assert(t.choose(1, H)[0] > H / 2 && (t.choose(1, H / 2) == std::vector<long>{H / 2, 0}));
 
     // fastest of several: the fastest wins, losers are measured ever more rarely, a change is still found
     std::vector<long> firsts = {1024, -1, 0, 2048};

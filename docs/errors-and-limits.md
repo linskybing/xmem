@@ -1,0 +1,21 @@
+# Errors and limits
+
+## Errors
+
+- The first failed command's status stays in the cache; check `xmem::error` or `store::error()` after your kernels.
+- A read that fails after two retries leaves its page bad: served until it leaves L1, then dropped.
+- A write that fails leaves its page dirty, and `xmem::flush` tries it again.
+- A command with no completion within `XMEM_TIMEOUT_NS`, or a completion for an unknown command, marks its queue dead:
+  later commands on it fail at once, slots the SSD may still access are never reused, and the controller needs a reset.
+- After an error, eviction may drop dirty pages unwritten, and a warp that finds no free slot for `XMEM_TIMEOUT_NS`
+  gives up: its access changes nothing and `cursor::page` returns `nullptr`.
+- An index past the array changes nothing and reports `OUT_OF_RANGE`.
+
+## Limits
+
+- Pinned VRAM is bounded by BAR1: 256 MiB without Resizable BAR.
+- Bus addresses go through the DMA API, but only systems without an IOMMU have been tested.
+- A controller reset deletes the GPU's queues.
+- With fewer L1 slots than warps using the cache, warps wait for slots.
+- The page table takes 9 bytes of VRAM per page.
+- The GPU program builds NVMe commands itself, so it must be trusted.
