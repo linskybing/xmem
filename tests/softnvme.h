@@ -49,7 +49,7 @@ public:
     std::atomic<bool> fail_reads{false}, fail_writes{false}, stalled{false};  // faults for tests
     std::atomic<unsigned> late{0};       // writes still to hold for late_ns before running them
     std::atomic<uint64_t> late_ns{0};
-    std::atomic<bool> bad_cid{false};    // the next completion names CID IDS (past the last valid one) instead of its own
+    std::atomic<int> wrong_cid{-1};      // the next completion names this CID instead of its own
     std::atomic<unsigned> flushes[xmem::DRIVES]{};  // FLUSH commands each drive got
     static constexpr uint64_t STEP = 1ull << 36;    // between the drives' bus addresses of one region
 
@@ -117,8 +117,8 @@ private:
     void complete(unsigned qid, unsigned id, unsigned status)
     {
         queue& q = queues_[qid];
-        if (bad_cid.exchange(false))
-            id = xmem::IDS;
+        if (const int wrong = wrong_cid.exchange(-1); wrong >= 0)
+            id = wrong;
         const unsigned phase = (q.cq_tail / xmem::QD & 1) ^ 1;
         const uint32_t c[4] = {0, 0, q.head | (qid + 1) << 16, id | phase << 16 | status << 17};
         cuMemcpyHtoDAsync(q.cq + q.cq_tail++ % xmem::QD * 16, c, sizeof(c), stream_);

@@ -20,6 +20,8 @@
 - A controller reset deletes the GPU's queues.
 - With fewer L1 slots than warps using the cache, warps wait for slots.
 - A read sent ahead keeps its slot, and any warp that needs its page waits, until the sender's `finish()`; a sender
-  that uses the cache before then (other than pages its cursor holds) can wait on itself forever.
+  that uses the cache before then (other than pages its cursor holds) can wait on itself forever. Its command id is
+  free once a thread takes its completion: one waiting for a completion on that queue, one sending a read ahead, or
+  the sender in `finish()`; until then the 63rd command after it on the queue waits.
 - The page table takes 9 bytes of VRAM per page.
 - The GPU program builds NVMe commands itself, so it must be trusted.
