@@ -72,9 +72,10 @@ The device API, `xmem::store` and error handling are in [usage](docs/usage.md) a
 
 xmem reads environment variables; the main ones:
 
-- `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted.
+- `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted. Several on
+  different SSDs, comma-separated, stripe the array.
 - `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition.
-- `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues (default 8) and page bytes (default 4096).
+- `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues per SSD (default 8) and page bytes (default 4096).
 - `XMEM_PATHS`: path instances, `name:key=value,...;name:...`.
 
 All variables, with defaults: [configuration](docs/configuration.md).

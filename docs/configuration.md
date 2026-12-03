@@ -1,13 +1,15 @@
 # Configuration
 
 ```sh
-# Partition that holds the array; overwritten, and refused if mounted.
+# Partition that holds the array; overwritten, and refused if mounted. Several on different SSDs, comma-separated,
+# stripe the array by page: page p is page p / N of SSD p % N.
 # XMEM_PART=nvme0n1p3   (default: unset)
-# GPU queues; at most reserved_queues.
+# GPU queues per SSD; at most reserved_queues, and 16 over all SSDs (default: 8, or 16 / SSDs if fewer).
 XMEM_QUEUES=8
 # Page bytes, a power of two from 512 to 65536, not below the drive's block.
 XMEM_PAGE=4096
-# Controller PCI address and first free queue ID, where sysfs lacks them (multipath); default: from sysfs.
+# Controller PCI address and first free queue ID, where sysfs lacks them (multipath), one per SSD in XMEM_PART's
+# order, comma-separated; default: from sysfs.
 # XMEM_NVME, XMEM_QID   (default: unset)
 # xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s).
 XMEM_EMU=0

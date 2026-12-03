@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "xmem/drives.h"
 #include "xmem/path.h"
 
 namespace xmem {
@@ -133,11 +134,8 @@ inline uint64_t take_u64(config& c, const std::string& key, uint64_t def)
     if (!c.count(key))
         return def;
     const std::string v = take_str(c, key, "");
-    char* end = nullptr;
-    errno = 0;
-    const int base = v.rfind("0x", 0) == 0 || v.rfind("0X", 0) == 0 ? 16 : 10;  // base 0 would read 0100 as octal
-    const unsigned long long x = v.empty() || v[0] < '0' || v[0] > '9' ? 0 : std::strtoull(v.c_str(), &end, base);
-    if (!end || *end || errno == ERANGE)
+    uint64_t x;
+    if (!to_u64(v, x))
         throw std::invalid_argument("xmem: " + key + "=" + v + " is not an unsigned number");
     return x;
 }

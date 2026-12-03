@@ -14,8 +14,13 @@
 ## Limits
 
 - Pinned VRAM is bounded by BAR1: 256 MiB without Resizable BAR.
+- At most 8 SSDs and 16 queues over all of them; each SSD holds an equal share of the array, on logical blocks of
+  one size, and VRAM and host RAM are pinned once per SSD.
 - Bus addresses go through the DMA API, but only systems without an IOMMU have been tested.
 - A controller reset deletes the GPU's queues.
 - With fewer L1 slots than warps using the cache, warps wait for slots.
+- A read sent ahead keeps its slot, and any warp that needs its page waits, until the sender's `finish()`; a sender
+  that uses the cache before then (other than pages its cursor holds) can wait on itself forever. Its command id is
+  free once a thread takes its completion: any thread waiting on that queue, or the sender in `finish()`.
 - The page table takes 9 bytes of VRAM per page.
 - The GPU program builds NVMe commands itself, so it must be trusted.

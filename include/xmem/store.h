@@ -1,5 +1,5 @@
 // xmem::store: `pages` pages of XMEM_PAGE bytes cached in VRAM (L1) and host RAM (L2) over an SSD, which holds only
-// what L2 cannot. The SSD comes from the environment: XMEM_PART, a raw partition of a real SSD (xmem::device); XMEM_EMU=1,
+// what L2 cannot. The SSD comes from the environment: XMEM_PART, raw partitions of real SSDs (xmem::device); XMEM_EMU=1,
 // one played by the GPU over a host-RAM image (xmem/emu.cuh; one fixed SSD shape, EMU_*); neither, no SSD (every page
 // must fit in L2). Sizes in pages, AUTO by default: L2 = every page if MemAvailable less HOST_RESERVE allows, else what it
 // allows (less the emulator's image); L1 = free VRAM at open() less VRAM_RESERVE and the cache's state.
@@ -40,7 +40,8 @@ public:
     {
         c_.shift = page_shift();
         page_ = page_bytes(c_);
-        const char *part = getenv("XMEM_PART"), *emu = getenv("XMEM_EMU");
+        const bool part = !env_list("XMEM_PART").empty();
+        const char* emu = getenv("XMEM_EMU");
         if (part && emu && atoi(emu))
             fail("set XMEM_PART (a real SSD) or XMEM_EMU=1 (an emulated one), not both");
         kind_ = part ? REAL : emu && atoi(emu) ? EMU : NONE;
@@ -60,13 +61,16 @@ public:
                 fail("emulator image: cudaHostAlloc");
             ck(cudaHostGetDevicePointer(&image_dev_, image_, 0), "image device pointer");
         }
-        if (kind_ == REAL && !fit_) {
-            fd_ = ::open(("/dev/" + std::string(part)).c_str(), O_RDWR | O_DIRECT | O_EXCL);  // refused while mounted
-            if (fd_ < 0)
-                fail("open /dev/" + std::string(part));
-            const off_t size = lseek(fd_, 0, SEEK_END);
-            if (size < 0 || (uint64_t) size < pages * page_)
-                fail(std::string(part) + " is smaller than the pages");
+        for (const std::string& name : kind_ == REAL && !fit_ ? parts() : std::vector<std::string>()) {
+            const std::string dev = "/dev/" + name;
+            fds_.push_back(::open(dev.c_str(), O_RDWR | O_DIRECT | O_EXCL));  // refused while mounted
+            if (fds_.back() < 0)
+                fail("open " + dev);
+        }
+        for (int fd : fds_) {
+            const off_t size = lseek(fd, 0, SEEK_END);
+            if (size < 0 || (uint64_t) size < (pages + fds_.size() - 1) / fds_.size() * page_)
+                fail("a partition of XMEM_PART is smaller than its share of the pages");
         }
     }
 
@@ -107,7 +111,8 @@ public:
             fail("commit without put");
         ck(cudaStreamSynchronize(s), "commit: the put's kernel");
         const uint64_t first = put_first_;
-        const size_t bytes = put_n_ * page_;
+        const uint32_t n = put_n_;
+        const size_t bytes = n * page_;
         uint8_t* l2 = put_slot_ == NO_SLOT ? nullptr : l2_host_ + put_slot_ * page_;
         put_n_ = 0;
         if (fit_)
@@ -118,9 +123,9 @@ public:
             return;
         }
         uint8_t *src = l2 ? l2 : stage_, *old = stage_ + stage_n_ * page_;
-        if (io(false, old, bytes, first * page_) && !memcmp(old, src, bytes))
-            return;  // the SSD holds these bytes already: no write
-        if (!io(true, src, bytes, first * page_))
+        if (io(false, old, first, n) && !memcmp(old, src, bytes))
+            return;  // the SSDs hold these bytes already: no write
+        if (!io(true, src, first, n))
             fail("write to the SSD");
     }
 
@@ -130,8 +135,7 @@ public:
         if (opened_ || put_n_)
             fail(opened_ ? "open() twice" : "open() before the last commit()");
         ck(cudaDeviceSynchronize(), "open: pending work");
-        if (fd_ >= 0)
-            close(fd_), fd_ = -1;
+        close_parts();
         cudaFreeHost(stage_), stage_ = stage_dev_ = nullptr, stage_n_ = 0;
         if (l1_ == AUTO)
             l1_ = auto_l1();
@@ -146,9 +150,11 @@ public:
         ck(adopt_l2(c_, slot_page_.data(), (uint32_t) slot_page_.size(), fit_), "adopt L2");
         slot_page_ = std::vector<uint64_t>();
         opened_ = true;
-        printf("xmem::store: %s, %llu pages of %zu B: L1 %llu, L2 %llu%s\n", kind_ == REAL ? getenv("XMEM_PART")
-               : kind_ == EMU ? "emulated SSD" : "no SSD", (unsigned long long) pages_, page_, (unsigned long long) l1_,
-               (unsigned long long) l2_, fit_ ? " (every page in L2: no SSD I/O)" : "");
+        std::string ssd = kind_ == EMU ? "emulated SSD" : kind_ == NONE ? "no SSD" : "";
+        for (const std::string& name : kind_ == REAL ? parts() : std::vector<std::string>())
+            ssd += (ssd.empty() ? "" : ",") + name;
+        printf("xmem::store: %s, %llu pages of %zu B: L1 %llu, L2 %llu%s\n", ssd.c_str(), (unsigned long long) pages_,
+               page_, (unsigned long long) l1_, (unsigned long long) l2_, fit_ ? " (every page in L2: no SSD I/O)" : "");
     }
 
     const cache& get() const
@@ -187,8 +193,7 @@ public:
         stop();
         ssd_.reset();  // its queues go before the memory they use
         emu_.reset();
-        if (fd_ >= 0)
-            close(fd_);
+        close_parts();
         cudaFreeHost(stage_);
         cudaFreeHost(image_);
         cudaFreeHost(l2_base_);
@@ -237,27 +242,42 @@ private:
         const uint64_t reserve = VRAM_RESERVE, state = pages_ * 9 + l2_ * 6;
         if (free < reserve + state + 64 * page_)
             fail("not enough free VRAM for L1");
-        return std::min(pages_, (free - reserve - state) / (page_ + 10));  // 10 B of state per L1 slot
+        return std::min(pages_, (free - reserve - state) / (page_ + 14));  // 14 B of state per L1 slot
     }
 
-    // All of [buf, buf + bytes) read from or written to the partition at off; false on an error.
-    bool io(bool write, uint8_t* buf, size_t bytes, uint64_t off)
+    void close_parts()
     {
-        for (size_t done = 0; done < bytes;) {
-            const ssize_t r = write ? pwrite(fd_, buf + done, bytes - done, off + done)
-                                    : pread(fd_, buf + done, bytes - done, off + done);
-            if (r < 0 && errno == EINTR)
-                continue;
-            if (r <= 0)
-                return false;
-            done += r;
+        for (int fd : fds_)
+            close(fd);
+        fds_.clear();
+    }
+
+    // Pages [first, first + n) at buf read from or written to the partitions, striped as the cache does (page p is
+    // page p / drives of drive p % drives); false on an error.
+    bool io(bool write, uint8_t* buf, uint64_t first, uint32_t n)
+    {
+        const size_t nd = fds_.size();
+        // shortcut: a striped put moves one page per system call; one pwritev per drive if puts get slow
+        for (uint64_t p = first, run; p < first + n; p += run, buf += run * page_) {
+            run = nd == 1 ? first + n - p : 1;
+            for (size_t done = 0; done < run * page_;) {
+                const off_t off = p / nd * page_ + done;
+                const ssize_t r = write ? pwrite(fds_[p % nd], buf + done, run * page_ - done, off)
+                                        : pread(fds_[p % nd], buf + done, run * page_ - done, off);
+                if (r < 0 && errno == EINTR)
+                    continue;
+                if (r <= 0)
+                    return false;
+                done += r;
+            }
         }
         return true;
     }
 
     uint64_t pages_, l1_, l2_ = 0;
     size_t page_ = 0;
-    int kind_ = NONE, fd_ = -1;
+    int kind_ = NONE;
+    std::vector<int> fds_;              // the partitions, for puts that do not fit in L2
     bool fit_ = false, opened_ = false, started_ = false;
     cache c_{};
     std::vector<uint8_t> written_;      // a bit per page: put once

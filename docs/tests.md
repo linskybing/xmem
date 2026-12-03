@@ -2,8 +2,11 @@
 
 ```sh
 sudo build/tests/pins 64     # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules)
-build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller
-build/tests/cache_soft       # the three tiers, warm start and fault handling against a CPU-played controller
+build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
+                             # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
+build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead and fault handling
+                             # against a CPU-played controller
+build/tests/cache_plain      # cache_soft with another cache policy plugged in
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
 build/tests/paths            # path registry, configuration parsing, emu faults and pacing
@@ -34,5 +37,23 @@ build/bench/bfs ...                 # BFS against the same GPU-played SSD
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
 ```
 
-Each program's arguments are in its header comment. A stress check:
-`build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000` must report 0 in the `wrong` column.
+`XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
+
+Validation on hardware, in order:
+
+```sh
+# 1. A GPU, no SSD.
+build/tests/nvme_soft                                                    # NVME QUEUES OK
+for p in 4096 8192 16384 65536; do XMEM_PAGE=$p build/tests/cache_soft; done   # CACHE OK
+build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000   # column 16 (wrong) 0, column 17 (error) 0x0
+XMEM_EMU=1 build/tests/store 65536 4096                                  # STORE OK
+# 2. One SSD.
+sudo -E XMEM_PART=PART bench/ssd.sh                                      # wrong words 0, NVMe error 0x0 on every line
+# 3. Two SSDs: a stripe, then what the GPU's queues wrote read back through Linux.
+sudo -E XMEM_PART=PART_A,PART_B bench/ssd.sh
+sudo -E XMEM_PART=PART_A,PART_B build/bench/ssd fill 262144 4096 16384
+sudo -E XMEM_PART=PART_A,PART_B XMEM_SOFT=1 build/bench/ssd check 262144 4096 16384   # wrong words 0, NVMe error 0x0
+sudo -E XMEM_PART=PART_A,PART_B build/tests/store 1048576 65536                       # STORE OK
+```
+
+Each program's arguments are in its header comment.
