@@ -19,7 +19,8 @@ template <class E, class F> static bool throws(F&& f, const char* text = "")
 
 int main()
 {
-    // XMEM_PART and XMEM_QUEUES: no partition, an empty item, too many, no queue and more than 16 over all are refused
+    // XMEM_PART and XMEM_QUEUES: no partition, an empty item, too many, no queue and more than 16 over all are refused;
+    // so are more per-SSD values than SSDs
     for (const char* bad : {"", ",b", "a,,b", "a,", "a,b,c,d,e,f,g,h,i"}) {
         setenv("XMEM_PART", bad, 1);
         assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
@@ -28,6 +29,10 @@ int main()
     assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
     setenv("XMEM_PART", "a,b,c", 1);
     assert(xmem::parts() == std::vector<std::string>({"a", "b", "c"}) && xmem::env_list("XMEM_NVME").empty());
+    setenv("XMEM_QID", "9,9", 1);
+    assert(xmem::env_list("XMEM_QID", 2).size() == 2);
+    assert(throws<std::runtime_error>([] { xmem::env_list("XMEM_QID", 1); }, "XMEM_QID"));
+    unsetenv("XMEM_QID");
     unsetenv("XMEM_QUEUES");
     assert(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
     for (const char* bad : {"0", "9", "2147483652", "x"}) {

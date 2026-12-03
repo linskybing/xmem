@@ -205,7 +205,7 @@ private:
     void find(uint32_t d, const std::string& part, uint64_t pages)
     {
         drive& dr = drives_[d];
-        const std::vector<std::string> nvme = env_list("XMEM_NVME"), qids = env_list("XMEM_QID");
+        const std::vector<std::string> nvme = env_list("XMEM_NVME", c_.nd), qids = env_list("XMEM_QID", c_.nd);
         const std::string sys = "/sys/class/block/" + part;
         const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
         const std::string disk = whole ? sys : sys + "/..";

@@ -13,12 +13,15 @@ namespace xmem {
 constexpr unsigned DRIVES = 8;   // SSDs one array can be striped over
 constexpr unsigned QUEUES = 16;  // GPU queues over all SSDs: one 64 KiB VRAM page of page-aligned completion queues
 
-// The comma-separated items of environment variable name; none when unset.
-inline std::vector<std::string> env_list(const char* name)
+// The comma-separated items of environment variable name, at most `most` (one per SSD: a value for an SSD that is
+// not there is a mistake); none when unset.
+inline std::vector<std::string> env_list(const char* name, size_t most = SIZE_MAX)
 {
     std::vector<std::string> v;
     for (const char* s = getenv(name); s; s = strchr(s, ',') ? strchr(s, ',') + 1 : nullptr)
         v.emplace_back(s, strcspn(s, ","));
+    if (v.size() > most)
+        throw std::runtime_error(std::string("xmem: ") + name + " has more than " + std::to_string(most) + " items");
     return v;
 }
 
