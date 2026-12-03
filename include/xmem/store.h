@@ -40,7 +40,8 @@ public:
     {
         c_.shift = page_shift();
         page_ = page_bytes(c_);
-        const char *part = getenv("XMEM_PART"), *emu = getenv("XMEM_EMU");
+        const bool part = !env_list("XMEM_PART").empty();
+        const char* emu = getenv("XMEM_EMU");
         if (part && emu && atoi(emu))
             fail("set XMEM_PART (a real SSD) or XMEM_EMU=1 (an emulated one), not both");
         kind_ = part ? REAL : emu && atoi(emu) ? EMU : NONE;
@@ -149,9 +150,11 @@ public:
         ck(adopt_l2(c_, slot_page_.data(), (uint32_t) slot_page_.size(), fit_), "adopt L2");
         slot_page_ = std::vector<uint64_t>();
         opened_ = true;
-        printf("xmem::store: %s, %llu pages of %zu B: L1 %llu, L2 %llu%s\n", kind_ == REAL ? getenv("XMEM_PART")
-               : kind_ == EMU ? "emulated SSD" : "no SSD", (unsigned long long) pages_, page_, (unsigned long long) l1_,
-               (unsigned long long) l2_, fit_ ? " (every page in L2: no SSD I/O)" : "");
+        std::string ssd = kind_ == EMU ? "emulated SSD" : kind_ == NONE ? "no SSD" : "";
+        for (const std::string& name : kind_ == REAL ? parts() : std::vector<std::string>())
+            ssd += (ssd.empty() ? "" : ",") + name;
+        printf("xmem::store: %s, %llu pages of %zu B: L1 %llu, L2 %llu%s\n", ssd.c_str(), (unsigned long long) pages_,
+               page_, (unsigned long long) l1_, (unsigned long long) l2_, fit_ ? " (every page in L2: no SSD I/O)" : "");
     }
 
     const cache& get() const
