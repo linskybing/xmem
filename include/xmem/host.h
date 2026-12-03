@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -220,13 +221,16 @@ private:
         int reset(int next) { if (fd >= 0 && fd != next) close(fd); return fd = next; }
         operator int() const { return fd; }
     };
-    static uint64_t env(const char* name, uint64_t def)
+    static uint64_t env(const char* name, uint64_t def)  // decimal or 0x, as XMEM_PATHS numbers
     {
         const char* v = getenv(name);
+        if (!v)
+            return def;
         char* end = nullptr;
-        const uint64_t x = v ? strtoull(v, &end, 0) : def;
-        if (v && (!*v || *end || *v == '-'))
-            fail(std::string(name) + " is not a number: " + v);
+        errno = 0;
+        const uint64_t x = isdigit((unsigned char) *v) ? strtoull(v, &end, v[0] == '0' && (v[1] == 'x' || v[1] == 'X') ? 16 : 10) : 0;
+        if (!end || *end || errno == ERANGE)
+            fail(std::string(name) + " is not an unsigned number: " + v);
         return x;
     }
     static uint64_t num(const std::string& path)
