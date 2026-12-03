@@ -1,7 +1,8 @@
 // A CPU thread that plays the NVMe controller behind xmem::nvme_queue on machines without an
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
 // serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync
-// (several files play several drives: the queues are divided evenly among them, in order),
+// (several files play several drives: the queues are divided evenly among them, in order; drive d answers only to
+// namespace d + 1 and addresses every region at its bus + d * STEP, so a command built with another drive's values fails),
 // writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
 // Tests can make it fail reads or writes (DATA_ERROR), stop answering, run writes late (fetched, held past the GPU's
 // timeout, then run with the source as it is then: a controller slow but alive) or send a completion with a bad CID.
@@ -49,12 +50,15 @@ public:
     std::atomic<unsigned> late{0};       // writes still to hold for late_ns before running them
     std::atomic<uint64_t> late_ns{0};
     std::atomic<bool> bad_cid{false};    // the next completion names CID IDS (past the last valid one) instead of its own
+    std::atomic<unsigned> flushes[xmem::DRIVES]{};  // FLUSH commands each drive got
+    static constexpr uint64_t STEP = 1ull << 36;    // between the drives' bus addresses of one region
 
 private:
     enum : unsigned { OK = 0, INVALID_FIELD = 0x2, DATA_ERROR = 0x4 };
 
     bool copy(uint64_t bus, uint8_t* buf, size_t len, bool to_bus)
     {
+        bus -= drive_ * STEP;
         for (const soft_region& r : regions_)
             if (bus >= r.bus && bus + len <= r.bus + r.len) {
                 const uint64_t off = bus - r.bus;
@@ -80,10 +84,13 @@ private:
 
     unsigned exec(unsigned qid, const uint32_t* e)
     {
-        const int fd = fds_[qid * fds_.size() / queues_.size()];
+        drive_ = qid * fds_.size() / queues_.size();
+        const int fd = fds_[drive_];
         const unsigned op = e[0] & 0xff;
+        if (e[1] != drive_ + 1)
+            return INVALID_FIELD;
         if (op == xmem::NVME_FLUSH)
-            return fdatasync(fd) ? DATA_ERROR : OK;
+            return flushes[drive_]++, fdatasync(fd) ? DATA_ERROR : OK;
         const uint64_t prp1 = e[6] | (uint64_t) e[7] << 32, prp2 = e[8] | (uint64_t) e[9] << 32;
         const uint64_t lba = e[10] | (uint64_t) e[11] << 32;
         const size_t len = ((e[12] & 0xffff) + 1) * (size_t) blk_, first = std::min<size_t>(len, 4096 - prp1 % 4096);
@@ -157,7 +164,7 @@ private:
     }
 
     std::vector<int> fds_;
-    unsigned blk_;
+    unsigned blk_, drive_ = 0;  // drive_: of the command being run
     std::vector<soft_region> regions_;
     std::vector<queue> queues_;
     std::vector<uint8_t> buf_;
@@ -195,30 +202,30 @@ inline xmem::nvme_queue* soft_queues(unsigned nq, std::vector<int> fds, unsigned
     return dq;
 }
 
-// xmem::cache with L1 in VRAM and L2 in host RAM over a soft_nvme on fds (one drive each, blk-byte blocks from offset
-// 0), like xmem::device on SSDs. Page size from XMEM_PAGE.
+// xmem::cache with L1 in VRAM and L2 in host RAM over a soft_nvme on fds (one drive each; drive d's pages start at
+// block d * first of its file, blk bytes a block), like xmem::device on SSDs. Page size from XMEM_PAGE.
 class soft_device {
 public:
     soft_device(int fd, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
         : soft_device(std::vector<int>{fd}, blk, n1, n2, pages) {}
-    soft_device(std::vector<int> fds, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
+    soft_device(std::vector<int> fds, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages, uint64_t first = LBA0)
     {
         c_.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c_);
         c_.nd = fds.size(), c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nq = 4;
         if (!c_.lbas || !c_.nd || c_.nd > xmem::DRIVES)
             throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block, or not 1 to 8 drives");
-        std::fill_n(c_.nsid, c_.nd, 1);
         lists_.resize(xmem::prp_list_bytes(c_) / 8);
         const size_t p1 = xmem::pieces(c_, n1), p2 = xmem::pieces(c_, n2), list_pieces = lists_.size() * 8 / xmem::MPS;
         std::vector<uint64_t> piece(c_.nd * (p1 + p2)), lists_bus(c_.nd * list_pieces);
-        for (size_t d = 0; d < c_.nd; d++) {  // every drive sees the memory at the same addresses
+        for (size_t d = 0; d < c_.nd; d++) {  // each drive has its own namespace, first block and addresses
+            c_.nsid[d] = d + 1, c_.lba0[d] = d * first;
             for (size_t k = 0; k < p1; k++)
-                piece[d * (p1 + p2) + k] = BUS1 + k * xmem::MPS;
+                piece[d * (p1 + p2) + k] = BUS1 + d * soft_nvme::STEP + k * xmem::MPS;
             for (size_t k = 0; k < p2; k++)
-                piece[d * (p1 + p2) + p1 + k] = BUS2 + k * xmem::MPS;
+                piece[d * (p1 + p2) + p1 + k] = BUS2 + d * soft_nvme::STEP + k * xmem::MPS;
             for (size_t k = 0; k < list_pieces; k++)
-                lists_bus[d * list_pieces + k] = BUS3 + k * xmem::MPS;
+                lists_bus[d * list_pieces + k] = BUS3 + d * soft_nvme::STEP + k * xmem::MPS;
         }
         uint8_t* l2;
         if (cudaMalloc(&c_.l1, n1 * page) || cudaHostAlloc(&l2, std::max(n2, 1u) * page, cudaHostAllocMapped) ||
@@ -234,6 +241,7 @@ public:
 
     const xmem::cache& get() const { return c_; }
     soft_nvme& controller() { return *ctrl_; }
+    static constexpr uint64_t LBA0 = 16;
 
 private:
     // Made-up bus addresses of L1, L2 and the PRP lists.

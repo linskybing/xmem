@@ -3,7 +3,7 @@
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
-// reach the file and clean ones are not written. Then two files as two drives (see striped), read-ahead (see
+// reach the file and clean ones are not written. Then three files as three drives (see striped), read-ahead (see
 // read_ahead), and I/O errors and controller faults, on a file of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
@@ -513,22 +513,26 @@ bool faults(size_t page_len)
     return ok;
 }
 
-// Striping: 2049 pages over two files as two drives (page p is page p / 2 of file p % 2) are all read, the first 300
-// flipped and flushed. True if every read was right and each file holds exactly its own pages, flipped or as made.
+// Striping: 2050 pages over three files as three drives (page p is page p / 3 of file p % 3, after the drive's first
+// block) are all read, the first 300 flipped and flushed. True if every read was right, each file holds exactly its own
+// pages, flipped or as made, and each drive got one Flush.
 bool striped(size_t page_len)
 {
-    const uint64_t pages = 2049, flipped = 300;
+    const uint64_t pages = 2050, flipped = 300;
+    const unsigned nd = 3;
+    auto at = [&](uint64_t p) { return (p % nd * soft_device::LBA0 + p / nd) * page_len; };  // page p in file p % nd
     std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-stripe-XXXXXX";
     std::vector<uint64_t> page(page_len / 8);
-    int fd[2];
-    for (unsigned d = 0; d < 2; d++) {
+    int fd[nd];
+    unsigned flushes[nd];
+    for (unsigned d = 0; d < nd; d++) {
         std::string name = path;
         CK((fd[d] = mkstemp(name.data())) >= 0);
         unlink(name.c_str());
-        for (uint64_t p = d; p < pages; p += 2) {
+        for (uint64_t p = d; p < pages; p += nd) {
             for (unsigned w = 0; w < page.size(); w++)
                 page[w] = word(p, w);
-            CK(pwrite(fd[d], page.data(), page_len, p / 2 * page_len) == (ssize_t) page_len);
+            CK(pwrite(fd[d], page.data(), page_len, at(p)) == (ssize_t) page_len);
         }
     }
     unsigned long long* wrong;
@@ -537,23 +541,27 @@ bool striped(size_t page_len)
     size_t file_wrong = 0;
     unsigned e;
     {
-        soft_device d({fd[0], fd[1]}, page_len, 64, 256, pages);
+        soft_device d(std::vector<int>(fd, fd + nd), page_len, 64, 256, pages);
         const xmem::cache& c = d.get();
         check<<<64, 256>>>(c, 0, pages, false, wrong);
         flip<<<64, 256>>>(c, 0, flipped);
         xmem::flush(c, 0);
         CK(cudaDeviceSynchronize() == cudaSuccess);
         e = xmem::error(c);
+        for (unsigned k = 0; k < nd; k++)
+            flushes[k] = d.controller().flushes[k];
     }
     for (uint64_t p = 0; p < pages; p++) {
-        CK(pread(fd[p % 2], page.data(), page_len, p / 2 * page_len) == (ssize_t) page_len);
+        CK(pread(fd[p % nd], page.data(), page_len, at(p)) == (ssize_t) page_len);
         for (unsigned w = 0; w < page.size(); w++)
             file_wrong += page[w] != (p < flipped ? ~word(p, w) : word(p, w));
     }
-    printf("striped over 2 drives: wrong reads %llu, wrong words in the files %zu, NVMe error 0x%x\n", *wrong, file_wrong, e);
-    const bool ok = !*wrong && !file_wrong && !e;
+    printf("striped over 3 drives: wrong reads %llu, wrong words in the files %zu, flushes %u %u %u, NVMe error 0x%x\n",
+           *wrong, file_wrong, flushes[0], flushes[1], flushes[2], e);
+    const bool ok = !*wrong && !file_wrong && !e && flushes[0] == 1 && flushes[1] == 1 && flushes[2] == 1;
     cudaFree(wrong);
-    close(fd[0]), close(fd[1]);
+    for (int f : fd)
+        close(f);
     return ok;
 }
 

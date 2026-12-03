@@ -76,7 +76,7 @@ int main(int argc, char** argv)
             for (int fd : fds)
                 if (lseek(fd, 0, SEEK_END) < (off_t) ((pages + fds.size() - 1) / fds.size() << xmem::page_shift()))
                     throw std::runtime_error("xmem: a partition of XMEM_PART is smaller than its share of the array");
-            sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages);
+            sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, 0);  // pages from block 0, as the SSD path
         } else
             hw = std::make_unique<xmem::device>(n1, n2, pages);
         const xmem::cache& c = soft ? sw->get() : hw->get();
