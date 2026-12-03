@@ -95,7 +95,7 @@ struct emu_device {
     emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr,
                uint8_t* l2 = nullptr)
     {
-        c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid = 1, c.shift = xmem::page_shift();
+        c.nd = 1, c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid[0] = 1, c.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c);
         uint8_t *sq, *lists, *dlists, *dsq;
         uint32_t *db, *cq;
@@ -106,9 +106,9 @@ struct emu_device {
             cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
             cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-            (image ? (disk = image, cudaSuccess)
+            (image ? (disk = image, false)
              : host_disk ? cudaHostAlloc(&disk, pages * page, cudaHostAllocMapped) || cudaHostGetDevicePointer(&disk, disk, 0)
-                         : cudaMalloc(&disk, pages * page)) ||
+                         : cudaMalloc(&disk, pages * page) != cudaSuccess) ||
             cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))

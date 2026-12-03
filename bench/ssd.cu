@@ -1,6 +1,6 @@
 // xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
-// XMEM_SOFT=1: no NVMe; a CPU thread plays the controller on /dev/$XMEM_PART (tests/softnvme.h), so pages really
-// reach the disk but timings are the CPU's.
+// XMEM_SOFT=1: no NVMe; a CPU thread plays the controller on the partitions of XMEM_PART (tests/softnvme.h), so pages
+// really reach the disks, through Linux, but timings are the CPU's.
 //   ssd fill PAGES [L1 L2]       GPU writes a pattern into every page of the partition's first PAGES pages
 //   ssd check PAGES L1 L2        GPU reads every word back and counts mismatches
 //   ssd rand PAGES L1 L2 THREADS READS HOT
@@ -66,11 +66,17 @@ int main(int argc, char** argv)
         std::unique_ptr<xmem::device> hw;
         std::unique_ptr<soft_device> sw;
         if (soft) {
-            const std::string dev = std::string("/dev/") + (getenv("XMEM_PART") ? getenv("XMEM_PART") : "");
-            const int fd = open(dev.c_str(), O_RDWR | O_EXCL);  // a mounted partition is busy
-            if (fd < 0 || lseek(fd, 0, SEEK_END) < (off_t) (pages << xmem::page_shift()))
-                throw std::runtime_error("xmem: " + dev + ": " + (fd < 0 ? strerror(errno) : "smaller than the array"));
-            sw = std::make_unique<soft_device>(fd, 512, n1, n2, pages);
+            std::vector<int> fds;
+            for (const std::string& part : xmem::parts()) {
+                const std::string dev = "/dev/" + part;
+                fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
+                if (fds.back() < 0)
+                    throw std::runtime_error("xmem: " + dev + ": " + strerror(errno));
+            }
+            for (int fd : fds)
+                if (lseek(fd, 0, SEEK_END) < (off_t) ((pages + fds.size() - 1) / fds.size() << xmem::page_shift()))
+                    throw std::runtime_error("xmem: a partition of XMEM_PART is smaller than its share of the array");
+            sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, 0);  // pages from block 0, as the SSD path
         } else
             hw = std::make_unique<xmem::device>(n1, n2, pages);
         const xmem::cache& c = soft ? sw->get() : hw->get();
