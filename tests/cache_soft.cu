@@ -443,8 +443,8 @@ bool faults(size_t page_len)
                 // the dirty pages (and the churn's: the write that timed out may be any of them) read again past
                 // PROMOTE in-place reads: the page whose write timed out must not make its readers wait forever (what
                 // they read is not checked: that page may be lost)
-                reread<<<64, 256>>>(c, first, dirty, xmem::PROMOTE + 1);
-                reread<<<64, 256>>>(c, 2600, 4 * dirty, xmem::PROMOTE + 1);
+                reread<<<64, 256>>>(c, first, dirty, xmem::policy::PROMOTE + 1);
+                reread<<<64, 256>>>(c, 2600, 4 * dirty, xmem::policy::PROMOTE + 1);
                 const auto t1 = std::chrono::steady_clock::now();
                 while (cudaStreamQuery(0) == cudaErrorNotReady && seconds(t1) < 2e-9 * xmem::TIMEOUT_NS)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));

@@ -1,7 +1,7 @@
 // Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, a victim tier that keeps
 // a promoted page's slot as its shadow) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
 // which one lane decides and the whole warp copies pages between tiers. Reads and writes of a page in L2 are
-// served there, over PCIe, until it has been accessed PROMOTE times; then it is copied to L1 and its L2 slot stays
+// served there, over PCIe, until the policy (policy.cuh) promotes it; then it is copied to L1 and its L2 slot stays
 // as a shadow, so evicting it again costs nothing unless it was written. With a host tier, dirty pages reach the SSD
 // from host RAM (an SSD reading VRAM is a peer read that some root complexes do not route); without one, from VRAM.
 #pragma once
@@ -14,6 +14,11 @@
 
 #include "xmem/drives.h"
 #include "xmem/nvme.cuh"
+#include "xmem/policy.cuh"
+
+#ifndef XMEM_POLICY
+#define XMEM_POLICY clock_policy
+#endif
 
 namespace xmem {
 
@@ -21,9 +26,9 @@ constexpr unsigned MPS = 4096;       // NVMe memory page: PRP entries point at p
 constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries after PRP1, pages up to 64 KiB
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
-constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1
-constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed, so the hand passes it once more
-constexpr uint8_t FREQ_MAX = 15;  // freq saturates here
+constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed
+using policy = XMEM_POLICY;       // replacement, admission and promotion decisions (policy.cuh)
+static_assert(policy::PROMOTE <= 96, "l2_hits counts up to PROMOTE - 1 + 32 below L2_REF");
 constexpr uint8_t BAD = 2;        // l1_dirty: the page's SSD read failed: never written back or kept in L2
 constexpr unsigned OUT_OF_RANGE = 0x80;  // io() status for a page past the array (NVMe "LBA Out of Range")
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
@@ -194,7 +199,7 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes,
 __device__ inline void seen(const cache& c, uint64_t p)
 {
     const uint8_t f = vload(c.freq[p]);
-    if (f < FREQ_MAX)
+    if (f < policy::FREQ_MAX)
         c.freq[p] = f + 1;
 }
 
@@ -209,12 +214,10 @@ __device__ inline bool give_up(const cache& c, uint64_t& t0)
     return t - t0 > TIMEOUT_NS && vload(*c.error);
 }
 
-// A free L2 slot for page q, by clock. For the first 64 steps of the hand, a page hit since the hand last passed gets a
-// second chance (fewer SSD reads) and a dirty page is passed over, since it costs a synchronous SSD write (fewer SSD
-// writes); after that any page not in use goes. The hand halves the freq of each page it passes; a clean q (admit) less
-// frequent than the first page the hand meets is not admitted: returns CLAIMED (frequency admission as in TinyLFU;
-// compared with the page actually evicted, always the least used one, it would save no reads). A dirty page whose write
-// fails stays in its slot, dirty, and the hand moves on; once the cache has an error, dirty pages are passed over
+// A free L2 slot for page q, by clock: the policy says which pages the hand passes (l2_spare), how it ages the freq of
+// each page it passes (aged) and whether a clean q (admit) enters at all, given the first page the hand meets; if
+// not, returns CLAIMED. A dirty page whose write fails stays in its slot, dirty, and the hand moves on; once the
+// cache has an error, dirty pages are passed over
 // (their writes would fail too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error
 // already reports. One whose write timed out is dropped at once and its slot is never used again (kept in place with a
 // reference, it could never be locked, and a reader promoting it would wait forever). When none is left, CLAIMED (see
@@ -229,15 +232,16 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             const uint32_t o = vload(c.l2_owner[j]);
             const uint8_t h = vload(c.l2_hits[j]), f = o && o != CLAIMED ? vload(c.freq[o - 1]) : 0;
             const bool dirty = o && o != CLAIMED && vload(c.l2_dirty[j]), failed = vload(*c.error);
+            const bool spare = policy::l2_spare(step, h & L2_REF, dirty);
             if (f)
-                c.freq[o - 1] = f >> 1;
+                c.freq[o - 1] = policy::aged(f);
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
-            else if (o != CLAIMED && step == 0 && admit && vload(c.freq[q]) < f)
-                got = 2;  // q is less frequent than the page at the hand: not admitted, nothing evicted
-            else if (o != CLAIMED && step < 64 && (h & L2_REF))
+            else if (o != CLAIMED && step == 0 && admit && !policy::admit(vload(c.freq[q]), f))
+                got = 2;  // not admitted, nothing evicted
+            else if (o != CLAIMED && spare && (h & L2_REF))
                 c.l2_hits[j] = h & ~L2_REF;
-            else if (o != CLAIMED && (step >= 64 || !dirty) && (!dirty || !failed || step >= 2 * c.n2 + 64) &&
+            else if (o != CLAIMED && !spare && (!dirty || !failed || step >= 2 * c.n2 + 64) &&
                      lock(c, o - 1, L2 | j)) {
                 unsigned s = 0;
                 if (dirty && !failed) {
@@ -301,8 +305,9 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     return __shfl_sync(mask, s, leader) != TIMEOUT;
 }
 
-// Claims an L1 slot by clock with second chance, within 2 * n1 steps of the hand; q = the page still in it,
-// locked (BUSY; it had no references) for the caller to move out, or CLAIMED if the slot was free.
+// Claims an L1 slot by clock (the policy says which pages the hand passes: l1_spare), within 2 * n1 steps of the
+// hand; q = the page still in it, locked (BUSY; it had no references) for the caller to move out, or CLAIMED if the
+// slot was free.
 // Returns CLAIMED when no slot could be taken (all claimed or referenced), so a warp never waits holding claims.
 __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader, uint32_t& q)
 {
@@ -314,7 +319,7 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
             const uint32_t o = vload(c.l1_owner[i]);
             if (o == 0)
                 got = atomicCAS(&c.l1_owner[i], 0, CLAIMED) == 0;
-            else if (o != CLAIMED && vload(c.l1_used[i]))
+            else if (o != CLAIMED && policy::l1_spare(vload(c.l1_used[i])))
                 c.l1_used[i] = 0;
             else if (o != CLAIMED && lock(c, o - 1, L1 | i)) {
                 c.l1_owner[i] = CLAIMED;
@@ -336,9 +341,8 @@ __device__ inline void filled(const cache& c, uint64_t p, uint32_t i, unsigned s
     seen(c, p);
     if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
         c.l1_dirty[i] = BAD;
-    // without a host tier a page read once goes first (fewer SSD reads); after a timeout the SSD may
-    // still write slot i, so one more reference keeps it from being given to another page
-    install(c, i, p, n + (s == TIMEOUT), c.n2);
+    // after a timeout the SSD may still write slot i, so one more reference keeps it from being given to another page
+    install(c, i, p, n + (s == TIMEOUT), policy::l1_fresh(c.n2));
 }
 
 enum { BUSY_NOW, IN_L1, CLAIMED_FOR_READ, NO_SLOT };
@@ -450,19 +454,17 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
-    uint8_t h, f = FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
+    uint8_t h, f = policy::FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
     if (lane == head) {
         const uint32_t s = ref(c, p, refs, use == WHOLE);  // pinned wherever it is; let go below unless it is used
         if ((s & TIER) == L1) {
             i = s & ~TIER;
             if (!c.l1_used[i])
                 c.l1_used[i] = 1;
-        } else if ((s & TIER) == L2 && use == ELEMENT && (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < PROMOTE) {
+        } else if ((s & TIER) == L2 && use == ELEMENT &&
+                   (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < policy::PROMOTE) {
             i = s & ~TIER, in_l2 = true;
-            // A cursor visit counts its lanes, which read the page over PCIe until they move on: a page that warps
-            // read whole is promoted on its third visit (1.5-1.9x for such readers; BFS 0.99x). A lost update only
-            // delays it.
-            c.l2_hits[i] = (h + (KEEP ? refs : 1u)) | L2_REF;  // at most PROMOTE - 1 + 32 < L2_REF
+            c.l2_hits[i] = (h + policy::visit(KEEP, refs)) | L2_REF;  // a lost update only delays the promotion
             f = vload(c.freq[p]);
         } else
             unref(c, p, refs);
@@ -478,7 +480,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     if (i != CLAIMED)
         touch(c, i, byte, v, store, in_l2);
     __syncwarp(mask);
-    if (lane == head && f < FREQ_MAX)
+    if (lane == head && f < policy::FREQ_MAX)
         c.freq[p] = f + 1;
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
