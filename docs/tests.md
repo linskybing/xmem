@@ -36,5 +36,27 @@ build/bench/bfs ...                 # BFS against the same GPU-played SSD
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
 ```
 
-Each program's arguments are in its header comment. A stress check:
-`build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000` must report 0 in the `wrong` column.
+`XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe); `XMEM_QUEUES` times the SSDs
+is at most 16.
+
+Validation on hardware, in order; each step must end as shown:
+
+```sh
+# 1. A GPU, no SSD.
+build/tests/nvme_soft                                   # submit, stream wait, take: 32 commands, 0 wrong / NVME QUEUES OK
+for p in 4096 8192 16384 65536; do XMEM_PAGE=$p build/tests/cache_soft; done
+                                                        # striped over 2 drives: wrong reads 0, wrong words in the files 0, NVMe error 0x0
+                                                        # read-ahead: wrong words 0, L1 hits (at least 512), SSD reads (at least 1024), NVMe error 0x0
+                                                        # CACHE OK
+build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000   # stress: column 16 (wrong) 0, column 17 (error) 0x0
+XMEM_EMU=1 build/tests/store 65536 4096                 # STORE OK
+# 2. One SSD: fill, check and random reads per page size.
+sudo -E XMEM_PART=PART bench/ssd.sh                     # every fill and check line: wrong words 0, NVMe error 0x0; # done
+# 3. Two SSDs with reserved queues each: the same on a stripe, then the pages the GPU's queues wrote read back through Linux.
+sudo -E XMEM_PART=PART_A,PART_B bench/ssd.sh
+sudo -E XMEM_PART=PART_A,PART_B build/bench/ssd fill 262144 4096 16384
+sudo -E XMEM_PART=PART_A,PART_B XMEM_SOFT=1 build/bench/ssd check 262144 4096 16384    # wrong words 0, NVMe error 0x0
+sudo -E XMEM_PART=PART_A,PART_B build/tests/store 1048576 65536                        # STORE OK, SSD reads above 0
+```
+
+Each program's arguments are in its header comment.
