@@ -198,6 +198,16 @@ __global__ void reread(xmem::cache c, uint64_t first, uint64_t n, unsigned times
 }
 
 // One warp asks a cursor for page p; got_page: whether it got it.
+// One warp per page from first, all at once whatever the page size: reads its first word, or flips it.
+__global__ void touches(xmem::cache c, uint64_t first, bool flips)
+{
+    const uint64_t i = (first + blockIdx.x) * words(c);
+    if (flips)
+        xmem::write<uint64_t>(c, i, ~word(first + blockIdx.x, 0));
+    else
+        (void) xmem::read<uint64_t>(c, i);
+}
+
 __global__ void one_page(xmem::cache c, uint64_t p, unsigned long long* got_page)
 {
     xmem::cursor cur(c);
@@ -521,9 +531,9 @@ bool faults(size_t page_len)
         d.controller().stalled = true;
         wrong[0] = 0;
         if (n2)
-            flip<<<64, 256>>>(c, 3300, 64);
+            touches<<<64, 32>>>(c, 3300, true);
         else {
-            check<<<64, 256>>>(c, 3300, 64, false, wrong + 1);  // what it reads is not checked
+            touches<<<32, 32>>>(c, 3300, false);
             one_page<<<1, 32>>>(c, 3400, wrong);
         }
         const auto t0 = std::chrono::steady_clock::now();
