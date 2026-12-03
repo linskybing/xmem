@@ -29,10 +29,9 @@ public:
         if (open_) {
             step_.seconds = seconds(now - start_);
             step_.first_done = syncs_ ? double(gpu_first_) / syncs_ : 0;
-            step_.rates = {0, cpu_seconds_ > 0 ? cpu_units_ / cpu_seconds_ : 0};
             policy_->observe(step_);
         }
-        start_ = now, open_ = true, gpu_first_ = syncs_ = 0, cpu_seconds_ = cpu_units_ = 0;
+        start_ = now, open_ = true, gpu_first_ = syncs_ = 0;
         step_.key = key;
         step_.counts = policy_->choose(key, total);
         const auto& c = step_.counts;
@@ -47,9 +46,7 @@ public:
         gpu(0L, n);
         cudaEventRecord(gpu_done_, stream);
         if (n == total) return;
-        auto t = clock::now();
         cpu(n, total);
-        cpu_seconds_ += seconds(clock::now() - t), cpu_units_ += double(total - n);
         gpu_first_ += cudaEventQuery(gpu_done_) == cudaSuccess, syncs_++;
     }
 
@@ -66,7 +63,6 @@ private:
     clock::time_point start_;
     bool open_ = false;
     long gpu_first_ = 0, syncs_ = 0;
-    double cpu_seconds_ = 0, cpu_units_ = 0;
 };
 
 }  // namespace xmem::split
