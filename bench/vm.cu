@@ -94,7 +94,7 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % ws;
-        xmem::io(c, xmem::NVME_READ, p, c.l1_bus[slot], c.l1_prp2[slot]);
+        xmem::io(c, xmem::NVME_READ, p, slot);
         const uint64_t* got = (const uint64_t*) (c.l1 + ((size_t) slot << c.shift));
         if (xmem::vload(got[1]) != word(p, 1) || xmem::vload(got[words(c) - 1]) != word(p, words(c) - 1))
             atomicAdd(wrong, 1ull);

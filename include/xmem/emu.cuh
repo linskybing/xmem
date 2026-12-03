@@ -95,7 +95,7 @@ struct emu_device {
     emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr,
                uint8_t* l2 = nullptr)
     {
-        c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid = 1, c.shift = xmem::page_shift();
+        c.nd = 1, c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid[0] = 1, c.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c);
         uint8_t *sq, *lists, *dlists, *dsq;
         uint32_t *db, *cq;

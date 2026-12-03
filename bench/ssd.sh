@@ -3,7 +3,8 @@
 # with the machine, the tests and, per page size, fill / check / random reads on the partition (overwritten).
 # Load the patched modules first (README, Build and run). Run as root:
 #   sudo -E bench/ssd.sh | tee ssd.log
-# Environment: XMEM_PART (required, e.g. nvme0n1p3), XMEM_QUEUES (8), PAGES ("4096 8192 16384"), SIZE_MIB (4096,
+# Environment: XMEM_PART (required, e.g. nvme0n1p3; several, comma-separated, stripe the array), XMEM_QUEUES (8 per
+# SSD; at most 16 over all), PAGES ("4096 8192 16384"), SIZE_MIB (4096,
 # the array), L1_MIB (128) and L2_MIB (512; equal bytes at every page size; keep L1_MIB at >= 8192 slots of the
 # largest page, two per fill/check warp), REPS (3), NVCC (nvcc).
 set -euo pipefail
@@ -15,26 +16,31 @@ export XMEM_QUEUES=${XMEM_QUEUES:-8}
 pages=${PAGES:-4096 8192 16384} size=$((${SIZE_MIB:-4096} << 20)) reps=${REPS:-3} nvcc=${NVCC:-nvcc}
 l1=$((${L1_MIB:-128} << 20)) l2=$((${L2_MIB:-512} << 20))
 
-sys=/sys/class/block/$XMEM_PART disk=/sys/class/block/$XMEM_PART/..
+parts=${XMEM_PART//,/ } drives=$(wc -w <<< "${XMEM_PART//,/ }")
 [ "$(id -u)" = 0 ] || fail "run as root (sudo -E)"
-[ -e "$sys" ] || fail "no block device $XMEM_PART"
-! grep -q "^/dev/$XMEM_PART " /proc/mounts || fail "$XMEM_PART is mounted"
-[ $(($(cat "$sys/size") * 512)) -ge "$size" ] || fail "$XMEM_PART is smaller than SIZE_MIB"
+for part in $parts; do
+    sys=/sys/class/block/$part
+    [ -e "$sys" ] || fail "no block device $part"
+    ! grep -q "^/dev/$part " /proc/mounts || fail "$part is mounted"
+    [ $(($(cat "$sys/size") * 512 * drives)) -ge "$size" ] || fail "$part is smaller than its share of SIZE_MIB"
+done
 [ -e /dev/xmem ] || fail "/dev/xmem missing: insmod kernel/xmem.ko"
 grep -qw nvidia_p2p_get_pages_fd /proc/kallsyms || fail "nvidia.ko lacks kernel/0002-nvidia-p2p-get-pages-fd.patch"
 rq=$(cat /sys/module/nvme/parameters/reserved_queues 2>/dev/null || echo 0)
 [ "$rq" -ge "$XMEM_QUEUES" ] || fail "nvme reserved_queues=$rq < XMEM_QUEUES=$XMEM_QUEUES (kernel/0001 patch)"
 command -v "$nvcc" > /dev/null || fail "no $nvcc: set NVCC"
 
-bdf=${XMEM_NVME:-$(basename "$(readlink -f "$disk/device/device")")}
 echo "# xmem $(git -c safe.directory="$repo" -C "$repo" describe --always --dirty 2>/dev/null || echo '?'), $(date -u +%FT%TZ)"
 echo "# kernel $(uname -r): $(cat /proc/cmdline)"
 echo "# gpu $(nvidia-smi --query-gpu=name,driver_version,pcie.link.gen.max,pcie.link.width.max --format=csv,noheader)"
 echo "# bar1 $(nvidia-smi -q -d MEMORY | awk '/BAR1/ {b = 1} b && /Total/ {print $3, $4; exit}')"
-echo "# ssd $(xargs 2>/dev/null < "$disk/device/model") fw $(xargs 2>/dev/null < "$disk/device/firmware_rev") at $bdf," \
-     "lba $(cat "$disk/queue/logical_block_size") B, max transfer $(cat "$disk/queue/max_hw_sectors_kb") KiB"
-echo "# iommu $(cat "/sys/bus/pci/devices/$bdf/iommu_group/type" 2>/dev/null || echo off) for the ssd"
-echo "# array $((size >> 20)) MiB, L1 $((l1 >> 20)) MiB, L2 $((l2 >> 20)) MiB, $XMEM_QUEUES queues, pages: $pages"
+for part in $parts; do
+    disk=/sys/class/block/$part/.. bdf=$(basename "$(readlink -f "/sys/class/block/$part/../device/device")")
+    echo "# ssd $(xargs 2>/dev/null < "$disk/device/model") fw $(xargs 2>/dev/null < "$disk/device/firmware_rev") at $bdf," \
+         "lba $(cat "$disk/queue/logical_block_size") B, max transfer $(cat "$disk/queue/max_hw_sectors_kb") KiB," \
+         "iommu $(cat "/sys/bus/pci/devices/$bdf/iommu_group/type" 2>/dev/null || echo off)"
+done
+echo "# array $((size >> 20)) MiB over $drives SSDs, L1 $((l1 >> 20)) MiB, L2 $((l2 >> 20)) MiB, $XMEM_QUEUES queues each, pages: $pages"
 
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT

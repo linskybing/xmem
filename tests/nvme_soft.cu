@@ -68,7 +68,7 @@ int main(int argc, char** argv)
     uint64_t* buf;
     CK(cudaMalloc(&buf, (size_t) threads * 2 * BLK) == cudaSuccess);
     std::unique_ptr<soft_nvme> ctrl;
-    xmem::nvme_queue* dq = soft_queues(nq, fd, BLK, {{BUS, (uint64_t) threads * 2 * BLK, nullptr, (CUdeviceptr) buf}}, ctrl);
+    xmem::nvme_queue* dq = soft_queues(nq, {fd}, BLK, {{BUS, (uint64_t) threads * 2 * BLK, nullptr, (CUdeviceptr) buf}}, ctrl);
     CK(dq);
     unsigned long long *err, h_err = 0;
     CK(cudaMalloc(&err, sizeof(*err)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess);

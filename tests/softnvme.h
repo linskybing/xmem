@@ -1,6 +1,7 @@
 // A CPU thread that plays the NVMe controller behind xmem::nvme_queue on machines without an
 // NVMe SSD: it fetches SQ entries from host RAM when the GPU rings a doorbell page in host RAM,
-// serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync,
+// serves READ/WRITE (PRP1, PRP2 or one unchained PRP list) from a file or block device and FLUSH with fdatasync
+// (several files play several drives: the queues are divided evenly among them, in order),
 // writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
 // Tests can make it fail reads or writes (DATA_ERROR), stop answering, run writes late (fetched, held past the GPU's
 // timeout, then run with the source as it is then: a controller slow but alive) or send a completion with a bad CID.
@@ -30,8 +31,8 @@ class soft_nvme {
 public:
     struct queue { const uint32_t* sq; CUdeviceptr cq; const volatile uint32_t* sq_db; unsigned head = 0, cq_tail = 0; };
 
-    soft_nvme(int fd, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues)
-        : fd_(fd), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues))
+    soft_nvme(std::vector<int> fds, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues)
+        : fds_(std::move(fds)), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues))
     {
         cuCtxGetCurrent(&ctx_);
         cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
@@ -77,11 +78,12 @@ private:
         return true;
     }
 
-    unsigned exec(const uint32_t* e)
+    unsigned exec(unsigned qid, const uint32_t* e)
     {
+        const int fd = fds_[qid * fds_.size() / queues_.size()];
         const unsigned op = e[0] & 0xff;
         if (op == xmem::NVME_FLUSH)
-            return fdatasync(fd_) ? DATA_ERROR : OK;
+            return fdatasync(fd) ? DATA_ERROR : OK;
         const uint64_t prp1 = e[6] | (uint64_t) e[7] << 32, prp2 = e[8] | (uint64_t) e[9] << 32;
         const uint64_t lba = e[10] | (uint64_t) e[11] << 32;
         const size_t len = ((e[12] & 0xffff) + 1) * (size_t) blk_, first = std::min<size_t>(len, 4096 - prp1 % 4096);
@@ -97,7 +99,7 @@ private:
         buf_.resize(len);
         if (op == xmem::NVME_WRITE && !move(prp_, len, first, false))
             return DATA_ERROR;
-        if ((op == xmem::NVME_READ ? pread(fd_, buf_.data(), len, lba * blk_) : pwrite(fd_, buf_.data(), len, lba * blk_)) != (ssize_t) len)
+        if ((op == xmem::NVME_READ ? pread(fd, buf_.data(), len, lba * blk_) : pwrite(fd, buf_.data(), len, lba * blk_)) != (ssize_t) len)
             return DATA_ERROR;
         if (op == xmem::NVME_READ && !move(prp_, len, first, true))
             return DATA_ERROR;
@@ -130,7 +132,7 @@ private:
                 }
                 for (auto h = holding.begin(); h != holding.end();)
                     if (std::chrono::steady_clock::now() >= h->due) {
-                        complete(h->qid, h->e[0] >> 16, exec(h->e));
+                        complete(h->qid, h->e[0] >> 16, exec(h->qid, h->e));
                         h = holding.erase(h);
                     } else
                         h++;
@@ -145,7 +147,7 @@ private:
                         holding.push_back({(unsigned) qid, {}, std::chrono::steady_clock::now() + std::chrono::nanoseconds(late_ns)});
                         memcpy(holding.back().e, e, 64);
                     } else
-                        batch.emplace_back(e[0] >> 16, exec(e));
+                        batch.emplace_back(e[0] >> 16, exec(qid, e));
                 }
                 std::shuffle(batch.begin(), batch.end(), rng);
                 for (auto [id, status] : batch)
@@ -154,7 +156,7 @@ private:
             }
     }
 
-    int fd_;
+    std::vector<int> fds_;
     unsigned blk_;
     std::vector<soft_region> regions_;
     std::vector<queue> queues_;
@@ -166,8 +168,8 @@ private:
     std::thread thread_;
 };
 
-// nq queue pairs in GPU memory served by a soft_nvme over fd; returns the device array of queues.
-inline xmem::nvme_queue* soft_queues(unsigned nq, int fd, unsigned blk, std::vector<soft_region> regions,
+// nq queue pairs in GPU memory served by a soft_nvme over fds; returns the device array of queues.
+inline xmem::nvme_queue* soft_queues(unsigned nq, std::vector<int> fds, unsigned blk, std::vector<soft_region> regions,
                                      std::unique_ptr<soft_nvme>& ctrl)
 {
     uint8_t *sq, *db, *cq, *dsq, *ddb;
@@ -189,35 +191,40 @@ inline xmem::nvme_queue* soft_queues(unsigned nq, int fd, unsigned blk, std::vec
     }
     if (cudaMemcpy(dq, hq.data(), nq * sizeof(*dq), cudaMemcpyHostToDevice))
         return nullptr;
-    ctrl = std::make_unique<soft_nvme>(fd, blk, std::move(regions), std::move(sqs));
+    ctrl = std::make_unique<soft_nvme>(std::move(fds), blk, std::move(regions), std::move(sqs));
     return dq;
 }
 
-// xmem::cache with L1 in VRAM and L2 in host RAM over a soft_nvme on fd (blk-byte blocks from offset 0), like
-// xmem::device on an SSD. Page size from XMEM_PAGE.
+// xmem::cache with L1 in VRAM and L2 in host RAM over a soft_nvme on fds (one drive each, blk-byte blocks from offset
+// 0), like xmem::device on SSDs. Page size from XMEM_PAGE.
 class soft_device {
 public:
     soft_device(int fd, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
+        : soft_device(std::vector<int>{fd}, blk, n1, n2, pages) {}
+    soft_device(std::vector<int> fds, unsigned blk, uint32_t n1, uint32_t n2, uint64_t pages)
     {
         c_.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c_);
-        c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nsid = 1, c_.nq = 4;
-        if (!c_.lbas)
-            throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block");
+        c_.nd = fds.size(), c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nq = 4;
+        if (!c_.lbas || !c_.nd || c_.nd > xmem::DRIVES)
+            throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block, or no or too many drives");
+        std::fill_n(c_.nsid, c_.nd, 1);
         lists_.resize(xmem::prp_list_bytes(c_) / 8);
-        const size_t p1 = xmem::pieces(c_, n1), p2 = xmem::pieces(c_, n2);
-        std::vector<uint64_t> piece(p1 + p2), lists_bus(lists_.size() * 8 / xmem::MPS);
-        for (size_t k = 0; k < p1; k++)
-            piece[k] = BUS1 + k * xmem::MPS;
-        for (size_t k = 0; k < p2; k++)
-            piece[p1 + k] = BUS2 + k * xmem::MPS;
-        for (size_t k = 0; k < lists_bus.size(); k++)
-            lists_bus[k] = BUS3 + k * xmem::MPS;
+        const size_t p1 = xmem::pieces(c_, n1), p2 = xmem::pieces(c_, n2), list_pieces = lists_.size() * 8 / xmem::MPS;
+        std::vector<uint64_t> piece(c_.nd * (p1 + p2)), lists_bus(c_.nd * list_pieces);
+        for (size_t d = 0; d < c_.nd; d++) {  // every drive sees the memory at the same addresses
+            for (size_t k = 0; k < p1; k++)
+                piece[d * (p1 + p2) + k] = BUS1 + k * xmem::MPS;
+            for (size_t k = 0; k < p2; k++)
+                piece[d * (p1 + p2) + p1 + k] = BUS2 + k * xmem::MPS;
+            for (size_t k = 0; k < list_pieces; k++)
+                lists_bus[d * list_pieces + k] = BUS3 + k * xmem::MPS;
+        }
         uint8_t* l2;
         if (cudaMalloc(&c_.l1, n1 * page) || cudaHostAlloc(&l2, std::max(n2, 1u) * page, cudaHostAllocMapped) ||
             xmem::set_slots(c_, piece, lists_.data(), lists_bus.data()))
             throw std::runtime_error("soft_device: CUDA allocation failed");
-        c_.q = soft_queues(c_.nq, fd, blk,
+        c_.q = soft_queues(c_.nd * c_.nq, std::move(fds), blk,
                            {{BUS1, n1 * page, nullptr, (CUdeviceptr) c_.l1},
                             {BUS2, n2 * page, l2, 0},
                             {BUS3, lists_.size() * 8, (uint8_t*) lists_.data(), 0}}, ctrl_);

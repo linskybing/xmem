@@ -19,6 +19,8 @@ flowchart LR
   or from VRAM when there is no L2.
 - Submission queues are in host RAM and completion queues in VRAM, because root complexes route peer writes into GPU
   memory more widely than peer reads of it.
+- Several SSDs hold the array striped by page: page p is page p / N of SSD p % N. Each SSD has its own queues and
+  its own bus addresses of the cache's memory, and gets its own Flush.
 - The CPU sets up memory and queues, then stays off the request path.
 
 Kernel side:

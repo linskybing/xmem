@@ -18,6 +18,7 @@ namespace xmem {
 
 constexpr unsigned MPS = 4096;       // NVMe memory page: PRP entries point at pieces of this size
 constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries after PRP1, pages up to 64 KiB
+constexpr unsigned DRIVES = 8;       // SSDs one array can be striped over
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1
@@ -28,18 +29,18 @@ constexpr unsigned OUT_OF_RANGE = 0x80;  // io() status for a page past the arra
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
 struct cache {                 // passed by value to kernels
-    uint64_t lba0;             // LBA of page 0
-    uint64_t pages;            // logical pages; io() refuses others so no LBA leaves the partition
-    uint32_t shift;            // page = 1 << shift bytes, 4 KiB to 64 KiB
+    uint64_t lba0[DRIVES];     // per drive: LBA of its first page
+    uint64_t pages;            // logical pages; io() refuses others so no LBA leaves the partitions
+    uint32_t shift;            // page = 1 << shift bytes, 512 B to 64 KiB
     uint32_t lbas;             // LBAs per page
-    uint32_t nsid, n1, n2, nq; // n2 = 0: no host tier, dirty pages are written from VRAM
+    uint32_t nsid[DRIVES];
+    uint32_t nd;               // drives: page p is page p / nd of drive p % nd (striped by page, as BaM does)
+    uint32_t n1, n2, nq;       // n2 = 0: no host tier, dirty pages are written from VRAM; nq: queues per drive
     uint8_t* l1;               // n1 pages of VRAM
     uint8_t* l2;               // n2 pages of host RAM mapped into the GPU
-    const uint64_t* l1_bus;    // bus address of each slot
-    const uint64_t* l2_bus;
-    const uint64_t* l1_prp2;   // per slot: PRP2 (0 for 4 KiB pages, the second 4 KiB for 8 KiB, else a PRP list)
-    const uint64_t* l2_prp2;
-    nvme_queue* q;
+    const uint64_t* bus;       // per drive, as it addresses them: PRP1 of each slot (n1 of L1, then n2 of L2), then
+                               // each slot's PRP2 (0 up to 4 KiB pages, the second 4 KiB for 8 KiB, else a PRP list)
+    nvme_queue* q;             // nd * nq: each drive's queues together
     // GPU state, zeroed: every page starts on the SSD
     unsigned long long* where; // per page: references << 32 | tier | slot; one atomic finds a page and pins it
     uint8_t* freq;             // per page: accesses outside L1, halved when the L2 hand passes (admission to L2)
@@ -74,21 +75,25 @@ __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
 }
 
-// Queue for the calling warp: its SM and warp slot together, so small grids (which the block scheduler
+// Queue of drive d for the calling warp: its SM and warp slot together, so small grids (which the block scheduler
 // places on every other SM first) still use every queue.
-__device__ inline nvme_queue& queue(const cache& c)
+__device__ inline nvme_queue& queue(const cache& c, uint32_t d)
 {
     unsigned w;
     asm("mov.u32 %0, %%warpid;" : "=r"(w));
-    return c.q[((sm_id() * 0x9E3779B1u + w * 0x85EBCA77u) >> 16) % c.nq];
+    return c.q[d * c.nq + ((sm_id() * 0x9E3779B1u + w * 0x85EBCA77u) >> 16) % c.nq];
 }
 
 __host__ __device__ inline size_t page_bytes(const cache& c) { return size_t(1) << c.shift; }
 
-// One NVMe command for page; returns its status (0: done). The first failure stays in c.error (see xmem::error).
-__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint64_t bus, uint64_t prp2)
+// One NVMe command between page and slot (L1 slot i: i; L2 slot j: n1 + j), on the page's drive; returns its status
+// (0: done). The first failure stays in c.error (see xmem::error).
+__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
 {
-    const unsigned s = page < c.pages ? nvme_io(queue(c), c.nsid, op, c.lba0 + page * c.lbas, c.lbas, bus, prp2)
+    const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
+    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
+    const unsigned s = page < c.pages ? nvme_io(queue(c, d), c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas,
+                                                bus[slot], bus[slots + slot])
                                       : OUT_OF_RANGE;
     if (s)
         atomicCAS(c.error, 0, s);
@@ -222,7 +227,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                 unsigned s = 0;
                 if (dirty && !failed) {
                     __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
-                    if (!(s = io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j])))
+                    if (!(s = io(c, NVME_WRITE, o - 1, c.n1 + j)))
                         count(c, SSD_WRITES);
                 }
                 if (s && s != TIMEOUT)
@@ -268,7 +273,7 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
                 c.l1_shadow[i] = 0;
             }
         }
-    } else if (lane_id() == leader && dirty && !(s = io(c, NVME_WRITE, q, c.l1_bus[i], c.l1_prp2[i])))
+    } else if (lane_id() == leader && dirty && !(s = io(c, NVME_WRITE, q, i)))
         count(c, SSD_WRITES);
     if (lane_id() == leader && s == TIMEOUT) {
         c.l1_owner[i] = q + 1;
@@ -470,9 +475,9 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
             unsigned s = 0;
             if (use != OVERWRITE) {
-                s = io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
+                s = io(c, NVME_READ, p, i);
                 for (int r = 0; s && s < NOT_SENT && r < 2; r++)  // an error the SSD answered may pass on a retry
-                    s = io(c, NVME_READ, p, c.l1_bus[i], c.l1_prp2[i]);
+                    s = io(c, NVME_READ, p, i);
                 count(c, SSD_READS);
             }
             seen(c, p);
@@ -658,7 +663,7 @@ __global__ void flush_l1(cache c)
             if (lane_id() == 0)
                 atomicExch(&c.l1_owner[i], 0u);
         } else if (lane_id() == 0) {
-            const unsigned s = io(c, NVME_WRITE, o - 1, c.l1_bus[i], c.l1_prp2[i]);
+            const unsigned s = io(c, NVME_WRITE, o - 1, i);
             if (!s) {
                 count(c, SSD_WRITES);
                 c.l1_dirty[i] = 0;
@@ -676,7 +681,7 @@ __global__ void flush_l2(cache c)
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && vload(c.l2_dirty[j]) && lock(c, o - 1, L2 | j)) {
             __threadfence_system();  // see l2_victim
-            const unsigned s = io(c, NVME_WRITE, o - 1, c.l2_bus[j], c.l2_prp2[j]);
+            const unsigned s = io(c, NVME_WRITE, o - 1, c.n1 + j);
             if (!s) {
                 count(c, SSD_WRITES);
                 c.l2_dirty[j] = 0;
@@ -690,20 +695,20 @@ __global__ void flush_l2(cache c)
     }
 }
 
-// Commits the SSD's volatile write cache, after the writes before it completed.
+// Commits each drive's volatile write cache, after the writes before it completed. One thread per drive.
 __global__ void flush_ssd(cache c)
 {
-    if (const unsigned s = nvme_io(c.q[0], c.nsid, NVME_FLUSH, 0, 1, 0, 0))
+    if (const unsigned s = nvme_io(c.q[threadIdx.x * c.nq], c.nsid[threadIdx.x], NVME_FLUSH, 0, 1, 0, 0))
         atomicCAS(c.error, 0, s);
 }
 
-// Writes every dirty page to the SSD and makes it durable (NVMe Flush); run when no kernel is accessing the cache.
+// Writes every dirty page to its SSD and makes it durable (NVMe Flush); run when no kernel is accessing the cache.
 inline void flush(const cache& c, cudaStream_t s)
 {
     flush_l1<<<(c.n1 + 7) / 8, 256, 0, s>>>(c);
     if (c.n2)
         flush_l2<<<(c.n2 + 255) / 256, 256, 0, s>>>(c);
-    flush_ssd<<<1, 1, 0, s>>>(c);
+    flush_ssd<<<1, c.nd, 0, s>>>(c);
 }
 
 // The first failed I/O's status since the cache was made: 0 none, TIMEOUT, NOT_SENT, OUT_OF_RANGE, else the NVMe
@@ -757,34 +762,39 @@ inline size_t pieces(const cache& c, size_t n)
     return (n * page_bytes(c) + MPS - 1) / MPS;
 }
 
-// Host RAM the PRP lists need: none up to 8 KiB pages (PRP1 and PRP2 cover them), else PRP_LIST per slot.
+// Host RAM the PRP lists need: none up to 8 KiB pages (PRP1 and PRP2 cover them), else PRP_LIST per slot and drive.
 inline size_t prp_list_bytes(const cache& c)
 {
-    return c.shift > 13 ? ((c.n1 + c.n2) * (size_t) PRP_LIST + MPS - 1) / MPS * MPS : 0;
+    return c.shift > 13 ? (c.nd * (c.n1 + c.n2) * (size_t) PRP_LIST + MPS - 1) / MPS * MPS : 0;
 }
 
-// Uploads each slot's PRP1 and PRP2 (n1, n2, shift set). piece: bus address of every 4 KiB piece of the L1 slots'
-// memory, then of the L2 slots' (pieces(c, n1) and pieces(c, n2)); a page under 4 KiB is one piece's part (PRP1 with
-// an offset). lists: prp_list_bytes(c) of host RAM for the PRP lists, lists_bus: its pieces' addresses.
+// Uploads each slot's PRP1 and PRP2 for every drive (nd, n1, n2, shift set). piece: per drive, as it addresses them,
+// every 4 KiB piece of the L1 slots' memory, then of the L2 slots' (pieces(c, n1) and pieces(c, n2)); a page under
+// 4 KiB is one piece's part (PRP1 with an offset). lists: prp_list_bytes(c) of host RAM for the PRP lists; lists_bus:
+// per drive, the address of each of its 4 KiB pieces.
 inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint64_t* lists, const uint64_t* lists_bus)
 {
-    const size_t page = page_bytes(c), n = page / MPS, slots = c.n1 + c.n2;
-    std::vector<uint64_t> v(2 * slots);
-    for (size_t s = 0; s < slots; s++) {
-        const size_t at = (s < c.n1 ? s : s - c.n1) * page, k = (s < c.n1 ? 0 : pieces(c, c.n1)) + at / MPS;
-        v[s] = piece[k] + at % MPS;
-        if (n == 2)
-            v[slots + s] = piece[k + 1];
-        else if (n > 2) {
-            std::copy(&piece[k + 1], &piece[k + n], lists + s * PRP_LIST / 8);
-            v[slots + s] = lists_bus[s * PRP_LIST / MPS] + s * PRP_LIST % MPS;
+    const size_t page = page_bytes(c), n = page / MPS, slots = c.n1 + c.n2, per = piece.size() / c.nd;
+    const size_t list_pieces = prp_list_bytes(c) / MPS;
+    std::vector<uint64_t> v(c.nd * 2 * slots);
+    for (size_t d = 0; d < c.nd; d++)
+        for (size_t s = 0; s < slots; s++) {
+            const size_t at = (s < c.n1 ? s : s - c.n1) * page, k = d * per + (s < c.n1 ? 0 : pieces(c, c.n1)) + at / MPS;
+            const size_t list = (d * slots + s) * PRP_LIST;  // this drive's list for the slot holds its own addresses
+            uint64_t* prp = &v[d * 2 * slots + s];
+            prp[0] = piece[k] + at % MPS;
+            if (n == 2)
+                prp[slots] = piece[k + 1];
+            else if (n > 2) {
+                std::copy(&piece[k + 1], &piece[k + n], lists + list / 8);
+                prp[slots] = lists_bus[d * list_pieces + list / MPS] + list % MPS;
+            }
         }
-    }
-    uint64_t* d;
-    if (cudaError_t e = cudaMalloc(&d, v.size() * 8))
+    uint64_t* bus;
+    if (cudaError_t e = cudaMalloc(&bus, v.size() * 8))
         return e;
-    c.l1_bus = d, c.l2_bus = d + c.n1, c.l1_prp2 = d + slots, c.l2_prp2 = d + slots + c.n1;
-    return cudaMemcpy(d, v.data(), v.size() * 8, cudaMemcpyHostToDevice);
+    c.bus = bus;
+    return cudaMemcpy(bus, v.data(), v.size() * 8, cudaMemcpyHostToDevice);
 }
 
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).

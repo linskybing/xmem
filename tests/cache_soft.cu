@@ -3,7 +3,8 @@
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
-// reach the file and clean ones are not written. Then I/O errors and controller faults, on a file of their own (see faults).
+// reach the file and clean ones are not written. Then two files as two drives (see striped), and I/O errors and
+// controller faults, on a file of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -142,12 +143,12 @@ __global__ void sends(xmem::cache c, unsigned n, unsigned* status)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < n)
-        status[t] = xmem::nvme_io(c.q[0], c.nsid, xmem::NVME_WRITE, t * c.lbas, c.lbas, c.l1_bus[t], c.l1_prp2[t]);
+        status[t] = xmem::nvme_io(c.q[0], c.nsid[0], xmem::NVME_WRITE, t * c.lbas, c.lbas, c.bus[t], c.bus[c.n1 + c.n2 + t]);
 }
 
 __global__ void one_read(xmem::cache c, unsigned* status)
 {
-    *status = xmem::nvme_io(c.q[0], c.nsid, xmem::NVME_READ, 0, c.lbas, c.l1_bus[0], c.l1_prp2[0]);
+    *status = xmem::nvme_io(c.q[0], c.nsid[0], xmem::NVME_READ, 0, c.lbas, c.bus[0], c.bus[c.n1 + c.n2]);
 }
 
 // One warp asks for an element of the page just past the array and for the page after it through a cursor.
@@ -462,6 +463,50 @@ bool faults(size_t page_len)
     return ok;
 }
 
+// Striping: 2049 pages over two files as two drives (page p is page p / 2 of file p % 2) are all read, the first 300
+// flipped and flushed. True if every read was right and each file holds exactly its own pages, flipped or as made.
+bool striped(size_t page_len)
+{
+    const uint64_t pages = 2049, flipped = 300;
+    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-stripe-XXXXXX";
+    std::vector<uint64_t> page(page_len / 8);
+    int fd[2];
+    for (unsigned d = 0; d < 2; d++) {
+        std::string name = path;
+        CK((fd[d] = mkstemp(name.data())) >= 0);
+        unlink(name.c_str());
+        for (uint64_t p = d; p < pages; p += 2) {
+            for (unsigned w = 0; w < page.size(); w++)
+                page[w] = word(p, w);
+            CK(pwrite(fd[d], page.data(), page_len, p / 2 * page_len) == (ssize_t) page_len);
+        }
+    }
+    unsigned long long* wrong;
+    CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
+    *wrong = 0;
+    size_t file_wrong = 0;
+    unsigned e;
+    {
+        soft_device d({fd[0], fd[1]}, page_len, 64, 256, pages);
+        const xmem::cache& c = d.get();
+        check<<<64, 256>>>(c, 0, pages, false, wrong);
+        flip<<<64, 256>>>(c, 0, flipped);
+        xmem::flush(c, 0);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        e = xmem::error(c);
+    }
+    for (uint64_t p = 0; p < pages; p++) {
+        CK(pread(fd[p % 2], page.data(), page_len, p / 2 * page_len) == (ssize_t) page_len);
+        for (unsigned w = 0; w < page.size(); w++)
+            file_wrong += page[w] != (p < flipped ? ~word(p, w) : word(p, w));
+    }
+    printf("striped over 2 drives: wrong reads %llu, wrong words in the files %zu, NVMe error 0x%x\n", *wrong, file_wrong, e);
+    const bool ok = !*wrong && !file_wrong && !e;
+    cudaFree(wrong);
+    close(fd[0]), close(fd[1]);
+    return ok;
+}
+
 int main(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
@@ -515,7 +560,7 @@ int main(int argc, char** argv)
     printf("wrong reads before/after writes %llu/%llu, wrong words in the file %zu, NVMe error 0x%x\n", wrong[0],
            wrong[1], file_wrong, err);
     const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
-                    (!n2 || warm_start(page_len, n1, n2)) && faults(page_len);
+                    (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }
