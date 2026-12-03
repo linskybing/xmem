@@ -37,9 +37,11 @@ int main()
     assert(u.size() == 2 && u[0].resource == "ssd:emu" && u[0].per_byte == 1 && u[1].resource == "dimm:0" && u[1].per_byte == 2);
     assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*0"); }));
     assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*x"); }));
-    for (const char* bad : {"a++b", "+a", "a+", "*2"})
+    for (const char* bad : {"a++b", "+a", "a+", "*2", ""})
         assert(throws<std::invalid_argument>([&] { xmem::parse_uses(bad); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", ""}}); }));
+    xmem::config num = {{"a", "010"}, {"b", "0x10"}};
+    assert(xmem::take_u64(num, "a", 0) == 10 && xmem::take_u64(num, "b", 0) == 16);  // decimal or 0x, never octal
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", " 1"}}); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "18446744073709551616"}}); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pages", "0x8000000000000"}, {"page", "65536"}}); }));
