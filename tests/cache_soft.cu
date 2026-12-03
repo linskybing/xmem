@@ -195,7 +195,6 @@ __global__ void one_read(xmem::cache c, unsigned* status)
     *status = xmem::nvme_io(c.q[0], c.nsid[0], xmem::NVME_READ, 0, c.lbas, c.bus[0], c.bus[c.n1 + c.n2]);
 }
 
-// One warp asks for an element of the page just past the array and for the page after it through a cursor.
 // Each page of [first, first + n) read `times` times in a row by one warp (warps take distinct pages), so its L2 hit
 // count rises by one per read: concurrent readers of one page lose most of those updates.
 __global__ void reread(xmem::cache c, uint64_t first, uint64_t n, unsigned times)
@@ -206,7 +205,6 @@ __global__ void reread(xmem::cache c, uint64_t first, uint64_t n, unsigned times
             (void) xmem::read<uint64_t>(c, p * words(c) + xmem::lane_id());
 }
 
-// One warp asks a cursor for page p; got_page: whether it got it.
 // One warp per page from first, all at once whatever the page size: reads its first word, or flips it.
 __global__ void touches(xmem::cache c, uint64_t first, bool flips)
 {
@@ -217,12 +215,14 @@ __global__ void touches(xmem::cache c, uint64_t first, bool flips)
         (void) xmem::read<uint64_t>(c, i);
 }
 
+// One warp asks a cursor for page p; got_page: whether it got it.
 __global__ void one_page(xmem::cache c, uint64_t p, unsigned long long* got_page)
 {
     xmem::cursor cur(c);
     *got_page = cur.page<uint64_t>(p * words(c)) != nullptr;
 }
 
+// One warp asks for an element of the page just past the array and for the page after it through a cursor.
 __global__ void past_end(xmem::cache c, unsigned long long* got_page)
 {
     (void) xmem::read<uint64_t>(c, c.pages * words(c));
