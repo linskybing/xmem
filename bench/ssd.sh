@@ -3,10 +3,10 @@
 # with the machine, the tests and, per page size, fill / check / random reads on the partition (overwritten).
 # Load the patched modules first (README, Build and run). Run as root:
 #   sudo -E bench/ssd.sh | tee ssd.log
-# Environment: XMEM_PART (required, e.g. nvme0n1p3; several, comma-separated, stripe the array), XMEM_QUEUES (8 per
-# SSD, or 16 / SSDs if fewer), PAGES ("4096 8192 16384"), SIZE_MIB (4096,
-# the array), L1_MIB (128) and L2_MIB (512; equal bytes at every page size; keep L1_MIB at >= 8192 slots of the
-# largest page, two per fill/check warp), REPS (3), NVCC (nvcc).
+# Environment: XMEM_PART (required, e.g. nvme0n1p3; several, comma-separated, stripe the array), XMEM_QUEUES
+# (docs/configuration.md), PAGES ("4096 8192 16384"), SIZE_MIB (4096, the array), L1_MIB (128) and L2_MIB (512; equal
+# bytes at every page size; keep L1_MIB at >= 8192 slots of the largest page, two per fill/check warp), REPS (3),
+# NVCC (nvcc).
 set -euo pipefail
 trap 'echo "ssd.sh: failed at line $LINENO" >&2' ERR
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,7 +16,6 @@ pages=${PAGES:-4096 8192 16384} size=$((${SIZE_MIB:-4096} << 20)) reps=${REPS:-3
 l1=$((${L1_MIB:-128} << 20)) l2=$((${L2_MIB:-512} << 20))
 
 parts=${XMEM_PART//,/ } drives=$(wc -w <<< "${XMEM_PART//,/ }")
-export XMEM_QUEUES=${XMEM_QUEUES:-$((drives > 2 ? 16 / drives : 8))}
 [ "$(id -u)" = 0 ] || fail "run as root (sudo -E)"
 for part in $parts; do
     sys=/sys/class/block/$part
@@ -27,7 +26,7 @@ done
 [ -e /dev/xmem ] || fail "/dev/xmem missing: insmod kernel/xmem.ko"
 grep -qw nvidia_p2p_get_pages_fd /proc/kallsyms || fail "nvidia.ko lacks kernel/0002-nvidia-p2p-get-pages-fd.patch"
 rq=$(cat /sys/module/nvme/parameters/reserved_queues 2>/dev/null || echo 0)
-[ "$rq" -ge "$XMEM_QUEUES" ] || fail "nvme reserved_queues=$rq < XMEM_QUEUES=$XMEM_QUEUES (kernel/0001 patch)"
+[ "$rq" -ge "${XMEM_QUEUES:-1}" ] || fail "nvme reserved_queues=$rq: fewer than XMEM_QUEUES (kernel/0001 patch)"
 command -v "$nvcc" > /dev/null || fail "no $nvcc: set NVCC"
 
 echo "# xmem $(git -c safe.directory="$repo" -C "$repo" describe --always --dirty 2>/dev/null || echo '?'), $(date -u +%FT%TZ)"
@@ -40,7 +39,7 @@ for part in $parts; do
          "lba $(cat "$disk/queue/logical_block_size") B, max transfer $(cat "$disk/queue/max_hw_sectors_kb") KiB," \
          "iommu $(cat "/sys/bus/pci/devices/$bdf/iommu_group/type" 2>/dev/null || echo off)"
 done
-echo "# array $((size >> 20)) MiB over $drives SSDs, L1 $((l1 >> 20)) MiB, L2 $((l2 >> 20)) MiB, $XMEM_QUEUES queues each, pages: $pages"
+echo "# array $((size >> 20)) MiB over $drives SSDs, L1 $((l1 >> 20)) MiB, L2 $((l2 >> 20)) MiB, ${XMEM_QUEUES:-default} queues each, pages: $pages"
 
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
