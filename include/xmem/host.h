@@ -76,8 +76,8 @@ public:
         const size_t page = page_bytes(c_);
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
         const uint32_t queues = c_.nd * c_.nq;
-        if (queues > 16)
-            fail("at most 16 queues over all drives (one 64 KiB VRAM page of page-aligned completion queues)");
+        if (!c_.nq || queues > 16)  // none: the device side would divide by zero choosing a queue
+            fail("XMEM_QUEUES: 1 to 16 queues over all drives (one 64 KiB VRAM page of page-aligned completion queues)");
         if (fd_.reset(open("/dev/xmem", O_RDWR)) < 0)
             fail("open /dev/xmem");
         drives_ = std::vector<drive>(c_.nd);
