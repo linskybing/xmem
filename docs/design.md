@@ -25,9 +25,9 @@ flowchart LR
   memory more widely than peer reads of it.
 - `xmem::ahead` splits a miss in two: a warp sends the read of a page it will need, computes, and waits for it later;
   the page is then in L1 for the usual access. Such a read holds no command id past its completion: whoever takes the
-  completion frees the id, and a thread that sends such reads takes completions while it waits to send, so no thread
-  waits for something that only a thread waiting for it would free, and any number of reads may be sent ahead. Between kernels, a stream waits for completions on no SM
-  (`nvme_wait`).
+  completion frees the id, and every thread waiting for a command id takes completions, so no thread waits for
+  something that only a thread waiting for it would free, and any number of reads may be sent ahead. Between kernels,
+  a stream waits for completions on no SM (`nvme_wait`).
 - Several SSDs hold the array striped by page: page p is page p / N of SSD p % N. Each SSD has its own queues and
   its own bus addresses of the cache's memory, and gets its own Flush.
 - The CPU sets up memory and queues, then stays off the request path.

@@ -110,30 +110,42 @@ __device__ inline unsigned timed_out(nvme_queue& q)
     return TIMEOUT;
 }
 
-// First half of a command (nblocks in LBA units, at most 65536): writes its entry and publishes it. Returns its ring
-// position for nvme_take, or NO_POS when it was never sent (the queue timed out before, or did before this entry was
-// published). A kernel may end between the halves, so nothing has to stay on an SM while the SSD works.
-// result: for a command nobody takes (AGILE's rule that an issuer holds no queue resource across its I/O): whoever
-// reaps its completion stores status + 1 there (zero it first; see nvme_result) and frees its id. Its sender may have
-// such commands out already, which others may wait behind, so while it waits here it takes completions itself: then
-// no thread waits for something that only a thread waiting for it would free.
+// The next command's ring position, once its id is free (the id's previous command consumed); NO_POS when the queue
+// timed out before or meanwhile. That command may be one nobody takes (see nvme_submit, result) whose sender computes
+// or waits for this thread, so a thread waiting here takes completions: no thread waits for something that only a
+// thread waiting for it would free. A step of its own so that callers wait before they work out the command's fields:
+// the wait then holds fewer registers (the cache's kernels sit where a few more cost them a block per SM).
 constexpr unsigned long long NO_POS = ~0ull;
-__device__ inline unsigned long long nvme_submit(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
-                                                 uint64_t prp1, uint64_t prp2, unsigned* result = nullptr)
+__device__ inline unsigned long long nvme_claim(nvme_queue& q)
 {
     if (vload(q.dead))
         return NO_POS;
     const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
-    while (vload(q.free[id]) != gen) {  // the id's previous command has been consumed
-        if (result)
-            nvme_try_reap(q);
+    while (vload(q.free[id]) != gen) {
+        nvme_try_reap(q);
         if (now() - t0 > TIMEOUT_NS || vload(q.dead)) {
             timed_out(q);  // its ring entry is never written: nothing after it is published
             return NO_POS;
         }
     }
+    return pos;
+}
+
+// First half of a command (nblocks in LBA units, at most 65536) at pos from nvme_claim: writes its entry and publishes
+// it. Returns pos for nvme_take, or NO_POS when it was never sent (pos is NO_POS, or the queue timed out before this
+// entry was published). A kernel may end between the halves, so nothing has to stay on an SM while the SSD works.
+// result: for a command nobody takes (AGILE's rule that an issuer holds no queue resource across its I/O): whoever
+// reaps its completion stores status + 1 there (zero it first; see nvme_result) and frees its id.
+__device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long long pos, uint32_t nsid, uint8_t op,
+                                                 uint64_t lba, unsigned nblocks, uint64_t prp1, uint64_t prp2,
+                                                 unsigned* result = nullptr)
+{
+    if (pos == NO_POS)
+        return NO_POS;
+    const unsigned id = pos % IDS, gen = pos / IDS;
+    const uint64_t t0 = now();
     if (result)
         *(unsigned* volatile*) &q.result[id] = result;
     *(volatile unsigned*) &q.done[id] = DONE * gen + IN_FLIGHT + (result ? NO_TAKER : 0);
@@ -147,8 +159,6 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, uint32_t nsid, u
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;
-        if (result)  // an earlier entry may wait, unwritten, for the id of a command this thread sent before
-            nvme_try_reap(q);
         if (!vload(q.sq_lock) && atomicCAS(&q.sq_lock, 0, 1) == 0) {  // test, then test-and-set
             nvme_publish(q);
             give_up = (long long) (vload(q.tail) - pos) <= 0 && (vload(q.dead) || now() - t0 > TIMEOUT_NS);
@@ -200,7 +210,7 @@ __device__ inline unsigned nvme_result(nvme_queue& q, const unsigned* result)
 __device__ inline unsigned nvme_io(nvme_queue& q, uint32_t nsid, uint8_t op, uint64_t lba, unsigned nblocks,
                                    uint64_t prp1, uint64_t prp2)
 {
-    const unsigned long long pos = nvme_submit(q, nsid, op, lba, nblocks, prp1, prp2);
+    const unsigned long long pos = nvme_submit(q, nvme_claim(q), nsid, op, lba, nblocks, prp1, prp2);
     return pos == NO_POS ? NOT_SENT : nvme_take(q, pos);
 }
 

@@ -2,8 +2,8 @@
 
 ```sh
 sudo build/tests/pins 64     # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules)
-build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, and a command's two halves
-                             # (submit, take) around a stream-ordered wait
+build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
+                             # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
 build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead and fault handling
                              # against a CPU-played controller
 build/tests/cache_plain      # cache_soft with another cache policy plugged in

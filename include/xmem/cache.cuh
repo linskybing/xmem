@@ -111,9 +111,10 @@ struct sent { nvme_queue* q; unsigned long long pos; };
 __device__ inline sent send(const cache& c, uint8_t op, uint64_t page, uint32_t slot, unsigned* result = nullptr)
 {
     const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
-    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
     nvme_queue& q = queue(c, d);
-    return {&q, nvme_submit(q, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot], result)};
+    const unsigned long long pos = nvme_claim(q);  // first: see nvme_claim
+    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
+    return {&q, nvme_submit(q, pos, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot], result)};
 }
 
 // Waits for a sent command; returns its status (0: done). The first failure stays in c.error (see xmem::error).
