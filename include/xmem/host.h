@@ -83,11 +83,14 @@ public:
         if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
         const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
-        const uint16_t qid0 = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : entries(disk + "/mq") + 1;  // Linux: 1..N
+        const uint64_t qid = getenv("XMEM_QID") ? env("XMEM_QID", 0) : entries(disk + "/mq") + 1;  // Linux: 1..N
+        if (qid == 0 || qid > 0xffff)
+            fail("XMEM_QID out of 1..65535");
+        const uint16_t qid0 = qid;
         c_.lba0 = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
-        if (c_.nq > 16)
-            fail("at most 16 queues (one 64 KiB VRAM page of page-aligned completion queues)");
+        if (c_.nq == 0 || c_.nq > 16)
+            fail("XMEM_QUEUES: 1 to 16 queues (one 64 KiB VRAM page of page-aligned completion queues)");
         if (fd_.reset(open("/dev/xmem", O_RDWR)) < 0)
             fail("open /dev/xmem");
 
@@ -217,7 +220,15 @@ private:
         int reset(int next) { if (fd >= 0 && fd != next) close(fd); return fd = next; }
         operator int() const { return fd; }
     };
-    static uint64_t env(const char* name, uint64_t def) { return getenv(name) ? strtoull(getenv(name), nullptr, 0) : def; }
+    static uint64_t env(const char* name, uint64_t def)
+    {
+        const char* v = getenv(name);
+        char* end = nullptr;
+        const uint64_t x = v ? strtoull(v, &end, 0) : def;
+        if (v && (!*v || *end || *v == '-'))
+            fail(std::string(name) + " is not a number: " + v);
+        return x;
+    }
     static uint64_t num(const std::string& path)
     {
         uint64_t v;
