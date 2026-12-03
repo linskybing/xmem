@@ -277,7 +277,8 @@ bool read_ahead(size_t page_len)
         CK(xmem::counters(d.get(), n) == cudaSuccess);
         e = xmem::error(d.get());
     }
-    printf("read-ahead, %llu at once: wrong words %llu, SSD reads %llu, NVMe error 0x%x\n", (unsigned long long) lanes, *wrong, n[2], e);
+    printf("read-ahead, %llu at once: wrong words %llu, SSD reads %llu, NVMe error 0x%x\n", (unsigned long long) lanes,
+           *wrong, n[2], e);
     ok = ok && !*wrong && !e && n[2] == lanes;
     cudaFree(wrong);
     close(wide);

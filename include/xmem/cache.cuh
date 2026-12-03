@@ -217,11 +217,10 @@ __device__ inline bool give_up(const cache& c, uint64_t& t0)
 // A free L2 slot for page q, by clock: the policy says which pages the hand passes (l2_spare), how it ages the freq of
 // each page it passes (aged) and whether a clean q (admit) enters at all, given the first page the hand meets; if
 // not, returns CLAIMED. A dirty page whose write fails stays in its slot, dirty, and the hand moves on; once the
-// cache has an error, dirty pages are passed over
-// (their writes would fail too) for two turns of this warp's hand and only then dropped unwritten, a loss c.error
-// already reports. One whose write timed out is dropped at once and its slot is never used again (kept in place with a
-// reference, it could never be locked, and a reader promoting it would wait forever). When none is left, CLAIMED (see
-// give_up).
+// cache has an error, dirty pages are passed over (their writes would fail too) for two turns of this warp's hand and
+// only then dropped unwritten, a loss c.error already reports. One whose write timed out is dropped at once and its
+// slot is never used again (kept in place with a reference, it could never be locked, and a reader promoting it would
+// wait forever). When none is left, CLAIMED (see give_up).
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     uint64_t t0 = 0;
@@ -878,9 +877,11 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
     c.pages = pages;
     void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
-                      (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner, (void**) &c.l2_dirty,
+                      (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner,
+                      (void**) &c.l2_dirty,
                       (void**) &c.l2_hits, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n1 * 4ull, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
+    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n1 * 4ull,
+                            c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
