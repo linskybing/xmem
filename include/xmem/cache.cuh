@@ -668,7 +668,7 @@ private:
 
     const cache& c_;
     uint64_t page_ = NONE;
-    const uint8_t* data_ = nullptr;  // the page, in L1 or L2
+    uint8_t* data_ = nullptr;  // the page, in L1 or L2
 };
 
 // A warp's read-ahead (AGILE's asynchronous read): start() sends the SSD reads of the lanes' pages and returns, the
