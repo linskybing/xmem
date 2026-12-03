@@ -3,8 +3,8 @@
 // written (words, and whole pages through cursor::fill), read again (also in runs through xmem::cursor and whole
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
-// reach the file and clean ones are not written. Then two files as two drives (see striped), and I/O errors and
-// controller faults, on a file of their own (see faults).
+// reach the file and clean ones are not written. Then two files as two drives (see striped), read-ahead (see
+// read_ahead), and I/O errors and controller faults, on a file of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -101,6 +101,23 @@ __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writer
     }
 }
 
+// Warps scan equal runs of the pages through a cursor, sending the read of the next page (xmem::ahead) before they
+// check the one they hold.
+__global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong)
+{
+    const uint64_t run = pages / (gridDim.x * blockDim.x / 32), first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * run;
+    xmem::cursor cur(c);
+    xmem::ahead next(c);
+    for (uint64_t p = first; p < first + run; p++) {
+        const uint64_t* d = cur.page<uint64_t>(p * words(c));
+        next.start<uint64_t>((p + 1) * words(c));
+        for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
+            if (d[w] != word(p, w))
+                atomicAdd(wrong, 1ull);
+        next.finish();
+    }
+}
+
 // Warps overwrite pages writers .. 2 * writers - 1 whole through cursor::fill (not read from the SSD first).
 __global__ void fills(xmem::cache c, unsigned writers)
 {
@@ -185,6 +202,47 @@ __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long lon
             atomicAdd(wrong, 1);
 }
 
+// A temporary file of pages pages, word w of page p holding word(p, w); unlinked.
+int patterned(uint64_t pages, size_t page_len)
+{
+    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-cache-XXXXXX";
+    const int fd = mkstemp(path.data());
+    CK(fd >= 0);
+    unlink(path.c_str());
+    std::vector<uint64_t> page(page_len / 8);
+    for (uint64_t p = 0; p < pages; p++) {
+        for (unsigned w = 0; w < page.size(); w++)
+            page[w] = word(p, w);
+        CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+    }
+    return fd;
+}
+
+// Read-ahead with 256 L1 slots and no L2 over 1024 pages, each scanned once by one of 64 warps: true if every word
+// read right and the warps found most pages in L1 when they reached them (without read-ahead, none).
+bool read_ahead(size_t page_len)
+{
+    const uint64_t pages = 1024;
+    const int fd = patterned(pages, page_len);
+    unsigned long long *wrong, n[4];
+    CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
+    *wrong = 0;
+    unsigned e;
+    {
+        soft_device d(fd, page_len, 256, 0, pages);
+        const xmem::cache& c = d.get();
+        scans<<<16, 128>>>(c, pages, wrong);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        CK(xmem::counters(c, n) == cudaSuccess);
+        e = xmem::error(c);
+    }
+    printf("read-ahead: wrong words %llu, L1 hits %llu, SSD reads %llu, NVMe error 0x%x\n", *wrong, n[0], n[2], e);
+    const bool ok = !*wrong && !e && n[0] >= pages / 2 && n[2] >= pages;
+    cudaFree(wrong);
+    close(fd);
+    return ok;
+}
+
 // Warm start over a file of 4 * n2 pages, dirty then clean: true if every read was right, no SSD read served pages the
 // cache held, the dirty pages reached the file and the clean ones were not written.
 bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
@@ -255,16 +313,8 @@ size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool f
 bool faults(size_t page_len)
 {
     const uint64_t pages = 4096;
-    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-faults-XXXXXX";
-    const int fd = mkstemp(path.data());
-    CK(fd >= 0);
-    unlink(path.c_str());
+    const int fd = patterned(pages, page_len);
     std::vector<uint64_t> page(page_len / 8);
-    for (uint64_t p = 0; p < pages; p++) {
-        for (unsigned w = 0; w < page.size(); w++)
-            page[w] = word(p, w);
-        CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
-    }
     unsigned long long* wrong;
     CK(cudaMallocManaged(&wrong, 16) == cudaSuccess);
     auto seconds = [](auto t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -515,16 +565,8 @@ int main(int argc, char** argv)
     const uint64_t pages = argc > 3 ? atoll(argv[3]) : 8192;
     const unsigned threads = argc > 4 ? atoi(argv[4]) : 4096, nreads = argc > 5 ? atoi(argv[5]) : 64,
                    writers = std::min<uint64_t>(pages / 2, 2 * (n1 + n2));  // fills take the next as many
-    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-cache-XXXXXX";
-    const int fd = mkstemp(path.data());
-    CK(fd >= 0);
-    unlink(path.c_str());
+    const int fd = patterned(pages, page_len);
     std::vector<uint64_t> page(page_len / 8);
-    for (uint64_t p = 0; p < pages; p++) {
-        for (unsigned w = 0; w < page.size(); w++)
-            page[w] = word(p, w);
-        CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
-    }
 
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
     soft_device d(fd, page_len, n1, n2, pages);
@@ -560,7 +602,7 @@ int main(int argc, char** argv)
     printf("wrong reads before/after writes %llu/%llu, wrong words in the file %zu, NVMe error 0x%x\n", wrong[0],
            wrong[1], file_wrong, err);
     const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
-                    (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && faults(page_len);
+                    (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && read_ahead(page_len) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }

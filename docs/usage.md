@@ -9,6 +9,8 @@ xmem::read<T>(c, i);  xmem::write<T>(c, i, v);  // one element
 xmem::access<T>(c, i, v, store);   // lanes that read and lanes that write, in one call; separate calls copy pages with fewer lanes
 xmem::cursor cur;      // keeps each lane's page across accesses; page(i) returns the whole page for the caller's own loads,
                        // try_page(i) only if it is in L1
+xmem::ahead next(c);   // read-ahead: next.start<T>(i) sends the SSD read of i's page and returns; next.finish() waits
+                       // for it; in between the warp computes, using only pages its cursor holds
 xmem::flush(c, stream);  // writes every dirty page, then sends an NVMe Flush
 xmem::error(c);          // the first failed command's status, 0 if none
 ```

@@ -19,5 +19,7 @@
 - Bus addresses go through the DMA API, but only systems without an IOMMU have been tested.
 - A controller reset deletes the GPU's queues.
 - With fewer L1 slots than warps using the cache, warps wait for slots.
+- A read sent ahead keeps its slot, and any warp that needs its page waits, until the sender's `finish()`; a sender
+  that uses the cache before then (other than pages its cursor holds) can wait on itself forever.
 - The page table takes 9 bytes of VRAM per page.
 - The GPU program builds NVMe commands itself, so it must be trusted.

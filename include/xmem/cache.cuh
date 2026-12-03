@@ -86,20 +86,6 @@ __device__ inline nvme_queue& queue(const cache& c, uint32_t d)
 
 __host__ __device__ inline size_t page_bytes(const cache& c) { return size_t(1) << c.shift; }
 
-// One NVMe command between page and slot (L1 slot i: i; L2 slot j: n1 + j), on the page's drive; returns its status
-// (0: done). The first failure stays in c.error (see xmem::error).
-__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
-{
-    const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
-    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
-    const unsigned s = page < c.pages ? nvme_io(queue(c, d), c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas,
-                                                bus[slot], bus[slots + slot])
-                                      : OUT_OF_RANGE;
-    if (s)
-        atomicCAS(c.error, 0, s);
-    return s;
-}
-
 constexpr unsigned long long REF = 1ull << 32, LOC = 0xffffffffull;
 
 // False for a page past the array (where[] ends there), with OUT_OF_RANGE in c.error.
@@ -109,6 +95,33 @@ __device__ inline bool in_range(const cache& c, uint64_t p)
         return true;
     atomicCAS(c.error, 0, OUT_OF_RANGE);
     return false;
+}
+
+// A command sent for a page: its queue and ring position (see nvme_submit).
+struct sent { nvme_queue* q; unsigned long long pos; };
+
+// Sends one NVMe command between page (in range) and slot (L1 slot i: i; L2 slot j: n1 + j), on the page's drive.
+__device__ inline sent send(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
+{
+    const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
+    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
+    nvme_queue& q = queue(c, d);
+    return {&q, nvme_submit(q, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot])};
+}
+
+// Waits for a sent command; returns its status (0: done). The first failure stays in c.error (see xmem::error).
+__device__ inline unsigned taken(const cache& c, sent x)
+{
+    const unsigned s = x.pos == NO_POS ? NOT_SENT : nvme_take(*x.q, x.pos);
+    if (s)
+        atomicCAS(c.error, 0, s);
+    return s;
+}
+
+// One NVMe command between page and slot, waited for in place; returns its status.
+__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
+{
+    return in_range(c, page) ? taken(c, send(c, op, page, slot)) : OUT_OF_RANGE;
 }
 
 // n references on page p, wherever it is; returns its location. A page with references is not moved, so its
@@ -313,6 +326,19 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
     return CLAIMED;
 }
 
+// The SSD read of page p into claimed slot i ended with status s: the page goes in L1 with n references.
+__device__ inline void filled(const cache& c, uint64_t p, uint32_t i, unsigned s, unsigned n)
+{
+    for (int r = 0; s && s < NOT_SENT && r < 2; r++)  // an error the SSD answered may pass on a retry
+        s = io(c, NVME_READ, p, i);
+    seen(c, p);
+    if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
+        c.l1_dirty[i] = BAD;
+    // without a host tier a page read once goes first (fewer SSD reads); after a timeout the SSD may
+    // still write slot i, so one more reference keeps it from being given to another page
+    install(c, i, p, n + (s == TIMEOUT), c.n2);
+}
+
 enum { BUSY_NOW, IN_L1, CLAIMED_FOR_READ, NO_SLOT };
 
 // One step of a warp's misses, for the page of head lane h (all lanes in mask call it): IN_L1 = the page is
@@ -476,16 +502,9 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             unsigned s = 0;
             if (use != OVERWRITE) {
                 s = io(c, NVME_READ, p, i);
-                for (int r = 0; s && s < NOT_SENT && r < 2; r++)  // an error the SSD answered may pass on a retry
-                    s = io(c, NVME_READ, p, i);
                 count(c, SSD_READS);
             }
-            seen(c, p);
-            if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
-                c.l1_dirty[i] = BAD;
-            // without a host tier a page read once goes first (fewer SSD reads); after a timeout the SSD may
-            // still write slot i, so one more reference keeps it from being given to another page
-            install(c, i, p, refs + (s == TIMEOUT), c.n2);
+            filled(c, p, i, s, refs);
         }
         const uint32_t s = __shfl_sync(mask, i, head);
         if (reads >> head & 1)
@@ -644,6 +663,52 @@ private:
     const cache& c_;
     uint64_t page_ = NONE;
     const uint8_t* data_ = nullptr;  // the page, in L1 or L2
+};
+
+// A warp's read-ahead (AGILE's asynchronous read): start() sends the SSD reads of the lanes' pages and returns, the
+// lanes compute meanwhile, and finish() (also the destructor) takes the completions and leaves the pages in L1, unheld,
+// to be read as usual. A hint: nothing is sent for a page that is cached, being moved, past the array, or when no slot
+// is free. Until finish() the pages' slots stay claimed and a warp that needs one of the pages waits for this one, so
+// between start() and finish() the warp must not use the cache, except pages its cursor holds.
+class ahead {
+public:
+    __device__ explicit ahead(const cache& c) : c_(c) {}
+    __device__ ~ahead() { finish(); }
+
+    // The page of element idx, chosen per lane; any subset of a warp may call.
+    template <class T> __device__ void start(uint64_t idx)
+    {
+        finish();
+        const uint64_t p = idx * sizeof(T) >> c_.shift;
+        const unsigned mask = __activemask(), lane = lane_id(), head = __ffs(__match_any_sync(mask, p)) - 1;
+        const bool on_ssd = lane == head && p < c_.pages && (uint32_t) vload(c_.where[p]) == SSD;
+        for (unsigned t = __ballot_sync(mask, on_ssd); t; t &= t - 1) {
+            const unsigned h = __ffs(t) - 1;
+            uint32_t i = CLAIMED;
+            const unsigned r = claim(c_, p, mask, h, i, 1, false);
+            if (lane == h && r == IN_L1)  // cached meanwhile: claim took a reference
+                unref(c_, p);
+            if (lane == h && r == CLAIMED_FOR_READ)
+                page_ = p, slot_ = i, sent_ = send(c_, NVME_READ, p, i);
+        }
+    }
+
+    __device__ void finish()
+    {
+        if (page_ == NONE)
+            return;
+        const unsigned s = taken(c_, sent_);
+        count(c_, SSD_READS);
+        filled(c_, page_, slot_, s, 0);
+        page_ = NONE;
+    }
+
+private:
+    static constexpr uint64_t NONE = ~0ull;
+    const cache& c_;
+    uint64_t page_ = NONE;  // the page this lane sent a read for
+    uint32_t slot_ = 0;
+    sent sent_{};
 };
 
 // Dirty L1 pages move to L2; without a host tier they are written to the SSD and stay in L1, clean (dirty if the
