@@ -65,8 +65,10 @@ __device__ inline void nvme_reap(nvme_queue& q)
             *(volatile unsigned*) &q.status[id] = dw3 >> 17;
         __threadfence();
         *(volatile unsigned*) &q.done[id] = (d | IN_FLIGHT | NO_TAKER) + 1;
-        if (d & NO_TAKER)  // the id is free at once: its sender takes nothing
+        if (d & NO_TAKER) {  // the id is free at once: its sender takes nothing
+            __threadfence();  // the mark above lands before the next command's
             atomicAdd(&q.free[id], 1u);
+        }
     }
     if (n) {
         *(volatile unsigned*) &q.cq_head = h;
