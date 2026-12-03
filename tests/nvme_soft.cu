@@ -1,6 +1,7 @@
 // xmem::nvme_io against the soft controller: many GPU threads on few queues (so ids, ring
 // positions and phases wrap many times) read random 1- and 2-block extents of a patterned file
-// into VRAM (PRP1, PRP1+PRP2), and write then read back private blocks.
+// into VRAM (PRP1, PRP1+PRP2), and write then read back private blocks. Then the two halves of a command apart: one
+// kernel submits reads and ends, the stream waits for their completions on no SM (xmem::nvme_wait), another takes them.
 // Usage: nvme_soft [THREADS=4096 REQS=64 QUEUES=4]   (file in $TMPDIR, default /tmp)
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <string>
 
 #include "softnvme.h"
+#include "xmem/host.h"
 
 #define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
@@ -45,6 +47,25 @@ __global__ void io(xmem::nvme_queue* qs, unsigned nq, unsigned threads, unsigned
     if (xmem::nvme_io(q, 1, xmem::NVME_WRITE, own, 1, bus, 0) ||
         xmem::nvme_io(q, 1, xmem::NVME_READ, own, 1, bus + BLK, 0) ||
         v(b[WORDS]) != word(own, 0) || v(b[2 * WORDS - 1]) != word(own, WORDS - 1))
+        atomicAdd(err, 1ull);
+}
+
+// Threads t < n submit a read of block t on queue q and end without waiting.
+__global__ void submits(xmem::nvme_queue* q, unsigned n, unsigned long long* pos)
+{
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n)
+        pos[t] = xmem::nvme_submit(*q, 1, xmem::NVME_READ, t, 1, BUS + (uint64_t) t * 2 * BLK, 0);
+}
+
+// Threads t < n take the command submits left at pos[t] and check its block.
+__global__ void takes(xmem::nvme_queue* q, unsigned n, const unsigned long long* pos, const uint64_t* buf, unsigned long long* err)
+{
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n)
+        return;
+    const uint64_t* b = buf + (size_t) t * 2 * WORDS;
+    if (pos[t] == xmem::NO_POS || xmem::nvme_take(*q, pos[t]) || v(b[0]) != word(t, 0) || v(b[WORDS - 1]) != word(t, WORDS - 1))
         atomicAdd(err, 1ull);
 }
 
@@ -91,6 +112,16 @@ int main(int argc, char** argv)
     cudaEventElapsedTime(&ms, t0, t1);
     printf("%u threads, %u queues: %llu commands, %llu wrong, %.0f ms (soft controller)\n", threads, nq, cmds, h_err, ms);
     CK(cmds == (unsigned long long) threads * (reqs + 2));
-    printf("%s\n", h_err ? "NVME QUEUES FAILED" : "NVME QUEUES OK");
-    return h_err != 0;
+
+    const unsigned n = std::min(threads, 32u);  // fewer than a queue's ids: all in flight at once
+    unsigned long long *pos, h_split = 0;
+    CK(cudaMalloc(&pos, n * sizeof(*pos)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess);
+    submits<<<1, 32, 0, s>>>(dq, n, pos);
+    CK(xmem::nvme_wait(s, (CUdeviceptr) hq[0].cq, hq[0].ticket, n) == CUDA_SUCCESS);  // queue 0 completed its ticket so far
+    takes<<<1, 32, 0, s>>>(dq, n, pos, buf, err);
+    CK(cudaStreamSynchronize(s) == cudaSuccess);
+    CK(cudaMemcpy(&h_split, err, sizeof(h_split), cudaMemcpyDeviceToHost) == cudaSuccess);
+    printf("submit, stream wait, take: %u commands, %llu wrong\n", n, h_split);
+    printf("%s\n", h_err || h_split ? "NVME QUEUES FAILED" : "NVME QUEUES OK");
+    return h_err || h_split;
 }
