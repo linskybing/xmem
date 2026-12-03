@@ -45,8 +45,9 @@ Validation on hardware, in order; each step must end as shown:
 # 1. A GPU, no SSD.
 build/tests/nvme_soft                                   # submit, stream wait, take: 32 commands, 0 wrong / NVME QUEUES OK
 for p in 4096 8192 16384 65536; do XMEM_PAGE=$p build/tests/cache_soft; done
-                                                        # striped over 2 drives: wrong reads 0, wrong words in the files 0, NVMe error 0x0
+                                                        # striped over 3 drives: wrong reads 0, wrong words in the files 0, flushes 1 1 1, NVMe error 0x0
                                                         # read-ahead: wrong words 0, L1 hits (at least 512), SSD reads (at least 1024), NVMe error 0x0
+                                                        # read-ahead, 2048 at once: wrong words 0, SSD reads 2048, NVMe error 0x0
                                                         # CACHE OK
 build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000   # stress: column 16 (wrong) 0, column 17 (error) 0x0
 XMEM_EMU=1 build/tests/store 65536 4096                 # STORE OK

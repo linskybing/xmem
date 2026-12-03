@@ -239,7 +239,7 @@ private:
         const uint64_t reserve = VRAM_RESERVE, state = pages_ * 9 + l2_ * 6;
         if (free < reserve + state + 64 * page_)
             fail("not enough free VRAM for L1");
-        return std::min(pages_, (free - reserve - state) / (page_ + 10));  // 10 B of state per L1 slot
+        return std::min(pages_, (free - reserve - state) / (page_ + 14));  // 14 B of state per L1 slot
     }
 
     void close_parts()

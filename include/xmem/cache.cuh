@@ -48,6 +48,7 @@ struct cache {                 // passed by value to kernels
     uint32_t* l1_shadow;       // per slot: L2 slot + 1 still holding the page's copy (it came from there), 0 none
     uint8_t* l1_used;          // second chance for the clock
     uint8_t* l1_dirty;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
+    unsigned* l1_ahead;        // per slot: status + 1 of the read sent ahead into it, 0 until its completion is reaped
     uint32_t* l2_owner;
     uint8_t* l2_dirty;
     uint8_t* l2_hits;          // in-place accesses since the page came to this slot, | L2_REF
@@ -101,18 +102,19 @@ __device__ inline bool in_range(const cache& c, uint64_t p)
 struct sent { nvme_queue* q; unsigned long long pos; };
 
 // Sends one NVMe command between page (in range) and slot (L1 slot i: i; L2 slot j: n1 + j), on the page's drive.
-__device__ inline sent send(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
+// result: see nvme_submit.
+__device__ inline sent send(const cache& c, uint8_t op, uint64_t page, uint32_t slot, unsigned* result = nullptr)
 {
     const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
     const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
     nvme_queue& q = queue(c, d);
-    return {&q, nvme_submit(q, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot])};
+    return {&q, nvme_submit(q, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot], result)};
 }
 
 // Waits for a sent command; returns its status (0: done). The first failure stays in c.error (see xmem::error).
-__device__ inline unsigned taken(const cache& c, sent x)
+__device__ inline unsigned taken(const cache& c, sent x, const unsigned* result = nullptr)
 {
-    const unsigned s = x.pos == NO_POS ? NOT_SENT : nvme_take(*x.q, x.pos);
+    const unsigned s = x.pos == NO_POS ? NOT_SENT : result ? nvme_result(*x.q, result) : nvme_take(*x.q, x.pos);
     if (s)
         atomicCAS(c.error, 0, s);
     return s;
@@ -566,6 +568,8 @@ class cursor {
 public:
     __device__ explicit cursor(const cache& c) : c_(c) {}
     __device__ ~cursor() { release(); }
+    cursor(const cursor&) = delete;  // a copy would give the page's references back twice
+    cursor& operator=(const cursor&) = delete;
     template <class T> __device__ T read(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
@@ -666,14 +670,17 @@ private:
 };
 
 // A warp's read-ahead (AGILE's asynchronous read): start() sends the SSD reads of the lanes' pages and returns, the
-// lanes compute meanwhile, and finish() (also the destructor) takes the completions and leaves the pages in L1, unheld,
+// lanes compute meanwhile, and finish() (also the destructor) waits for the reads and leaves the pages in L1, unheld,
 // to be read as usual. A hint: nothing is sent for a page that is cached, being moved, past the array, or when no slot
-// is free. Until finish() the pages' slots stay claimed and a warp that needs one of the pages waits for this one, so
-// between start() and finish() the warp must not use the cache, except pages its cursor holds.
+// is free. The reads hold no command id or queue entry past their completion (whoever reaps it frees them), so any
+// number may be outstanding. Until finish() the pages' slots stay claimed and a warp that needs one of the pages waits
+// for this one, so between start() and finish() the warp must not use the cache, except pages its cursor holds.
 class ahead {
 public:
     __device__ explicit ahead(const cache& c) : c_(c) {}
     __device__ ~ahead() { finish(); }
+    ahead(const ahead&) = delete;  // a copy would put the page in L1 twice
+    ahead& operator=(const ahead&) = delete;
 
     // The page of element idx, chosen per lane; any subset of a warp may call.
     template <class T> __device__ void start(uint64_t idx)
@@ -688,8 +695,10 @@ public:
             const unsigned r = claim(c_, p, mask, h, i, 1, false);
             if (lane == h && r == IN_L1)  // cached meanwhile: claim took a reference
                 unref(c_, p);
-            if (lane == h && r == CLAIMED_FOR_READ)
-                page_ = p, slot_ = i, sent_ = send(c_, NVME_READ, p, i);
+            if (lane == h && r == CLAIMED_FOR_READ) {
+                c_.l1_ahead[i] = 0;
+                page_ = p, slot_ = i, sent_ = send(c_, NVME_READ, p, i, &c_.l1_ahead[i]);
+            }
         }
     }
 
@@ -697,7 +706,7 @@ public:
     {
         if (page_ == NONE)
             return;
-        const unsigned s = taken(c_, sent_);
+        const unsigned s = taken(c_, sent_, &c_.l1_ahead[slot_]);
         count(c_, SSD_READS);
         filled(c_, page_, slot_, s, 0);
         page_ = NONE;
@@ -867,16 +876,16 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
     c.pages = pages;
     void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
-                      (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l2_owner, (void**) &c.l2_dirty,
+                      (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner, (void**) &c.l2_dirty,
                       (void**) &c.l2_hits, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
+    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n1 * 4ull, c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
     uint8_t* m;
     if (cudaError_t e = cudaMalloc(&m, total))
         return e;
-    for (int k = 0; k < 12; k++) {
+    for (int k = 0; k < 13; k++) {
         *field[k] = m;
         m += (bytes[k] + 15) / 16 * 16;
     }
