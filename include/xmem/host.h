@@ -84,10 +84,10 @@ public:
         if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
         const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;  // addresses are mapped for the controller
-        const uint64_t qid = getenv("XMEM_QID") ? env("XMEM_QID", 0) : entries(disk + "/mq") + 1;  // Linux: 1..N
-        if (qid == 0 || qid > 0xffff)
+        const uint64_t first = getenv("XMEM_QID") ? env("XMEM_QID", 0) : entries(disk + "/mq") + 1;  // Linux: 1..N
+        if (first == 0 || first > 0xffff)
             fail("XMEM_QID out of 1..65535");
-        const uint16_t qid0 = qid;
+        const uint16_t qid0 = first;
         c_.lba0 = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid = num(disk + "/nsid");
         c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
         if (c_.nq == 0 || c_.nq > 16)
@@ -142,11 +142,11 @@ public:
 
         // Host RAM: one submission queue page per queue, then L2 (unless the caller gave it), then the PRP lists.
         auto pin_host = [&](uint8_t* p, size_t len) {
-            std::vector<uint64_t> bus(len / MPS);
-            xmem_host hp{(uint64_t) p, len, (uint64_t) bus.data(), dma_dev, 0};
+            std::vector<uint64_t> addrs(len / MPS);
+            xmem_host hp{(uint64_t) p, len, (uint64_t) addrs.data(), dma_dev, 0};
             if (ioctl(fd_, XMEM_HOST, &hp))
                 fail("pin host RAM");
-            return bus;
+            return addrs;
         };
         uint8_t *host, *host_dev;
         const size_t l2_len = pieces(c_, n2) * MPS, l2_at = (size_t) c_.nq * MPS, lists_at = l2_at + (l2 ? 0 : l2_len),
