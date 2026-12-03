@@ -700,17 +700,20 @@ public:
                 c_.l1_ahead[i] = 0;
                 page_ = p, slot_ = i, sent_ = send(c_, NVME_READ, p, i, &c_.l1_ahead[i]);
             }
+            __syncwarp(mask);  // the sender waited alone: left apart, the lanes would compute one group after another
         }
     }
 
     __device__ void finish()
     {
-        if (page_ == NONE)
-            return;
-        const unsigned s = taken(c_, sent_, &c_.l1_ahead[slot_]);
-        count(c_, SSD_READS);
-        filled(c_, page_, slot_, s, 0);
-        page_ = NONE;
+        const unsigned mask = __activemask();
+        if (page_ != NONE) {
+            const unsigned s = taken(c_, sent_, &c_.l1_ahead[slot_]);
+            count(c_, SSD_READS);
+            filled(c_, page_, slot_, s, 0);
+            page_ = NONE;
+        }
+        __syncwarp(mask);  // each lane waited for its own read: as in start
     }
 
 private:

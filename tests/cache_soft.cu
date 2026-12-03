@@ -119,16 +119,21 @@ __global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong)
     }
 }
 
-// Every lane sends the read of its own page ahead, computes, and reads the page.
-__global__ void bursts(xmem::cache c, unsigned long long* wrong)
+// Every lane sends the read of its own page ahead, computes, and reads the page; apart: lanes that were not running
+// together with their whole warp after sending or after waiting (they would compute one group after another).
+__global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long long* apart)
 {
     const uint64_t p = blockIdx.x * blockDim.x + threadIdx.x;
     xmem::ahead next(c);
     next.start<uint64_t>(p * words(c));
+    bool together = __activemask() == ~0u;
     uint64_t x = p + 1;
     for (unsigned k = 0; k < 4096; k++)
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
     next.finish();
+    together = together && __activemask() == ~0u;
+    if (!together)
+        atomicAdd(apart, 1ull);
     if (xmem::read<uint64_t>(c, p * words(c) + 1) != word(p, 1) || !x)
         atomicAdd(wrong, 1ull);
 }
@@ -248,14 +253,15 @@ int patterned(uint64_t pages, size_t page_len)
 
 // Read-ahead with 256 L1 slots and no L2 over 1024 pages, each scanned once by one of 64 warps: true if every word
 // read right and the warps found most pages in L1 when they reached them (without read-ahead, none); then 2048 lanes
-// each send a read ahead before any is waited for, on 4 queues of 63 command ids: true if all came and none timed out.
+// each send a read ahead before any is waited for, on 4 queues of 63 command ids: true if all came, none timed out
+// and every warp went on with its lanes together.
 bool read_ahead(size_t page_len)
 {
     const uint64_t pages = 1024;
     const int fd = patterned(pages, page_len);
     unsigned long long *wrong, n[4];
-    CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
-    *wrong = 0;
+    CK(cudaMallocManaged(&wrong, 16) == cudaSuccess);
+    wrong[0] = wrong[1] = 0;
     unsigned e;
     {
         soft_device d(fd, page_len, 256, 0, pages);
@@ -272,14 +278,14 @@ bool read_ahead(size_t page_len)
     const int wide = patterned(lanes, page_len);
     {
         soft_device d(wide, page_len, 2 * lanes, 0, lanes);
-        bursts<<<lanes / 128, 128>>>(d.get(), wrong);
+        bursts<<<lanes / 128, 128>>>(d.get(), wrong, wrong + 1);
         CK(cudaDeviceSynchronize() == cudaSuccess);
         CK(xmem::counters(d.get(), n) == cudaSuccess);
         e = xmem::error(d.get());
     }
-    printf("read-ahead, %llu at once: wrong words %llu, SSD reads %llu, NVMe error 0x%x\n", (unsigned long long) lanes,
-           *wrong, n[2], e);
-    ok = ok && !*wrong && !e && n[2] == lanes;
+    printf("read-ahead, %llu at once: wrong words %llu, lanes left apart %llu, SSD reads %llu, NVMe error 0x%x\n",
+           (unsigned long long) lanes, wrong[0], wrong[1], n[2], e);
+    ok = ok && !wrong[0] && !wrong[1] && !e && n[2] == lanes;
     cudaFree(wrong);
     close(wide);
     return ok;
