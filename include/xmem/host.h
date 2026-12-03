@@ -44,15 +44,6 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
                                one ? CU_STREAM_WAIT_VALUE_AND : CU_STREAM_WAIT_VALUE_NOR);
 }
 
-// Item d of the comma-separated list in environment variable name; empty when unset or shorter.
-inline std::string env_item(const char* name, size_t d)
-{
-    const char* s = getenv(name);
-    for (; s && d; d--)
-        s = strchr(s, ',') ? strchr(s, ',') + 1 : nullptr;
-    return s ? std::string(s, strcspn(s, ",")) : "";
-}
-
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
@@ -67,22 +58,17 @@ public:
     // adopt_l2), used instead of new memory.
     device(uint32_t n1, uint32_t n2, uint64_t pages, uint8_t* l2 = nullptr)
     {
-        while (!env_item("XMEM_PART", c_.nd).empty())
-            c_.nd++;
-        if (!c_.nd || c_.nd > DRIVES)
-            fail("set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3, or to at most " +
-                 std::to_string(DRIVES) + " partitions on different SSDs, comma-separated, to stripe it over them");
+        const std::vector<std::string> part = parts();
+        c_.nd = part.size();
         c_.shift = page_shift();
         const size_t page = page_bytes(c_);
-        c_.nq = env("XMEM_QUEUES", 8), c_.n1 = n1, c_.n2 = n2;
+        c_.nq = queues_per_drive(c_.nd), c_.n1 = n1, c_.n2 = n2;
         const uint32_t queues = c_.nd * c_.nq;
-        if (!c_.nq || queues > 16)  // none: the device side would divide by zero choosing a queue
-            fail("XMEM_QUEUES: 1 to 16 queues over all drives (one 64 KiB VRAM page of page-aligned completion queues)");
         if (fd_.reset(open("/dev/xmem", O_RDWR)) < 0)
             fail("open /dev/xmem");
         drives_ = std::vector<drive>(c_.nd);
         for (uint32_t d = 0; d < c_.nd; d++)
-            find(d, pages);
+            find(d, part[d], pages);
 
         // VRAM: 64 KiB of completion queues, then L1; pinned through BAR1, once for each drive that will DMA there.
         CUdevice cudev = 0;
@@ -214,12 +200,13 @@ private:
         uint16_t qid0 = 0;        // first queue ID above Linux's own
     };
 
-    // Drive d, named by item d of XMEM_PART: checked against the array, opened (refused while mounted), its place and
+    // Drive d on partition part: checked against the array, opened (refused while mounted), its place and
     // namespace put in c_, its controller found and its doorbells mapped into the GPU.
-    void find(uint32_t d, uint64_t pages)
+    void find(uint32_t d, const std::string& part, uint64_t pages)
     {
         drive& dr = drives_[d];
-        const std::string part = env_item("XMEM_PART", d), sys = "/sys/class/block/" + part;
+        const std::vector<std::string> nvme = env_list("XMEM_NVME"), qids = env_list("XMEM_QID");
+        const std::string sys = "/sys/class/block/" + part;
         const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
         const std::string disk = whole ? sys : sys + "/..";
         const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
@@ -236,7 +223,7 @@ private:
             fail("open /dev/" + part + " (O_EXCL): " + strerror(errno));
         char pci[PATH_MAX];
         const std::string found = realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "",
-                          given = env_item("XMEM_NVME", d), bdf = given.empty() ? found : given;
+                          given = d < nvme.size() ? nvme[d] : "", bdf = given.empty() ? found : given;
         if (!found.empty() && bdf != found)  // never send the partition's LBAs to another controller
             fail("XMEM_NVME " + bdf + " is not the controller of " + part + " (" + found + ")");
         unsigned dom, bus, dev, fn;
@@ -246,7 +233,7 @@ private:
         for (uint32_t o = 0; o < d; o++)
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");
-        const std::string qid = env_item("XMEM_QID", d);
+        const std::string qid = d < qids.size() ? qids[d] : "";
         dr.qid0 = qid.empty() ? entries(disk + "/mq") + 1 : atoi(qid.c_str());  // Linux: 1..N
         c_.lba0[d] = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid[d] = num(disk + "/nsid");
 
@@ -268,7 +255,6 @@ private:
         ck(cudaHostGetDevicePointer(&dr.bar_dev, dr.bar, 0), "BAR0 device pointer");
     }
 
-    static uint64_t env(const char* name, uint64_t def) { return getenv(name) ? strtoull(getenv(name), nullptr, 0) : def; }
     static uint64_t num(const std::string& path)
     {
         uint64_t v;

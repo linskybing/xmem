@@ -67,8 +67,8 @@ int main(int argc, char** argv)
         std::unique_ptr<soft_device> sw;
         if (soft) {
             std::vector<int> fds;
-            for (size_t d = 0; !xmem::env_item("XMEM_PART", d).empty(); d++) {
-                const std::string dev = "/dev/" + xmem::env_item("XMEM_PART", d);
+            for (const std::string& part : xmem::parts()) {
+                const std::string dev = "/dev/" + part;
                 fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
                 if (fds.back() < 0)
                     throw std::runtime_error("xmem: " + dev + ": " + strerror(errno));

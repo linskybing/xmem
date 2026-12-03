@@ -207,7 +207,7 @@ public:
         const size_t page = xmem::page_bytes(c_);
         c_.nd = fds.size(), c_.n1 = n1, c_.n2 = n2, c_.lbas = page / blk, c_.nq = 4;
         if (!c_.lbas || !c_.nd || c_.nd > xmem::DRIVES)
-            throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block, or no or too many drives");
+            throw std::runtime_error("soft_device: XMEM_PAGE is smaller than a block, or not 1 to 8 drives");
         std::fill_n(c_.nsid, c_.nd, 1);
         lists_.resize(xmem::prp_list_bytes(c_) / 8);
         const size_t p1 = xmem::pieces(c_, n1), p2 = xmem::pieces(c_, n2), list_pieces = lists_.size() * 8 / xmem::MPS;

@@ -4,7 +4,7 @@
 # Partition that holds the array; overwritten, and refused if mounted. Several on different SSDs, comma-separated,
 # stripe the array by page: page p is page p / N of SSD p % N.
 # XMEM_PART=nvme0n1p3   (default: unset)
-# GPU queues per SSD; at most reserved_queues, and 16 over all SSDs.
+# GPU queues per SSD; at most reserved_queues, and 16 over all SSDs (default: 8, or 16 / SSDs if fewer).
 XMEM_QUEUES=8
 # Page bytes, a power of two from 512 to 65536, not below the drive's block.
 XMEM_PAGE=4096

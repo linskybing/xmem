@@ -60,8 +60,8 @@ public:
                 fail("emulator image: cudaHostAlloc");
             ck(cudaHostGetDevicePointer(&image_dev_, image_, 0), "image device pointer");
         }
-        for (size_t d = 0; kind_ == REAL && !fit_ && !env_item("XMEM_PART", d).empty(); d++) {
-            const std::string dev = "/dev/" + env_item("XMEM_PART", d);
+        for (const std::string& name : kind_ == REAL && !fit_ ? parts() : std::vector<std::string>()) {
+            const std::string dev = "/dev/" + name;
             fds_.push_back(::open(dev.c_str(), O_RDWR | O_DIRECT | O_EXCL));  // refused while mounted
             if (fds_.back() < 0)
                 fail("open " + dev);

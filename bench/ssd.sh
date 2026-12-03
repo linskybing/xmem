@@ -4,7 +4,7 @@
 # Load the patched modules first (README, Build and run). Run as root:
 #   sudo -E bench/ssd.sh | tee ssd.log
 # Environment: XMEM_PART (required, e.g. nvme0n1p3; several, comma-separated, stripe the array), XMEM_QUEUES (8 per
-# SSD; at most 16 over all), PAGES ("4096 8192 16384"), SIZE_MIB (4096,
+# SSD, or 16 / SSDs if fewer), PAGES ("4096 8192 16384"), SIZE_MIB (4096,
 # the array), L1_MIB (128) and L2_MIB (512; equal bytes at every page size; keep L1_MIB at >= 8192 slots of the
 # largest page, two per fill/check warp), REPS (3), NVCC (nvcc).
 set -euo pipefail
@@ -12,11 +12,11 @@ trap 'echo "ssd.sh: failed at line $LINENO" >&2' ERR
 repo=$(cd "$(dirname "$0")/.." && pwd)
 fail() { echo "ssd.sh: $*" >&2; exit 1; }
 : "${XMEM_PART:?set XMEM_PART to a partition no filesystem uses, e.g. nvme0n1p3}"
-export XMEM_QUEUES=${XMEM_QUEUES:-8}
 pages=${PAGES:-4096 8192 16384} size=$((${SIZE_MIB:-4096} << 20)) reps=${REPS:-3} nvcc=${NVCC:-nvcc}
 l1=$((${L1_MIB:-128} << 20)) l2=$((${L2_MIB:-512} << 20))
 
 parts=${XMEM_PART//,/ } drives=$(wc -w <<< "${XMEM_PART//,/ }")
+export XMEM_QUEUES=${XMEM_QUEUES:-$((drives > 2 ? 16 / drives : 8))}
 [ "$(id -u)" = 0 ] || fail "run as root (sudo -E)"
 for part in $parts; do
     sys=/sys/class/block/$part

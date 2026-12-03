@@ -4,6 +4,7 @@
 include/xmem/        the header-only library
   cache.cuh          tiers and device API
   nvme.cuh           GPU NVMe queues
+  drives.h           XMEM_PART and XMEM_QUEUES: the SSDs named and the queues on each
   host.h             xmem::device: pins, queues and doorbells for a partition
   store.h            xmem::store
   emu.cuh            an NVMe controller played by the GPU

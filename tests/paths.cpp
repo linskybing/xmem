@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xmem/drives.h"
 #include "xmem/paths/emu.h"
 
 template <class E, class F> static bool throws(F&& f, const char* text = "")
@@ -18,6 +19,25 @@ template <class E, class F> static bool throws(F&& f, const char* text = "")
 
 int main()
 {
+    // XMEM_PART and XMEM_QUEUES: no partition, an empty item, too many, no queue and more than 16 over all are refused
+    for (const char* bad : {"", ",b", "a,,b", "a,", "a,b,c,d,e,f,g,h,i"}) {
+        setenv("XMEM_PART", bad, 1);
+        assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+    }
+    unsetenv("XMEM_PART");
+    assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+    setenv("XMEM_PART", "a,b,c", 1);
+    assert(xmem::parts() == std::vector<std::string>({"a", "b", "c"}) && xmem::env_list("XMEM_NVME").empty());
+    unsetenv("XMEM_QUEUES");
+    assert(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
+    for (const char* bad : {"0", "9", "2147483652", "x"}) {
+        setenv("XMEM_QUEUES", bad, 1);
+        assert(throws<std::runtime_error>([] { xmem::queues_per_drive(2); }, "XMEM_QUEUES"));
+    }
+    setenv("XMEM_QUEUES", "8", 1);
+    assert(xmem::queues_per_drive(2) == 8);
+    unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
+
     auto p = xmem::parse_paths("emu:page=8192,slots=16;;other");
     assert(p.size() == 2 && p[0].first == "emu" && p[0].second.at("page") == "8192" && p[0].second.size() == 2);
     assert(p[1].first == "other" && p[1].second.empty());

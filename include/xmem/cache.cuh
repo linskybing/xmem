@@ -12,13 +12,13 @@
 #include <stdexcept>
 #include <vector>
 
+#include "xmem/drives.h"
 #include "xmem/nvme.cuh"
 
 namespace xmem {
 
 constexpr unsigned MPS = 4096;       // NVMe memory page: PRP entries point at pieces of this size
 constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries after PRP1, pages up to 64 KiB
-constexpr unsigned DRIVES = 8;       // SSDs one array can be striped over
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t PROMOTE = 64;   // L2 hits read in place before the page moves to L1
