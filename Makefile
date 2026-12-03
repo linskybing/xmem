@@ -1,7 +1,7 @@
 # Tests and benches into build/; the kernel modules are built by kernel/Makefile.
 NVCC ?= nvcc
 NVCCFLAGS ?= -O3 -arch=native
-PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/store tests/split_run bench/ssd bench/vm bench/bfs
+PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/store tests/split_run bench/ssd bench/vm bench/bfs
 # Host-only (no CUDA): the split policies, the path registry, the conformance kit, topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
 HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model
@@ -22,6 +22,8 @@ check-host: host
 build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.cuh)
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) -Iinclude $< -lcuda -o $@
+
+build/tests/cache_plain: tests/cache_soft.cu
 
 build/tests/%: tests/%.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/*.h)
 	@mkdir -p $(@D)
