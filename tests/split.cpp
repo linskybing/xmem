@@ -14,6 +14,9 @@ int main() {
     const long H = 8192, G = 64;
     assert((fixed(-1, G).choose(1, H) == std::vector<long>{H, 0}));
     assert((fixed(5000, G).choose(1, H) == std::vector<long>{4992, H - 4992}));
+    fixed moved(-1, G);
+    moved.set(2048);  // the caller's split for the next step
+    assert((moved.choose(1, H) == std::vector<long>{2048, H - 2048}));
 
     finish_order p(4096, false, G);  // reader 0 finishes first below 3000 units: the balance is near 3000
     long first = 0;
