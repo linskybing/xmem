@@ -41,7 +41,7 @@ int main(int argc, char** argv)
     if (!sockp || !part || bytes % 4096 || ext % bytes || span < bytes) die("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
     if (getenv("ARB_CORE")) cli::pin_to(cli::env_in("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
     xmem::namespace_info ns;
-    try { ns = xmem::probe("/sys", part, ""); } catch (const std::exception& e) { die(e.what()); }
+    try { ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : ""); } catch (const std::exception& e) { die(e.what()); }
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) die("CUDA context");

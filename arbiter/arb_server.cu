@@ -10,7 +10,7 @@
 //   arb_server CONFIG SECONDS weight:lba_lo_GiB:lba_hi_GiB[:uid] [...]   one per tenant id 0..N-1; LBAs relative to ARB_PART;
 //     uid: the user that may register as that tenant (default: the server's). With a uid given the socket is open to every
 //     user and the uid decides; without, only the server's user can connect.
-// env: ARB_PART (partition or namespace, not mounted), ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63),
+// env: ARB_PART (partition or namespace, not mounted; XMEM_NVME: its controller where sysfs names none), ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63),
 //      ARB_CORE (the CPU the serving thread runs on; unset: not pinned), ARB_WARM (2 s before measuring)
 // prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then  server,window_s,issuer_errors
 #include <cuda.h>
@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <vector>
@@ -54,7 +55,7 @@ static int run(int argc, char** argv)
     const char* part = getenv("ARB_PART");
     const char* sockp = getenv("ARB_SOCK");
     if (!part || !sockp) die("set ARB_PART and ARB_SOCK");
-    const xmem::namespace_info ns = xmem::probe("/sys", part, "");
+    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
     if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
         die(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
     if (ns.linux_queues < 0) die(std::string("cannot count Linux's queues of ") + part);
@@ -79,6 +80,13 @@ static int run(int argc, char** argv)
     for (size_t got = 0; got < ts.size();) {
         const int s = accept(ls, nullptr, nullptr);
         if (s < 0) die("accept");
+        ucred pc{};
+        socklen_t pl = sizeof pc;
+        const auto waiting = [&](const T& t) { return t.sock < 0 && t.uid == pc.uid; };
+        if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &pc, &pl) || std::none_of(ts.begin(), ts.end(), waiting)) {
+            close(s);  // a user no unregistered tenant names is turned away before anything is read
+            continue;
+        }
         const timeval tv{2, 0};  // a client that connects and sends nothing must not hold registration up
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         Hello h{};
@@ -114,7 +122,7 @@ static int run(int argc, char** argv)
         T& t = ts[h.tenant];
         const uint32_t id = ex.add({h.tenant, h.bytes, vb});
         ex.drive(h.tenant, {ns.lba0 + t.lo / ns.lba_bytes, (t.hi - t.lo) / ns.lba_bytes});
-        t.r = map_rings(shm_name(h.tenant), true);
+        t.r = map_rings(shm_name(h.tenant), true, t.uid);
         rp.ok = int32_t(id) + 1;  // the tenant's extent id + 1
         snprintf(rp.shm, sizeof rp.shm, "%s", shm_name(h.tenant).c_str());
         t.sock = s;
@@ -146,7 +154,7 @@ static int run(int argc, char** argv)
                 if (!rings[i]) continue;
                 pollfd pf{ts[i].sock, POLLIN, 0};
                 char b;
-                if (poll(&pf, 1, 0) > 0 && recv(ts[i].sock, &b, 1, MSG_DONTWAIT) <= 0) {
+                if (poll(&pf, 1, 0) > 0 && recv(ts[i].sock, &b, 1, MSG_DONTWAIT) <= 0 && errno != EINTR) {
                     ts[i].dead = true, rings[i] = nullptr;
                     q.drop(i);
                     close(ts[i].sock);

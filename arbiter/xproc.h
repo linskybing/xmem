@@ -30,11 +30,15 @@ struct Reply { int32_t ok; uint32_t lba; char shm[64]; };  // ok: extent id + 1,
 // Per server (its pid) and tenant, so two servers on one node never share or unlink each other's rings.
 inline std::string shm_name(uint32_t t) { return "/xmem-arb-" + std::to_string(getpid()) + "-t" + std::to_string(t); }
 
-// The tenant side and the server map the same object; the server creates it, and only if no such object exists.
-inline XRings* map_rings(const std::string& name, bool create)
+// The tenant side and the server map the same object; the server creates it afresh (a stale one, left by a server that
+// died with the same pid, or placed there by someone else, is unlinked first: a holder keeps only its old copy), owned
+// by the tenant's user.
+inline XRings* map_rings(const std::string& name, bool create, uid_t owner = (uid_t) -1)
 {
+    if (create) shm_unlink(name.c_str());
     const int fd = shm_open(name.c_str(), create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
     if (fd < 0) throw std::runtime_error("shm_open " + name);
+    if (create && owner != (uid_t) -1 && fchown(fd, owner, (gid_t) -1)) { close(fd); throw std::runtime_error("fchown " + name); }
     if (create && ftruncate(fd, sizeof(XRings))) throw std::runtime_error("ftruncate " + name);
     void* p = mmap(nullptr, sizeof(XRings), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
@@ -72,12 +76,16 @@ inline int recv_fds(int sock, void* data, size_t len, int* fds)
     char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
     msghdr m{};
     m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = sizeof ctl;
-    if (recvmsg(sock, &m, MSG_WAITALL) != (ssize_t) len) return -1;
-    cmsghdr* c = CMSG_FIRSTHDR(&m);
-    if (!c || c->cmsg_type != SCM_RIGHTS) return -1;
-    const int n = std::min(4, int((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)));
-    memcpy(fds, CMSG_DATA(c), n * sizeof(int));
-    return n;
+    const ssize_t got = recvmsg(sock, &m, MSG_WAITALL);
+    cmsghdr* c = got < 0 ? nullptr : CMSG_FIRSTHDR(&m);
+    int n = 0;
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        n = std::min(4, int((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)));
+        memcpy(fds, CMSG_DATA(c), n * sizeof(int));
+    }
+    if (got == (ssize_t) len && n) return n;
+    for (int i = 0; i < n; i++) close(fds[i]), fds[i] = -1;  // a short or fd-less message: nothing it brought is kept
+    return -1;
 }
 
 }  // namespace xmem::arbiter
