@@ -234,7 +234,15 @@ private:
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");
         const std::string qid = d < qids.size() ? qids[d] : "";
-        dr.qid0 = qid.empty() ? entries(disk + "/mq") + 1 : atoi(qid.c_str());  // Linux: 1..N
+        uint64_t first;
+        if (qid.empty())
+            first = entries(disk + "/mq") + 1;  // Linux: 1..N
+        else if (!to_u64(qid, first))
+            fail("XMEM_QID " + qid + " is not an unsigned number");
+        if (first == 0 || first + c_.nq - 1 > 0xffff)  // the last of the drive's queues too
+            fail("XMEM_QID: queue IDs " + std::to_string(first) + " and the next " + std::to_string(c_.nq - 1) +
+                 " must lie in 1..65535");
+        dr.qid0 = first;
         c_.lba0[d] = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid[d] = num(disk + "/nsid");
 
         // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.

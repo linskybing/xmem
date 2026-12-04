@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "xmem/drives.h"
 #include "xmem/path.h"
 
 namespace xmem {
@@ -133,10 +134,8 @@ inline uint64_t take_u64(config& c, const std::string& key, uint64_t def)
     if (!c.count(key))
         return def;
     const std::string v = take_str(c, key, "");
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long x = v.empty() || v[0] < '0' || v[0] > '9' ? 0 : std::strtoull(v.c_str(), &end, 0);
-    if (!end || *end || errno == ERANGE)
+    uint64_t x;
+    if (!to_u64(v, x))
         throw std::invalid_argument("xmem: " + key + "=" + v + " is not an unsigned number");
     return x;
 }
@@ -159,6 +158,8 @@ inline double take_f64(config& c, const std::string& key, double def)
 inline std::vector<use> parse_uses(const std::string& s)
 {
     std::vector<use> uses;
+    if (s.empty())
+        throw std::invalid_argument("xmem: empty uses (a path declares at least one resource)");
     for (size_t at = 0, end = 0; end < s.size(); at = end + 1) {
         end = std::min(s.find('+', at), s.size());
         const std::string item = s.substr(at, end - at);

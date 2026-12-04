@@ -1,0 +1,45 @@
+// The inline PTX of xmem's device code, NVIDIA only (docs/porting.md: the ROCm counterparts).
+#pragma once
+#include <cstdint>
+
+namespace xmem {
+
+__device__ inline unsigned lane_id()
+{
+    unsigned l;
+    asm("mov.u32 %0, %%laneid;" : "=r"(l));
+    return l;
+}
+
+__device__ inline unsigned sm_id()
+{
+    unsigned s;
+    asm("mov.u32 %0, %%smid;" : "=r"(s));
+    return s;
+}
+
+// The warp's slot on its SM; a later warp may get the same one.
+__device__ inline unsigned warp_slot()
+{
+    unsigned w;
+    asm("mov.u32 %0, %%warpid;" : "=r"(w));
+    return w;
+}
+
+// Nanoseconds of the GPU's global timer.
+__device__ inline uint64_t now()
+{
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+// atomicAdd that acquires at GPU scope: later loads, plain ones too, see what was written before the matching release.
+__device__ inline unsigned long long add_acquire(unsigned long long* p, unsigned long long v)
+{
+    unsigned long long w;
+    asm volatile("atom.acquire.gpu.global.add.u64 %0, [%1], %2;" : "=l"(w) : "l"(p), "l"(v) : "memory");
+    return w;
+}
+
+}  // namespace xmem

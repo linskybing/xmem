@@ -143,7 +143,7 @@ int main()
     xmem::config c{{"dev", "mlx5_0"}, {"peer", "10.0.0.4:7471"}, {"gpu", "0000:86:00.0"}, {"slots", "512"}, {"gid", "3"}};
     const xmem::rdma_options o = xmem::take_rdma(c);
     assert(c.empty() && o.batch == 512 && o.depth == 64 && o.page == 4096 && o.gid == 3 && o.core == -1 && o.dest == xmem::dest::gpu);
-    auto bad = [](xmem::config c) { return throws<std::invalid_argument>([&] { xmem::take_rdma(c); }); };
+    auto bad = [](xmem::config cfg) { return throws<std::invalid_argument>([&] { xmem::take_rdma(cfg); }); };
     assert(bad({{"peer", "h:1"}, {"gpu", "x"}}));                                          // no dev
     assert(bad({{"dev", "d"}, {"peer", "h:1"}}));                                          // dest gpu without gpu
     assert(bad({{"dev", "d"}, {"peer", "h:1"}, {"dest", "disk"}}));

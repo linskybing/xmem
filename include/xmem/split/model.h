@@ -174,8 +174,8 @@ inline plan make_plan(const model& m, int gpu, long demand)
     const bool first_gets_grain = p.grain > 1;
     const long g = std::max(p.grain, q.grain), lo = static_cast<long>(first_gets_grain ? from : d - to), hi = static_cast<long>(first_gets_grain ? to : d - from);
     const double want = first_gets_grain ? mid : d - mid;
-    long y = std::clamp(std::lround(want / g) * g, (lo + g - 1) / g * g, hi / g * g);
-    y = std::clamp(y, lo, hi);  // no whole grain inside: the bound itself
+    const long a = (lo + g - 1) / g * g, b = hi / g * g;  // the whole grains inside [lo, hi], if a <= b
+    const long y = a <= b ? std::clamp(std::lround(want / g) * g, a, b) : want - lo <= hi - want ? lo : hi;  // else the nearer bound
     out.units[at[first_gets_grain ? 0 : 1]] = y, out.units[at[first_gets_grain ? 1 : 0]] = demand - y;
     for (const auto& l : ls)
         if (!l.resource.empty() && best > 0 && l.a * mid + l.b >= best * (1 - 1e-6))

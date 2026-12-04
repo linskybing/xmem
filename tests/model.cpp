@@ -98,6 +98,9 @@ static void limits_and_errors()
     std::swap(m.pairs[0], m.pairs[1]);  // the grain follows the pair, not its place
     assert(split::make_plan(m, 0, 150).units[1] % 8 == 0);
     std::swap(m.pairs[0], m.pairs[1]);
+    m.pairs[0].lo = 3, m.pairs[0].hi = 6;  // no whole grain in [3, 6]: the bound nearer the optimum
+    assert(split::make_plan(m, 0, 150).units == (std::vector<long>{6, 144}));
+    m.pairs[0].lo = 0, m.pairs[0].hi = LONG_MAX;
     m.capacity = {{"x:0", 1e9}, {"y:0", 1e9}};  // only the alone rates limit: nothing binds
     assert(split::make_plan(m, 0, 150).binds.empty());
     m.capacity = {{"x:0", 10}, {"y:0", 5}};

@@ -15,7 +15,6 @@ struct step {
     int key = 0;
     std::vector<long> counts;   // units per reader
     double first_done = 0;      // share of the step's sync points at which reader 0 had finished before reader 1
-    std::vector<double> rates;  // units per second per reader, 0 when not measured
     double seconds = 0;         // wall time of the whole step
 };
 

@@ -35,12 +35,16 @@ int main()
     unsetenv("XMEM_QID");
     unsetenv("XMEM_QUEUES");
     assert(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
-    for (const char* bad : {"0", "9", "2147483652", "x"}) {
+    for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"}) {
         setenv("XMEM_QUEUES", bad, 1);
         assert(throws<std::runtime_error>([] { xmem::queues_per_drive(2); }, "XMEM_QUEUES"));
     }
     setenv("XMEM_QUEUES", "8", 1);
     assert(xmem::queues_per_drive(2) == 8);
+    uint64_t x = 0;
+    assert(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
+    setenv("XMEM_QUEUES", "0x4", 1);
+    assert(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
 
     auto p = xmem::parse_paths("emu:page=8192,slots=16;;other");
@@ -62,9 +66,11 @@ int main()
     assert(u.size() == 2 && u[0].resource == "ssd:emu" && u[0].per_byte == 1 && u[1].resource == "dimm:0" && u[1].per_byte == 2);
     assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*0"); }));
     assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*x"); }));
-    for (const char* bad : {"a++b", "+a", "a+", "*2"})
+    for (const char* bad : {"a++b", "+a", "a+", "*2", ""})
         assert(throws<std::invalid_argument>([&] { xmem::parse_uses(bad); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", ""}}); }));
+    xmem::config num = {{"a", "010"}, {"b", "0x10"}};
+    assert(xmem::take_u64(num, "a", 0) == 10 && xmem::take_u64(num, "b", 0) == 16);  // decimal or 0x, never octal
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", " 1"}}); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "18446744073709551616"}}); }));
     assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pages", "0x8000000000000"}, {"page", "65536"}}); }));
