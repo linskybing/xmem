@@ -3,12 +3,13 @@
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
-//   vm same|lane|mix|mixw|io|page L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]   (page size: XMEM_PAGE)
+//   vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]   (page size: XMEM_PAGE)
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
 //     mix: every lane its own page, 50% from the first WS/128 pages, 30% from the first WS/16, 20% uniform;
 //     mixw: mix with every 5th access a write (of the value already there, so reads stay checkable);
 //     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
 //     page: each warp reads READS whole pages (mix's distribution) through cursor::page with 16-byte loads
+//     -a (same, lane, mix, mixw): the same accesses through an xmem::array instead of the cache's own calls
 //     IOPS, MBPS: ceilings of the emulated SSD (0: none)
 // One CSV row per repetition:
 //   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error,page
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "xmem/array.cuh"
 #include "xmem/emu.cuh"
 #include "xmem/main.h"
 
@@ -46,8 +48,10 @@ __global__ void warm(xmem::cache c, uint64_t ws, unsigned long long* wrong)
             atomicAdd(wrong, 1ull);
 }
 
-template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
+template <int MODE, bool ARRAY>
+__global__ void work(xmem::array<uint64_t, xmem::cache> a, uint64_t ws, unsigned threads, unsigned reads, unsigned seed, unsigned long long* wrong)
 {
+    const xmem::cache& c = a.accessor().cache();
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= threads)
         return;
@@ -59,7 +63,10 @@ template <int MODE> __global__ void work(xmem::cache c, uint64_t ws, unsigned th
         const unsigned w = MODE ? (x >> 40) % words(c) : xmem::lane_id();
         uint64_t v = word(p, w);
         const bool store = MODE == 3 && (x >> 50) % 5 == 0;
-        xmem::access<uint64_t>(c, p * words(c) + w, v, store);  // one call for readers and writers
+        if (ARRAY)
+            xmem::access(a, p * words(c) + w, v, store);
+        else
+            xmem::access<uint64_t>(c, p * words(c) + w, v, store);  // one call for readers and writers
         if (!store && v != word(p, w))
             atomicAdd(wrong, 1ull);
     }
@@ -102,16 +109,27 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
     }
 }
 
+// work<MODE, ARRAY> for a mode and access path chosen at run time.
+template <class... A> void launch_work(int mode, bool through_array, unsigned blocks, cudaStream_t s, A... args)
+{
+    using kernel = void (*)(A...);
+    const kernel k[2][4] = {{work<0, false>, work<1, false>, work<2, false>, work<3, false>},
+                                   {work<0, true>, work<1, true>, work<2, true>, work<3, true>}};
+    k[through_array][mode]<<<blocks, 128, 0, s>>>(args...);
+}
+
 static int run(int argc, char** argv)
 {
     xmem::require_eager_loading();  // kernels launch while the controller kernel runs
     const char* modes[] = {"same", "lane", "mix", "mixw", "io", "page"};
     int mode = -1;
+    const size_t len = argc > 1 ? strlen(argv[1]) : 0;
+    const bool through_array = len > 2 && !strcmp(argv[1] + len - 2, "-a");
     for (int m = 0; m < 6 && argc > 1; m++)
-        if (!strcmp(argv[1], modes[m]))
+        if (!strncmp(argv[1], modes[m], through_array ? len - 2 : len + 1) && strlen(modes[m]) == (through_array ? len - 2 : len))
             mode = m;
-    if (argc < 10 || mode < 0) {
-        fprintf(stderr, "usage: vm same|lane|mix|mixw|io|page L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]\n");
+    if (argc < 10 || mode < 0 || (through_array && mode > 3)) {
+        fprintf(stderr, "usage: vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]\n");
         return 2;
     }
     const bool io = mode == 4;
@@ -149,14 +167,9 @@ static int run(int argc, char** argv)
             work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
         else if (mode == 5)
             work_page<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-        else if (mode == 1)
-            work<1><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-        else if (mode == 2)
-            work<2><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-        else if (mode == 3)
-            work<3><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
         else
-            work<0><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            launch_work(mode, through_array, (threads + 127) / 128, s, xmem::make_array<uint64_t>(d.c, 0, ws * words(d.c)), ws, threads,
+                        reads, rep + 1, wrong);
         cudaEventRecord(t1, s);
         if (cudaError_t e = cudaEventSynchronize(t1)) {
             fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));

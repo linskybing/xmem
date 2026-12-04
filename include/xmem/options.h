@@ -83,6 +83,7 @@ struct drive_options {
 struct options {
     drive_options drives;  // XMEM_PART, XMEM_NVME, XMEM_QID, XMEM_QUEUES, XMEM_PAGE
     bool emu = false;      // XMEM_EMU=1: an SSD played by the GPU over host RAM
+    std::optional<uint64_t> l1_bytes, l2_bytes;  // XMEM_L1_BYTES, XMEM_L2_BYTES: the store's tiers (unset: from free memory)
     std::string paths;     // XMEM_PATHS: path instances, for entry points (registry.h)
 
     static options parse(const lookup& env)
@@ -96,6 +97,7 @@ struct options {
                     items("XMEM_QID", env("XMEM_QID")), number("XMEM_QUEUES"), number("XMEM_PAGE")};
         const std::optional<std::string> emu = env("XMEM_EMU");
         o.emu = emu && u64_in(*emu, "XMEM_EMU", 0, 1);
+        o.l1_bytes = number("XMEM_L1_BYTES"), o.l2_bytes = number("XMEM_L2_BYTES");
         o.paths = env("XMEM_PATHS").value_or("");
         (void) page_shift_of(o.drives.page);  // these three only check (they throw on a bad value)
         if (!o.drives.parts.empty())

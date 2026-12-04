@@ -86,3 +86,25 @@ Kernel side:
 
 - Between `start()` and `finish()` the pages' slots stay claimed, and a warp that needs one of them waits for the owner, so the warp must not use the cache except pages its cursor holds.
 - `start()` may wait: making room can move a page to L2 or write a dirty one back first.
+
+## Store
+
+- `allocate` lays buffers out page by page before `open()`; a buffer owns its pages, and freeing it returns them to
+  never written (`forget`: slots freed without a write).
+- `copy` into a buffer: whole pages the host can take in the page table (`take_for_host_write`: a page in L2, or any
+  page when L2 holds every page) are written straight into their L2 slots, runs of consecutive slots in one memcpy;
+  pages in L1 or held, and partial pages, go through two pinned stages and a kernel. Each chunk's take is sent with
+  the previous chunk's work, so the host copies while the previous kernel runs.
+- `copy` out of a buffer: whole pages in L2 are copied straight from their slots (held meanwhile), never-written pages
+  are zeroed; the rest come through a kernel and the stage.
+- A never-written page (`ZERO`) gets a slot filled from one page of zeros on its first use, marked `ZEROS` in
+  `l1_dirty` until written: evicted unwritten, it is `ZERO` again, so reading never-written data moves nothing. The
+  checks sit on the miss and eviction paths, so a policy opts in (`with_zero_pages`, the store's cache); without it the
+  code is compiled out.
+
+## Checked build
+
+- A policy wrapped in `with_checks` turns on warp-protocol checks: lanes of a mask meeting at different barriers
+  (`barrier(mask, site)`) trap, so a core dump shows the warp. (A ballot may name lanes of another group running the
+  same call under independent thread scheduling; the core masks those, so they are not checked.) `cache_plain` runs
+  the cache tests this way; without the wrapper the checks are compiled out.

@@ -38,33 +38,33 @@ Load the modules, build the RDMA path, or boot with the reserved queues when the
 Quick start:
 
 ```cpp
+#include <vector>
+
 #include "xmem/store.h"
 
-__global__ void fill(xmem::cache c, uint64_t n)
+__global__ void scale(xmem::array<const float> in, xmem::array<float> out)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        xmem::write<uint64_t>(c, i, i);
+    for (uint64_t i = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x; i < in.size(); i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+        out[i] = 2 * in[i];
 }
 
 int main()
 {
-    cudaFree(0);
-    const uint64_t pages = 1 << 20;
-    xmem::store st(pages);  // the SSD from XMEM_PART or XMEM_EMU=1; L1 and L2 sized from free VRAM and RAM
-    cudaStream_t s;
-    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    const uint64_t n = uint64_t{1} << 28;
+    std::vector<float> host(n, 1.0f);
+    xmem::store st;  // an SSD from XMEM_PART or XMEM_EMU=1, else none: host RAM then holds what VRAM does not
+    auto in = st.allocate<float>(n), out = st.allocate<float>(n);
     st.open();
-    st.start();
-    fill<<<256, 256, 0, s>>>(st.get(), pages * xmem::page_bytes(st.get()) / sizeof(uint64_t));
-    xmem::flush(st.get(), s);  // dirty pages to the SSD, then an NVMe Flush
-    cudaStreamSynchronize(s);
-    const unsigned err = st.error();
-    st.stop();
-    return err != 0;
+    const auto s = st.stream();
+    xmem::copy(host, in, s);
+    scale<<<1024, 256, 0, s.get()>>>(in.view(), out.view());
+    xmem::copy(out, host, s);
+    if (const std::error_code e = st.status())  // an I/O error, or a checked access outside its array
+        throw std::system_error(e);
 }
 ```
 
-The device API, `xmem::store` and error handling are in [usage](docs/usage.md) and
+Arrays, pins, the cache's own calls and error handling are in [usage](docs/usage.md) and
 [errors and limits](docs/errors-and-limits.md).
 
 ## Configuration

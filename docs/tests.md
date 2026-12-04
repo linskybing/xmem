@@ -9,8 +9,11 @@ build/tests/nvme_soft        # the GPU queue protocol against a CPU-played contr
                              # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
 build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead, groups of one warp
                              # in the cache together and fault handling, against a CPU-played controller
-build/tests/cache_plain      # cache_soft with another cache policy plugged in
+build/tests/cache_plain      # cache_soft with another cache policy plugged in, checked (with_checks: warp protocol)
 build/tests/contract         # the cache over a backend written against backend.h alone (waits, read-ahead, flush)
+build/tests/array            # xmem::array / pin through xmem::store: typed arrays through every tier, unchecked and
+                             # checked (checked_array: misuse counted), zero pages, unaligned loads over several
+                             # chunks, ordering, unwinding, two policies
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
 build/tests/paths            # path registry, configuration parsing, emu faults and pacing
@@ -30,8 +33,14 @@ make check-model TLA2TOOLS=path/to/tla2tools.jar
 ```
 
 A plugin is compiled into the conformance kit with `make KIT_PLUGINS=its.h host`. `make check-host` also runs
-`tools/rules.sh` (layering, configuration and logging rules). On a CUDA host, `tools/regs.sh A B` compares the
-registers of every kernel in two trees and `tools/sass.py` their SASS.
+`tools/rules.sh` (layering, configuration and logging rules); `make check` adds the compile-fail cases (needs nvcc). On
+a CUDA host, `tools/regs.sh A B` compares the registers of every kernel in two trees and `tools/sass.py` their SASS.
+
+Memory and race checks before a merge: `compute-sanitizer --target-processes application-only --tool T` with T =
+memcheck (`--leak-check full`), racecheck, initcheck and synccheck on nvme_soft, contract, store and array without an
+SSD, and memcheck on a small cache_soft (`cache_soft 64 256 2048 512 8`). Emulator programs cannot run under it (the
+sanitizer runs kernels one at a time and the emulator's never ends). Host code: `make check-host` built with
+`-fsanitize=address,undefined`.
 
 Path `rdma` against an exporter on another host (`nvidia_peermem` loaded for GPU slots):
 
@@ -47,6 +56,7 @@ Benchmarks:
 sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and random reads on XMEM_PART
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
+build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
 sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT
 ```
@@ -60,7 +70,9 @@ Validation on hardware, in order:
 build/tests/nvme_soft                                                    # NVME QUEUES OK
 for p in 4096 8192 16384 65536; do XMEM_PAGE=$p build/tests/cache_soft; done   # CACHE OK
 build/bench/vm mixw 4096 16384 262144 16384 16 8 60000 20 1000000 7000   # column 16 (wrong) 0, column 17 (error) 0x0
-XMEM_EMU=1 build/tests/store 65536 4096                                  # STORE OK
+XMEM_EMU=1 build/tests/store 65536                                       # STORE OK
+for p in 512 4096 65536; do for e in 0 1; do XMEM_EMU=$e XMEM_PAGE=$p build/tests/array; done; done   # ARRAY OK
+make check                                                               # compile-fail cases ok
 # 2. One SSD.
 sudo -E XMEM_PART=PART bench/ssd.sh                                      # wrong words 0, NVMe error 0x0 on every line
 # 3. Two SSDs: a stripe, then what the GPU's queues wrote read back through Linux.

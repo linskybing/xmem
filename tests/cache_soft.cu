@@ -241,16 +241,22 @@ __global__ void read_then_page(test_cache c, unsigned long long* wrong)
 static_assert(!std::is_copy_constructible<xmem::cursor<test_cache>>::value && !std::is_copy_constructible<xmem::ahead<test_cache>>::value,
               "a copy would release a page or take a completion twice");
 
-// Warps overwrite pages writers .. 2 * writers - 1 whole through cursor::fill (not read from the SSD first).
+// Warps overwrite pages writers .. 2 * writers - 1 whole through cursor::fill (not read from the SSD first); odd pages
+// in two turns of half a warp, as lanes that diverge do: the second turn must leave the first one's words alone.
 __global__ void fills(test_cache c, unsigned writers)
 {
-    const unsigned warps = gridDim.x * blockDim.x / 32;
+    const unsigned warps = gridDim.x * blockDim.x / 32, lane = xmem::lane_id();
     xmem::cursor cur(c);
     for (uint64_t p = writers + (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < 2ull * writers; p += warps) {
-        uint64_t* d = cur.fill<uint64_t>(p * words(c));
-        for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
-            d[w] = ~word(p, w);
-        __syncwarp();
+        const unsigned turns = p % 2 ? 2 : 1;
+        for (unsigned t = 0; t < turns; t++) {
+            if (lane * turns / 32 == t) {
+                uint64_t* d = cur.fill<uint64_t>(p * words(c));
+                for (unsigned w = lane; w < words(c); w += 32)
+                    d[w] = ~word(p, w);
+            }
+            __syncwarp();
+        }
     }
 }
 

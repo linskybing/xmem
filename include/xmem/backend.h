@@ -26,6 +26,14 @@ constexpr unsigned OUT_OF_RANGE = 0x80;  // status: a page past the array (NVMe'
 constexpr uint64_t TIMEOUT_NS = XMEM_TIMEOUT_NS;  // how long a wait lasts before it gives up
 constexpr unsigned BACKOFF_NS = 128;              // a waiter's pause while another lane makes progress
 
+// Whether B meets the contract above for reads (writing: can_write).
+template <class B, class = void> constexpr bool is_backend = false;
+template <class B>
+constexpr bool is_backend<B, std::void_t<typename B::state, typename B::ticket,
+                                         decltype(B::submit_read(std::declval<const typename B::state&>(), uint64_t{}, uint32_t{})),
+                                         decltype(B::wait(std::declval<const typename B::state&>(), std::declval<typename B::ticket>()))>> =
+    std::is_trivially_copyable<typename B::state>::value && std::is_trivially_copyable<typename B::ticket>::value;
+
 template <class B, class = void> constexpr bool can_write = false;  // whether backend B writes (see above)
 template <class B> constexpr bool can_write<B, std::void_t<decltype(&B::submit_write), decltype(&B::flush)>> = true;
 template <class B, class = void> constexpr bool can_read_ahead = false;  // whether backend B reads ahead (see above)

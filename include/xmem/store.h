@@ -1,241 +1,542 @@
-// xmem::store: `pages` pages of XMEM_PAGE bytes cached in VRAM (L1) and host RAM (L2) over an SSD, which holds only
-// what L2 cannot. The SSD comes from the options (by default the environment, options.h): XMEM_PART, raw partitions of
-// real SSDs (xmem::device); XMEM_EMU=1, one played by the GPU over a host-RAM image (xmem/emu.cuh; one fixed SSD shape,
-// EMU_*); neither, no SSD (every page must fit in L2). Sizes in pages, AUTO by default: L2 = every page if MemAvailable less HOST_RESERVE allows, else what it
-// allows (less the emulator's image); L1 = free VRAM at open() less VRAM_RESERVE and the cache's state.
-//
-// Order: store(pages); put()/commit() for data made before the cache (into L2 slots while they last; onto the SSD only if
-// not every page fits, and only where it differs from what is there); the app's own VRAM allocations; open(); CUDA graph
-// capture; start(); kernels on get(); stop(). Whatever the app allocates after open() must fit in the VRAM reserve.
-// With the emulator its kernel never ends: every kernel launched while started must be loaded before start()
-// (cudaFuncGetAttributes) or CUDA_MODULE_LOADING=EAGER, else it hangs.
+// xmem::store: buffers of typed elements in pages that live in GPU memory (L1), pinned host RAM (L2) and, if configured,
+// an SSD (options.h: XMEM_PART, XMEM_EMU=1 or none); allocate<T>(n) before open() gives an owning buffer<T>, xmem::copy
+// moves data between host memory and a buffer on a stream, kernels take buffer::view(). Usage: docs/usage.md.
 #pragma once
 
-#include <fcntl.h>
-#include <unistd.h>
+#include <cuda/std/span>
+#include <cuda/stream>
+#include <cuda_runtime.h>
 
-#include <cerrno>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
-#include <memory>
-#include <stdexcept>
 #include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "xmem/array.cuh"
 #include "xmem/emu.cuh"
+#include "xmem/error.h"
 #include "xmem/host.h"
 #include "xmem/options.h"
 
 namespace xmem {
 
-class store {
+template <class Cache> class basic_store;
+namespace detail {
+struct copier;
+}
+
+// n elements of T from element first of its store's pages (page-aligned), owned: freed pages read as zeros again. The
+// store outlives its buffers, as a memory resource its allocations.
+template <class T, class Cache = store_cache> class buffer {
 public:
-    static constexpr uint64_t AUTO = ~0ull;
-    struct sizes {
-        uint64_t l1 = AUTO, l2 = AUTO;  // pages; l2 = 0: no host tier
-    };
+    using value_type = T;
+    using size_type = uint64_t;
 
-    explicit store(uint64_t pages) : store(pages, sizes()) {}
-    store(uint64_t pages, sizes s, const options& o = options::from_env())
-        : pages_(pages), l1_(s.l1), drives_(o.drives), written_((pages + 7) / 8)
+    buffer(buffer&& o) noexcept : store_(o.store_), first_(o.first_), n_(o.n_) { o.store_ = nullptr; }
+    buffer& operator=(buffer&& o) noexcept
     {
-        c_.shift = page_shift_of(o.drives.page);
-        page_ = page_bytes(c_);
-        kind_ = !o.drives.parts.empty() ? REAL : o.emu ? EMU : NONE;
-        l2_ = s.l2 == AUTO ? auto_l2() : s.l2;
-        fit_ = l2_ >= pages;
-        if (kind_ == NONE && !fit_)
-            fail("no SSD (set XMEM_PART or XMEM_EMU=1) and L2 holds " + std::to_string(l2_) + " of " +
-                 std::to_string(pages) + " pages");
-        if (l2_) {  // CUDA packs small pinned allocations 2 KiB apart: one MPS more, the start rounded up
-            if (cudaHostAlloc(&l2_base_, pieces(c_.shift, l2_) * MPS + MPS, cudaHostAllocMapped))
-                fail("L2: cudaHostAlloc");
-            l2_host_ = l2_base_ + (-(uintptr_t) l2_base_ & (MPS - 1));
-            ck(cudaHostGetDevicePointer(&l2_dev_, l2_host_, 0), "L2 device pointer");
+        if (this != &o) {
+            release();
+            store_ = o.store_, first_ = o.first_, n_ = o.n_, o.store_ = nullptr;
         }
-        if (kind_ == EMU && !fit_) {
-            if (cudaHostAlloc(&image_, pages * page_, cudaHostAllocMapped))
-                fail("emulator image: cudaHostAlloc");
-            ck(cudaHostGetDevicePointer(&image_dev_, image_, 0), "image device pointer");
+        return *this;
+    }
+    buffer(const buffer&) = delete;
+    buffer& operator=(const buffer&) = delete;
+    ~buffer() { release(); }
+
+    uint64_t size() const { return n_; }
+    // The buffer as a kernel's array (converts to array<const T>); after open().
+    array<T, Cache> view() const { return make_array<T>(store().cache(), first_, n_); }
+    // The same, checked on every access (as std::vector::at).
+    checked_array<T, Cache> checked_view() const { return make_checked_array<T>(store().cache(), first_, n_); }
+    basic_store<Cache>& store() const;  // throws on a moved-from buffer
+    uint64_t first() const { return first_; }  // in the cache's page space
+
+private:
+    friend class basic_store<Cache>;
+    buffer(basic_store<Cache>* s, uint64_t first, uint64_t n) : store_(s), first_(first), n_(n) {}
+    void release() noexcept;
+
+    basic_store<Cache>* store_;
+    uint64_t first_, n_;
+};
+
+namespace detail {
+
+// Elements [lo, hi) moved between the cache and the stage (element lo at stage[0]), one warp per page; whole pages
+// p0 .. p0 + n - 1 the host took (taken[p - p0] not CLAIMED) are skipped. See docs/design.md, "Store".
+template <bool LOAD, class T, class Cache>
+__global__ void move_pages(Cache c, uint64_t lo, uint64_t hi, T* stage, const uint32_t* taken, uint64_t p0, uint64_t n)
+{
+    const uint64_t per = page_bytes(c) / sizeof(T), warps = static_cast<uint64_t>(gridDim.x) * blockDim.x / WARP;
+    const unsigned lane = lane_id();
+    for (uint64_t p = lo / per + (blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x) / WARP; p * per < hi; p += warps) {
+        if (p - p0 < n && taken[p - p0] != CLAIMED)  // p < p0 wraps past n
+            continue;
+        const uint64_t a = max(lo, p * per), b = min(hi, (p + 1) * per);
+        T* s = stage + (a - lo);
+        if (b - a < per) {  // a partial page: the cache reads (or zero-fills) the rest
+            for (uint64_t k = a + lane; k < b; k += WARP) {
+                T v = LOAD ? s[k - a] : T{};
+                access(c, k, v, LOAD);
+                if (!LOAD)
+                    s[k - a] = v;
+            }
+            __syncwarp();  // lanes that left early wait: the warp fills each whole page in one turn (see cursor::fill)
+            continue;
         }
-        for (const std::string& name : kind_ == REAL && !fit_ ? checked_parts(drives_.parts) : std::vector<std::string>()) {
-            const std::string dev = "/dev/" + name;
-            fds_.push_back(::open(dev.c_str(), O_RDWR | O_DIRECT | O_EXCL));  // refused while mounted
-            if (fds_.back() < 0)
-                fail("open " + dev);
-        }
-        for (int fd : fds_) {
-            const off_t size = lseek(fd, 0, SEEK_END);
-            if (size < 0 || (uint64_t) size < (pages + fds_.size() - 1) / fds_.size() * page_)
-                fail("a partition of XMEM_PART is smaller than its share of the pages");
+        cursor<Cache> cur(c);  // holds the page while the warp copies it, none after
+        const T* from = s;
+        T* to = s;
+        if constexpr (LOAD)
+            to = cur.template fill<T>(a);
+        else
+            from = cur.template hold<T>(a);  // where it is: no L1 page leaves to make room for a page read once
+        if (!to || !from)  // the warp gave up (the cache has an error: status() reports it)
+            continue;
+        if ((a - lo) * sizeof(T) % sizeof(uint4) == 0) {  // whole pages from an aligned stage: the core's page copy
+            copy_page(reinterpret_cast<uint8_t*>(to), reinterpret_cast<const uint8_t*>(from), page_bytes(c), __activemask(), false);
+        } else {
+            for (uint64_t k = lane; k < per; k += WARP)
+                to[k] = LOAD ? from[k] : vload(from[k]);  // a held slot is read past this SM's L1 (see cursor::hold)
+            __syncwarp();
         }
     }
+}
 
-    // Before open(): the device pointer where a kernel is to write pages [first, first + n); commit() after it. One put
-    // at a time, each page once.
-    uint8_t* put(uint64_t first, uint32_t n)
+// One thread per page p0 + k (k < n): taken[k] = the core's answer for a host write (LOAD) or read of the page; then
+// give_pages finishes the host's moves (publishes the pages written, gives back the references of those read).
+template <bool LOAD, class Cache> __global__ void take_pages(Cache c, uint64_t p0, uint64_t n, uint32_t* taken, bool new_slot)
+{
+    const uint64_t k = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+    if (k >= n)
+        return;
+    if constexpr (LOAD)
+        taken[k] = take_for_host_write(c, p0 + k, new_slot);
+    else
+        taken[k] = take_for_host_read(c, p0 + k);
+}
+template <bool LOAD, class Cache> __global__ void give_pages(Cache c, uint64_t p0, uint64_t n, const uint32_t* taken)
+{
+    const uint64_t k = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+    if (k >= n || taken[k] == CLAIMED)
+        return;
+    if constexpr (LOAD)
+        written_by_host(c, p0 + k, taken[k]);
+    else if ((taken[k] & TIER) == L2)  // ZERO: nothing held
+        unref(c, p0 + k);
+}
+
+// One thread per page p0 + k (k < n): the page reads as zeros again (forget).
+template <class Cache> __global__ void discard_pages(Cache c, uint64_t p0, uint64_t n)
+{
+    const uint64_t k = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+    if (k < n)
+        forget(c, p0 + k);
+}
+
+struct pinned_free {
+    void operator()(uint8_t* p) const { freed(cudaFreeHost(p), "the store's pinned memory"); }
+};
+struct device_free {
+    void operator()(uint8_t* p) const { freed(cudaFree(p), "the page of zeros"); }
+};
+struct stream_free {
+    void operator()(cudaStream_t s) const { freed(cudaStreamDestroy(s), "the store's stream"); }
+};
+struct event_free {
+    void operator()(cudaEvent_t e) const { freed(cudaEventDestroy(e), "an event of the store"); }
+};
+
+}  // namespace detail
+
+template <class Cache = store_cache> class basic_store {
+    static_assert(zero_pages<typename Cache::policy>, "a store's cache reads never-written pages as zeros: with_zero_pages<Policy>");
+
+public:
+    explicit basic_store(const options& o = options::from_env())
+        : drives_(o.drives), shift_(page_shift_of(o.drives.page)), l1_bytes_(o.l1_bytes), l2_bytes_(o.l2_bytes),
+          kind_(!o.drives.parts.empty() ? REAL : o.emu ? EMU : NONE)
     {
-        if (opened_ || put_n_)
-            fail(opened_ ? "put after open()" : "put before the previous commit()");
-        if (first + n > pages_ || !n)
-            fail("put outside the pages");
-        for (uint64_t p = first; p < first + n; p++) {
-            if (written_[p / 8] >> (p % 8) & 1)
-                fail("page " + std::to_string(p) + " put twice");
-            written_[p / 8] |= 1 << (p % 8);
-        }
-        put_first_ = first, put_n_ = n, put_slot_ = slot_page_.size();
-        if (kind_ == REAL && !fit_ && stage_n_ < n) {  // staging, then the SSD's copy: sized by the largest put
-            cudaFreeHost(stage_);
-            if (cudaHostAlloc(&stage_, 2 * static_cast<size_t>(n) * page_, cudaHostAllocMapped))
-                fail("staging: cudaHostAlloc");
-            ck(cudaHostGetDevicePointer(&stage_dev_, stage_, 0), "staging device pointer");
-            stage_n_ = n;
-        }
-        if (put_slot_ + n <= l2_) {
-            for (uint32_t i = 0; i < n; i++)
-                slot_page_.push_back(first + i);
-            return l2_dev_ + put_slot_ * page_;
-        }
-        put_slot_ = NO_SLOT;
-        return kind_ == EMU ? image_dev_ + first * page_ : stage_dev_;
     }
 
-    // After the kernel that filled put()'s pointer (on stream s): unless every page fits in L2, the pages reach the SSD.
-    void commit(cudaStream_t s)
+    // n elements of T (1, 2, 4 or 8 bytes); before open(). Its pages follow the previous allocation's.
+    template <class T> [[nodiscard]] buffer<T, Cache> allocate(uint64_t n)
     {
-        if (!put_n_)
-            fail("commit without put");
-        ck(cudaStreamSynchronize(s), "commit: the put's kernel");
-        const uint64_t first = put_first_;
-        const uint32_t n = put_n_;
-        const size_t bytes = n * page_;
-        uint8_t* l2 = put_slot_ == NO_SLOT ? nullptr : l2_host_ + put_slot_ * page_;
-        put_n_ = 0;
-        if (fit_)
-            return;
-        if (kind_ == EMU) {
-            if (l2)
-                memcpy(image_ + first * page_, l2, bytes);
-            return;
-        }
-        uint8_t *src = l2 ? l2 : stage_, *old = stage_ + stage_n_ * page_;
-        if (io(false, old, first, n) && !memcmp(old, src, bytes))
-            return;  // the SSDs hold these bytes already: no write
-        if (!io(true, src, first, n))
-            fail("write to the SSD");
+        static_assert(element_ok<T>, "scalar elements of 1, 2, 4 or 8 bytes");
+        if (opened_)
+            fail(errc::usage, "allocate after open()");
+        const uint64_t page = uint64_t{1} << shift_;
+        if (!n)
+            fail(errc::usage, "allocate of 0 elements");
+        if (n > UINT64_MAX / sizeof(T) - page)
+            fail(errc::usage, "allocate of " + std::to_string(n) + " elements of " + std::to_string(sizeof(T)) + " B: too large");
+        const uint64_t first = pages_ * (page / sizeof(T));
+        pages_ += (n * sizeof(T) + page - 1) / page;
+        return {this, first, n};
     }
 
-    // The cache: L1 from the free VRAM (AUTO) or as given, L2 with the put pages, the SSD's queues or the emulator.
+    // Lays out the allocations, sizes the tiers, attaches the SSD (none, real or emulated, started) and makes stream().
     void open()
     {
-        if (opened_ || put_n_)
-            fail(opened_ ? "open() twice" : "open() before the last commit()");
-        ck(cudaDeviceSynchronize(), "open: pending work");
-        close_parts();
-        cudaFreeHost(stage_), stage_ = stage_dev_ = nullptr, stage_n_ = 0;
-        if (l1_ == AUTO)
-            l1_ = auto_l1();
-        if (kind_ == REAL) {
-            ssd_ = std::make_unique<device>((uint32_t) l1_, (uint32_t) l2_, pages_, l2_ ? l2_host_ : nullptr, drives_);
-            c_ = ssd_->get();
-        } else {  // with no SSD, every page fits: the controller is never started and its "image" never touched
-            emu_ = std::make_unique<emu_device>((uint32_t) l1_, (uint32_t) l2_, DEFAULT_QUEUES, pages_, c_.shift, true,
-                                                image_ ? image_dev_ : l2_dev_, l2_ ? l2_dev_ : nullptr);
-            c_ = emu_->c;
+        if (opened_ || !pages_)
+            fail(errc::usage, opened_ ? "open() twice" : "open() before any allocate");
+        if (kind_ == EMU)
+            require_eager_loading();
+        ssd_.reset(), emu_.reset();  // a retried open(): the old device lets go of its partitions and memory first
+        ck(cudaGetDevice(&gpu_), "current device");
+        page_ = size_t{1} << shift_;
+        l2_ = l2_bytes_ ? *l2_bytes_ / page_ : auto_l2();
+        fit_ = l2_ >= pages_;
+        if (kind_ == NONE && !fit_)
+            fail(errc::usage, "no SSD (set XMEM_PART or XMEM_EMU=1) and host RAM holds " + std::to_string(l2_ * page_) + " of the " +
+                 std::to_string(pages_ * page_) + " bytes allocated (XMEM_L2_BYTES)");
+        if (l2_) {  // CUDA packs small pinned allocations 2 KiB apart: one MPS more, the start rounded up
+            l2_mem_ = pinned_alloc(pieces(shift_, l2_) * MPS + MPS, "L2");
+            l2_host_ = l2_mem_.get() + (-reinterpret_cast<uintptr_t>(l2_mem_.get()) & (MPS - 1));
+            ck(cudaHostGetDevicePointer(&l2_dev_, l2_host_, 0), "L2 device pointer");
         }
-        ck(adopt_l2(c_, slot_page_.data(), (uint32_t) slot_page_.size(), fit_), "adopt L2");
-        slot_page_ = std::vector<uint64_t>();
+        for (int b = 0; b < 2; b++) {  // a chunk's stage and the core's answers for its whole pages
+            stage_[b] = pinned_alloc(STAGE_BYTES, "staging");
+            taken_[b] = pinned_alloc(((STAGE_BYTES >> shift_) + 1) * sizeof(uint32_t), "page list");
+            ck(cudaHostGetDevicePointer(&stage_d_[b], stage_[b].get(), 0), "staging device pointer");
+            ck(cudaHostGetDevicePointer(&taken_d_[b], taken_[b].get(), 0), "page list device pointer");
+        }
+        uint8_t* image = nullptr;  // the emulator's disk: only pages that do not fit in L2 ever reach it
+        if (kind_ == EMU && !fit_) {
+            image_ = pinned_alloc(pages_ * page_, "emulator image");
+            ck(cudaHostGetDevicePointer(&image, image_.get(), 0), "image device pointer");
+        }
+        l1_ = l1_bytes_ ? *l1_bytes_ / page_ : auto_l1();
+        if (!l1_ || !room(l1_))
+            fail(errc::usage, "XMEM_L1_BYTES: " + std::to_string(l1_ * page_) + " B of L1 do not fit in free VRAM, or are less than a page");
+        if (l1_ >= L1 || l2_ >= L1)
+            fail(errc::usage, "more than 2^30 pages of L1 or L2: set larger pages (XMEM_PAGE)");
+        if (!stream_) {  // an open() that failed may be tried again
+            cudaStream_t s = nullptr;
+            ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+            stream_.reset(s);
+        }
+        for (event_handle* e : {&staged_[0], &staged_[1], &took_[0], &took_[1]})
+            if (!*e) {
+                cudaEvent_t x = nullptr;
+                ck(cudaEventCreateWithFlags(&x, cudaEventDisableTiming), "event");
+                e->reset(x);
+            }
+        attach(image);
+        uint8_t* z = nullptr;
+        ck(cudaMalloc(&z, page_), "the page of zeros");
+        zeros_.reset(z);
+        ck(cudaMemset(z, 0, page_), "the page of zeros");
+        c_.zeros = z;
+        ck(adopt_l2(c_, nullptr, 0, false, true), "page table");  // nothing written yet: every page reads as zeros
+        if (kind_ == EMU)
+            emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
         opened_ = true;
     }
 
-    const cache& get() const
+private:
+    friend struct detail::copier;
+    template <class, class> friend class buffer;
+    struct whole {  // whole pages first .. first + n - 1 of a chunk
+        uint64_t first = 0, n = 0;
+    };
+
+    // Whole pages go straight into L2 slots (every page when L2 holds them all, else those already there); pages in L1
+    // or held, and partial pages, through the stage and a kernel (docs/design.md, "Store").
+    // Pages taken for the host and not given back yet: a copy that throws gives them back here, so no kernel waits on
+    // them (their contents are then undefined).
+    template <bool LOAD> struct held {
+        const basic_store* s;
+        cudaStream_t st;
+        whole w[2] = {};
+        ~held()
+        {
+            for (int b = 0; b < 2; b++)
+                if (w[b].n)
+                    detail::give_pages<LOAD><<<blocks(w[b].n), BLOCK, 0, st>>>(s->c_, w[b].first, w[b].n, s->taken_d_[b]);
+        }
+    };
+
+    template <class T> void load(const buffer<T, Cache>& h, const T* data, uint64_t count, uint64_t at, cudaStream_t st)
+    {
+        const std::lock_guard<std::mutex> one(copying_);
+        const uint64_t per = STAGE_BYTES / sizeof(T);
+        held<true> g{this, st};
+        whole* w = g.w;
+        // A chunk's take goes out with the previous chunk's work, ahead of its kernel: the host waits for the take alone
+        // and copies the chunk while the previous chunk's kernel runs.
+        const auto take = [&](uint64_t done, int b) {
+            const uint64_t lo = h.first() + at + done;
+            w[b] = l2_ ? whole_pages<T>(lo, lo + std::min(per, count - done)) : whole{};
+            if (w[b].n)
+                detail::take_pages<true><<<blocks(w[b].n), BLOCK, 0, st>>>(c_, w[b].first, w[b].n, taken_dev(b), fit_);
+            ck(cudaEventRecord(took_[b].get(), st), "copy");
+        };
+        chunks(h, count, at, st, "copy", [&](uint64_t done, uint64_t n, int b) {
+            if (!done)
+                take(0, b);
+            ck(cudaEventSynchronize(took_[b].get()), "copy");  // the host writes the slots it was given
+            const uint64_t lo = h.first() + at + done, hi = lo + n;
+            walk<true, T>(lo, hi, w[b], b, [&](uint64_t e, uint32_t j, uint64_t m) { memcpy(l2_slot(j), data + done + (e - lo), m * page_); },
+                          [&](uint64_t a, uint64_t e) {
+                              memcpy(stage_[b].get() + (a - lo) * sizeof(T), data + done + (a - lo), (e - a) * sizeof(T));
+                          });
+            const whole given = w[b];
+            if (given.n)
+                detail::give_pages<true><<<blocks(given.n), BLOCK, 0, st>>>(c_, given.first, given.n, taken_dev(b));
+            w[b] = whole{};
+            if (done + n < count)  // its page list's previous reader, two chunks back, is earlier on the stream
+                take(done + n, b ^ 1);
+            detail::move_pages<true><<<grid(n * sizeof(T)), BLOCK, 0, st>>>(c_, lo, hi, stage_dev<T>(b), taken_dev(b), given.first, given.n);
+        }, [](uint64_t, uint64_t, int) {});
+    }
+
+    // Whole pages in L2 the host copies straight from their slots (held meanwhile), pages never written it zeroes; the
+    // rest come through a kernel and the stage.
+    template <class T> void fetch(const buffer<T, Cache>& h, T* out, uint64_t count, uint64_t at, cudaStream_t st)
+    {
+        const std::lock_guard<std::mutex> one(copying_);
+        held<false> g{this, st};
+        chunks(h, count, at, st, "copy", [&](uint64_t done, uint64_t n, int b) {
+            const uint64_t lo = h.first() + at + done, hi = lo + n;
+            const whole w = whole_pages<T>(lo, hi);
+            if (w.n)
+                detail::take_pages<false><<<blocks(w.n), BLOCK, 0, st>>>(c_, w.first, w.n, taken_dev(b), false);
+            g.w[b] = w;
+            detail::move_pages<false><<<grid(n * sizeof(T)), BLOCK, 0, st>>>(c_, lo, hi, stage_dev<T>(b), taken_dev(b), w.first, w.n);
+        }, [&](uint64_t done, uint64_t n, int b) {
+            const uint64_t lo = h.first() + at + done, hi = lo + n;
+            const whole w = whole_pages<T>(lo, hi);
+            walk<false, T>(lo, hi, w, b, [&](uint64_t e, uint32_t s, uint64_t m) {
+                T* u = out + done + (e - lo);
+                if (s == ZERO)
+                    memset(u, 0, m * page_);
+                else
+                    memcpy(u, l2_slot(s & ~TIER), m * page_);
+            }, [&](uint64_t a, uint64_t e) { memcpy(out + done + (a - lo), stage_[b].get() + (a - lo) * sizeof(T), (e - a) * sizeof(T)); });
+            if (w.n)  // the pages held for the copy may move again
+                detail::give_pages<false><<<blocks(w.n), BLOCK, 0, st>>>(c_, w.first, w.n, taken_dev(b));
+            g.w[b] = whole{};
+        });
+    }
+
+    // Pages of the bytes [lo, lo + bytes) read as zeros again, on stream(); before open() nothing was written.
+    void discard(uint64_t lo, uint64_t bytes) noexcept
     {
         if (!opened_)
-            fail("get() before open()");
+            return;
+        const uint64_t p0 = lo >> shift_, n = ((lo + bytes + page_ - 1) >> shift_) - p0;
+        detail::discard_pages<<<blocks(n), BLOCK, 0, stream_.get()>>>(c_, p0, n);
+        if (cudaGetLastError() != cudaSuccess && !deferred_)
+            deferred_ = make_error_code(errc::cuda);
+    }
+
+public:
+    // The store's non-blocking stream (with XMEM_EMU=1 the emulator's kernel never ends: cudaDeviceSynchronize would
+    // not return).
+    cuda::stream_ref stream() const
+    {
+        opened("stream()");
+        return cuda::stream_ref(stream_.get());
+    }
+    // Once the work is synchronised: the first device failure (data read or written since may be wrong), else a
+    // checked access outside its array, else a failure while freeing a buffer; {} for none.
+    [[nodiscard]] std::error_code status() const
+    {
+        if (const std::error_code e = device_error(error(cache())))
+            return e;
+        const unsigned m = misuse(cache());
+        if (m)
+            return make_error_code(m == ~0u ? errc::cuda : errc::misuse);
+        return deferred_;
+    }
+
+    const Cache& cache() const
+    {
+        opened("the cache");
         return c_;
     }
-
-    // The emulator's controller, once (it keeps its queue positions in registers); nothing for a real SSD or none.
-    void start()
-    {
-        get();
-        if (started_)
-            fail("start() twice");
-        started_ = true;
-        if (kind_ == EMU) {
-            require_eager_loading();
-            emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
-        }
-    }
-    void stop()
-    {
-        if (started_ && kind_ == EMU)
-            emu_->stop_controller();
-        started_ = false;
-    }
-
     // L1 hits, L2 hits, SSD reads, SSD writes so far.
-    void counters(unsigned long long n[4]) const { ck(xmem::counters(get(), n), "counters"); }
-    unsigned error() const { return xmem::error(get()); }  // see xmem::error
-    bool fits() const { return fit_; }
+    void counters(unsigned long long n[4]) const { ck(xmem::counters(cache(), n), "counters"); }
+    uint64_t pages() const { return pages_; }
     uint64_t l1() const { return l1_; }
     uint64_t l2() const { return l2_; }
 
-    ~store()
+    ~basic_store()
     {
-        stop();
-        ssd_.reset();  // its queues go before the memory they use
+        if (stream_)
+            freed(cudaStreamSynchronize(stream_.get()), "(waiting for the store's kernels)");  // while the SSD still answers
+        ssd_.reset();  // its queues go before the memory they use; the emulator stops first
         emu_.reset();
-        close_parts();
-        cudaFreeHost(stage_);
-        cudaFreeHost(image_);
-        cudaFreeHost(l2_base_);
     }
-    store(const store&) = delete;
-    store& operator=(const store&) = delete;
+    basic_store(const basic_store&) = delete;
+    basic_store& operator=(const basic_store&) = delete;
 
 private:
     enum { NONE, REAL, EMU };
-    static constexpr uint64_t NO_SLOT = ~0ull;
-
-    [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem::store: " + what); }
-    static void ck(cudaError_t e, const char* what)
-    {
-        if (e)
-            fail(std::string(what) + ": " + cudaGetErrorString(e));
-    }
+    using pinned = std::unique_ptr<uint8_t, detail::pinned_free>;
+    using stream_handle = std::unique_ptr<CUstream_st, detail::stream_free>;
+    using event_handle = std::unique_ptr<CUevent_st, detail::event_free>;
     // Fixed, not knobs: no run varies them. Reserves leave the OS and the caller's own buffers room; the emulated SSD is one
-    // fixed shape that paces tests.
+    // fixed shape that paces tests; staging: two buffers, so one fills while a kernel drains the other.
     static constexpr uint64_t HOST_RESERVE = 4ull << 30, VRAM_RESERVE = 512ull << 20;
     static constexpr uint64_t EMU_LAT_NS = 70000, EMU_IOPS = 330000, EMU_MBPS = 680;
+    static constexpr size_t STAGE_BYTES = 32ull << 20;
+    static constexpr unsigned BLOCK = 128, MAX_BLOCKS = 1024;
+    static constexpr uint64_t MIN_L1 = 64;  // pages: below this the cache only thrashes
+
+    [[noreturn]] static void fail(errc e, const std::string& what) { throw std::system_error(make_error_code(e), "xmem::store: " + what); }
+    static void ck(cudaError_t e, const char* what)
+    {
+        if (e != cudaSuccess)
+            fail(errc::cuda, std::string(what) + ": " + cudaGetErrorString(e));
+    }
+    template <class T> void mine(const buffer<T, Cache>& h, const char* what) const
+    {
+        opened(what);
+        if (h.store_ != this)
+            fail(errc::usage, std::string(what) + ": a buffer of another store");
+    }
+    void opened(const char* what) const
+    {
+        if (!opened_)
+            fail(errc::usage, std::string(what) + " before open()");
+        int gpu = -1;
+        if (cudaGetDevice(&gpu) != cudaSuccess || gpu != gpu_)
+            fail(errc::usage, std::string(what) + " with another CUDA device current than at open()");
+    }
+    static pinned pinned_alloc(size_t bytes, const char* what)
+    {
+        uint8_t* p = nullptr;
+        if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped) != cudaSuccess)
+            fail(errc::cuda, std::string(what) + ": cudaHostAlloc of " + std::to_string(bytes) + " B");
+        return pinned(p);
+    }
+    template <class T> whole whole_pages(uint64_t lo, uint64_t hi) const
+    {
+        const uint64_t per = page_ / sizeof(T), a = (lo + per - 1) / per, e = hi / per;
+        return e > a ? whole{a, e - a} : whole{};
+    }
+    // Chunk [lo, hi) (elements) for the host: direct(e, taken, m) for each run of m whole pages the core gave the host
+    // in consecutive L2 slots (or, fetching, never written: ZERO), e the run's first element; staged(a, e) for each run
+    // [a, e) of elements between them, which go through the stage.
+    template <bool LOAD, class T, class Direct, class Staged>
+    void walk(uint64_t lo, uint64_t hi, whole w, int b, Direct direct, Staged staged) const
+    {
+        const uint64_t per = page_ / sizeof(T);
+        const uint32_t* taken = taken_host(b);
+        uint64_t run = lo;
+        for (uint64_t k = 0; k < w.n;) {
+            const uint32_t s = taken[k];
+            if (s == CLAIMED) {
+                k++;
+                continue;
+            }
+            const bool zeros = !LOAD && s == ZERO;  // a fetch's never-written pages: equal answers, not consecutive slots
+            uint64_t m = 1;
+            while (k + m < w.n && taken[k + m] == (zeros ? ZERO : s + m))
+                m++;
+            const uint64_t e = (w.first + k) * per;
+            if (e > run)
+                staged(run, e);
+            direct(e, s, m);
+            run = e + m * per, k += m;
+        }
+        if (hi > run)
+            staged(run, hi);
+    }
+    uint8_t* l2_slot(uint32_t j) const { return l2_host_ + (static_cast<size_t>(j) << shift_); }
+    uint32_t* taken_host(int b) const { return reinterpret_cast<uint32_t*>(taken_[b].get()); }
+    uint32_t* taken_dev(int b) const { return taken_d_[b]; }
+    static unsigned blocks(uint64_t threads) { return static_cast<unsigned>((threads + BLOCK - 1) / BLOCK); }
+    template <class T> T* stage_dev(int b) const { return reinterpret_cast<T*>(stage_d_[b]); }
+    // Blocks for one warp per page of a chunk of `bytes`, at most MAX_BLOCKS and at most one warp per two L1 slots (each
+    // warp holds a page in L1: more would only wait for slots).
+    unsigned grid(size_t bytes) const
+    {
+        const size_t warps = std::min<size_t>((bytes >> shift_) + 2, std::max<uint64_t>(l1_ / 2, 1));  // + 2: partial ends
+        return static_cast<unsigned>(std::min<size_t>(MAX_BLOCKS, (warps + BLOCK / WARP - 1) / (BLOCK / WARP)));
+    }
+
+    // Elements [at, at + count) of h in staging-sized chunks: start(done, n, stage) fills or drains stage b on st,
+    // finish(done, n, stage) runs once that work is done; two stages alternate.
+    template <class T, class Start, class Finish>
+    void chunks(const buffer<T, Cache>& h, uint64_t count, uint64_t at, cudaStream_t st, const char* what, Start start, Finish finish)
+    {
+        mine(h, what);
+        if (at > h.size() || count > h.size() - at)
+            fail(errc::usage, std::string(what) + ": elements " + std::to_string(at) + " to " + std::to_string(at + count) +
+                                  " of a buffer of " + std::to_string(h.size()));
+        const uint64_t per = STAGE_BYTES / sizeof(T);
+        uint64_t last_done = 0, last_n = 0;
+        int b = 0;
+        for (uint64_t done = 0; done < count; done += per, b ^= 1) {
+            const uint64_t n = std::min(per, count - done);
+            ck(cudaEventSynchronize(staged_[b].get()), "staging");  // the buffer's previous chunk is through
+            start(done, n, b);
+            ck(cudaGetLastError(), what);
+            ck(cudaEventRecord(staged_[b].get(), st), "staging");
+            if (done) {
+                ck(cudaEventSynchronize(staged_[b ^ 1].get()), what);
+                finish(last_done, last_n, b ^ 1);
+            }
+            last_done = done, last_n = n;
+        }
+        if (count) {
+            ck(cudaEventSynchronize(staged_[b ^ 1].get()), what);
+            finish(last_done, last_n, b ^ 1);
+        }
+    }
+
+    void attach(uint8_t* image)
+    {
+        if (kind_ == REAL) {
+            ssd_ = std::make_unique<device>(static_cast<uint32_t>(l1_), static_cast<uint32_t>(l2_), pages_, l2_ ? l2_host_ : nullptr, drives_);
+            c_ = Cache(ssd_->get());
+        } else {  // with no SSD every page fits: the controller is never started and its "image" never touched
+            emu_ = std::make_unique<emu_device>(static_cast<uint32_t>(l1_), static_cast<uint32_t>(l2_), DEFAULT_QUEUES, pages_, shift_,
+                                                true, image ? image : l2_dev_, l2_ ? l2_dev_ : nullptr);
+            c_ = Cache(emu_->c);
+        }
+    }
 
     uint64_t auto_l2() const
     {
         uint64_t avail = 0;  // kB
         std::ifstream f("/proc/meminfo");
         for (std::string key; f >> key >> avail && key != "MemAvailable:";)
-            f.ignore(256, '\n');
+            f.ignore(std::numeric_limits<std::streamsize>::max(), '\n');  // the rest of the line
         avail = f ? avail * 1024 : 0;
-        const uint64_t reserve = HOST_RESERVE, all = pages_ * page_;
-        avail = avail > reserve ? avail - reserve : 0;
+        const uint64_t all = pages_ * page_, need = 2 * STAGE_BYTES + HOST_RESERVE;
+        avail = avail > need ? avail - need : 0;
         if (avail >= all)
             return pages_;
         const uint64_t image = kind_ == EMU ? all : 0;
         return avail > image ? (avail - image) / page_ : 0;
     }
 
-    uint64_t auto_l1() const
+    // Whether n1 L1 pages, their state and the reserve fit in free VRAM.
+    bool room(uint64_t n1) const
     {
         size_t free = 0, total = 0;
         ck(cudaMemGetInfo(&free, &total), "free VRAM");
         const size_t nd = kind_ == REAL ? drives_.parts.size() : 1;
-        const auto room = [&](uint64_t n1) {
-            return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_) + slot_table_bytes(nd, n1 + l2_) <= free;
-        };
-        uint64_t lo = std::min<uint64_t>(64, pages_), hi = pages_;  // the most L1 slots that fit, beside their state
+        return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_) + page_ + slot_table_bytes(nd, n1 + l2_) <= free;  // + the page of zeros
+    }
+
+    uint64_t auto_l1() const
+    {
+        uint64_t lo = std::min(MIN_L1, pages_), hi = pages_;  // the most L1 slots that fit, beside their state
         if (!room(lo))
-            fail("not enough free VRAM for L1");
+            fail(errc::usage, "not enough free VRAM for L1");
         while (lo < hi) {
             const uint64_t mid = lo + (hi - lo + 1) / 2;
             room(mid) ? lo = mid : hi = mid - 1;
@@ -243,51 +544,76 @@ private:
         return lo;
     }
 
-    void close_parts()
-    {
-        for (int fd : fds_)
-            close(fd);
-        fds_.clear();
-    }
-
-    // Pages [first, first + n) at buf read from or written to the partitions, striped as the cache does (page p is
-    // page p / drives of drive p % drives); false on an error.
-    bool io(bool write, uint8_t* buf, uint64_t first, uint32_t n)
-    {
-        const size_t nd = fds_.size();
-        // shortcut: a striped put moves one page per system call; one pwritev per drive if puts get slow
-        for (uint64_t p = first, run; p < first + n; p += run, buf += run * page_) {
-            run = nd == 1 ? first + n - p : 1;
-            for (size_t done = 0; done < run * page_;) {
-                const auto off = static_cast<off_t>(p / nd * page_ + done);
-                const ssize_t r = write ? pwrite(fds_[p % nd], buf + done, run * page_ - done, off)
-                                        : pread(fds_[p % nd], buf + done, run * page_ - done, off);
-                if (r < 0 && errno == EINTR)
-                    continue;
-                if (r <= 0)
-                    return false;
-                done += r;
-            }
-        }
-        return true;
-    }
-
-    uint64_t pages_, l1_, l2_ = 0;
     drive_options drives_;
+    uint32_t shift_;
+    std::optional<uint64_t> l1_bytes_, l2_bytes_;
+    int kind_, gpu_ = -1;
+    uint64_t pages_ = 0, l1_ = 0, l2_ = 0;
     size_t page_ = 0;
-    int kind_ = NONE;
-    std::vector<int> fds_;              // the partitions, for puts that do not fit in L2
-    bool fit_ = false, opened_ = false, started_ = false;
-    cache c_{};
-    std::vector<uint8_t> written_;      // a bit per page: put once
-    std::vector<uint64_t> slot_page_;  // the page each L2 slot holds, until open()
-    uint8_t *l2_base_ = nullptr, *l2_host_ = nullptr, *l2_dev_ = nullptr;
-    uint8_t *image_ = nullptr, *image_dev_ = nullptr;  // the emulator's, when not every page fits
-    uint8_t *stage_ = nullptr, *stage_dev_ = nullptr;  // a real SSD's: a put's pages, then the SSD's copy of them
-    uint64_t stage_n_ = 0, put_first_ = 0, put_slot_ = 0;
-    uint32_t put_n_ = 0;
-    std::unique_ptr<device> ssd_;
+    bool fit_ = false, opened_ = false;
+    pinned l2_mem_, image_, stage_[2], taken_[2];
+    uint8_t* stage_d_[2] = {};
+    uint32_t* taken_d_[2] = {};
+    std::unique_ptr<uint8_t, detail::device_free> zeros_;
+    std::mutex copying_;  // one copy at a time uses the stages
+    uint8_t *l2_host_ = nullptr, *l2_dev_ = nullptr;
+    stream_handle stream_;
+    event_handle staged_[2], took_[2];  // took_: a load chunk's slots are given (take_pages done)
+    Cache c_{};
+    std::error_code deferred_;  // a buffer's pages could not be freed (status)
+    std::unique_ptr<device> ssd_;  // after the memory it uses: destroyed first
     std::unique_ptr<emu_device> emu_;
 };
+
+template <class T, class Cache> basic_store<Cache>& buffer<T, Cache>::store() const
+{
+    if (!store_)
+        throw std::system_error(make_error_code(errc::usage), "xmem::buffer: moved from");
+    return *store_;
+}
+template <class T, class Cache> void buffer<T, Cache>::release() noexcept
+{
+    if (store_)
+        store_->discard(first_ * sizeof(T), n_ * sizeof(T));
+    store_ = nullptr;
+}
+
+namespace detail {
+struct copier {
+    template <class T, class C> static void in(const T* src, uint64_t n, buffer<T, C>& dst, uint64_t at, cudaStream_t s)
+    {
+        dst.store().load(dst, src, n, at, s);
+    }
+    template <class T, class C> static void out(const buffer<T, C>& src, T* dst, uint64_t n, uint64_t at, cudaStream_t s)
+    {
+        src.store().fetch(src, dst, n, at, s);
+    }
+};
+}  // namespace detail
+
+// src into dst from element at, ordered on s; returns once the copy is complete, as a copy from pageable memory does.
+// Copies on one store run one at a time (they share its stages); no kernel may use dst meanwhile.
+template <class T, class Cache>
+void copy(cuda::std::span<const cuda::std::type_identity_t<T>> src, buffer<T, Cache>& dst, cuda::stream_ref s, uint64_t at = 0)
+{
+    detail::copier::in(src.data(), src.size(), dst, at, s.get());
+}
+template <class T, class Cache> void copy(cuda::std::span<const cuda::std::type_identity_t<T>> src, buffer<T, Cache>& dst)
+{
+    copy(src, dst, dst.store().stream());
+}
+// dst.size() elements of src from element at into dst, ordered on s; returns once dst holds them. No kernel may write
+// src meanwhile.
+template <class T, class Cache>
+void copy(const buffer<T, Cache>& src, cuda::std::span<cuda::std::type_identity_t<T>> dst, cuda::stream_ref s, uint64_t at = 0)
+{
+    detail::copier::out(src, dst.data(), dst.size(), at, s.get());
+}
+template <class T, class Cache> void copy(const buffer<T, Cache>& src, cuda::std::span<cuda::std::type_identity_t<T>> dst)
+{
+    copy(src, dst, src.store().stream());
+}
+
+using store = basic_store<>;
 
 }  // namespace xmem

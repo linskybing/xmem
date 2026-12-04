@@ -10,6 +10,7 @@
 // VRAM); after an I/O error dirty pages are dropped unwritten only after as many steps.
 #pragma once
 #include <cstdint>
+#include <type_traits>
 
 namespace xmem {
 
@@ -43,5 +44,28 @@ struct clock_policy {
     // readers).
     __device__ static unsigned visit(bool cursor, unsigned lanes) { return cursor ? lanes : 1; }
 };
+
+// Never-written pages (ZERO: read as zeros, no I/O until written) cost the access path a little, so a policy opts in;
+// a store's cache does.
+template <class P, class = void> constexpr bool zero_pages = false;
+template <class P> constexpr bool zero_pages<P, std::void_t<decltype(P::ZERO_PAGES)>> = P::ZERO_PAGES;
+template <class P> struct with_zero_pages : P {
+    static constexpr bool ZERO_PAGES = true;
+};
+
+// A checked build, for development: lanes of a mask meeting at different barriers trap (a dump shows where). Off by
+// default.
+template <class P, class = void> constexpr bool protocol_checks = false;
+template <class P> constexpr bool protocol_checks<P, std::void_t<decltype(P::CHECKS)>> = P::CHECKS;
+template <class P> struct with_checks : P {
+    static constexpr bool CHECKS = true;
+};
+
+// Whether P provides what the cache asks of a policy (clock_policy's members).
+template <class P, class = void> constexpr bool is_policy = false;
+template <class P>
+constexpr bool is_policy<P, std::void_t<decltype(P::PROMOTE), decltype(P::FREQ_MAX), decltype(P::l1_spare(true)), decltype(P::l1_fresh(true)),
+                                        decltype(P::l2_spare(0u, true, true)), decltype(P::aged(uint8_t{})),
+                                        decltype(P::admit(uint8_t{}, uint8_t{})), decltype(P::visit(true, 0u))>> = true;
 
 }  // namespace xmem

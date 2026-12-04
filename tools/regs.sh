@@ -8,9 +8,16 @@ A=$1 B=$2 ARCH=${3:-native}
 out=$(mktemp -d) || exit 2
 trap 'rm -rf "$out"' EXIT
 for t in "$A" "$B"; do
+  inc=()
+  if grep -q '^CCCL' "$t/Makefile"; then  # a tree with the pinned CCCL (Makefile: cccl)
+    make -s -C "$t" cccl || exit 1
+    c=${CCCL:-$(make -s -C "$t" print-cccl)}
+    case $c in /*) ;; *) c="$t/$c" ;; esac
+    inc=(-I"$c/libcudacxx/include" -I"$c/cub" -I"$c/thrust")
+  fi
   read -ra progs <<< "$(sed -n 's/^PROGS := //p' "$t/Makefile")"
   for p in "${progs[@]}"; do
-    nvcc -O3 -arch="$ARCH" -I"$t/include" -cubin -Xptxas -v "$t/$p.cu" -o "$out/x.cubin" > "$out/log" 2>&1 ||
+    nvcc -O3 -arch="$ARCH" "${inc[@]}" -I"$t/include" -cubin -Xptxas -v "$t/$p.cu" -o "$out/x.cubin" > "$out/log" 2>&1 ||
       { echo "regs.sh: $t/$p.cu does not compile"; tail -5 "$out/log"; exit 1; }
     sed "s|^|$p |" "$out/log" >> "$out/$([ "$t" = "$A" ] && echo A || echo B).ptxas"
   done
