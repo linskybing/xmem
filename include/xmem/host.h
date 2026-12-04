@@ -34,6 +34,8 @@ namespace xmem {
 // Makes stream s wait, on no SM and no CPU, until a queue that has completed `done` commands has posted n more: the
 // controller posts in ring order, so the phase bit of the last one's entry (DW3 bit 16) flips last. cq: the queue's
 // completion ring in VRAM. Kernels launched on s after this find their completions posted (nvme_take does not wait).
+// shortcut: no timeout, a controller that never answers stalls s; a watchdog that flips the slot is needed before
+// this runs unattended.
 inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 {
     if (!n)

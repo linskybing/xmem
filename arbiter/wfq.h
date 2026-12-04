@@ -1,0 +1,239 @@
+// Node-level P2P issue point: weighted fair queuing of tenants' NVMe commands in device time.
+// One Wfq per drive. Tenants enqueue commands; the issuer asks pick() for the next command whenever the drive has fewer
+// than `depth` commands in flight, and reports each completion with done(). Data never passes through here: a command
+// names VRAM (extent, offset) the SSD DMAs into by P2P.
+// Cost of a command = c0 + slope x bytes for its class (op and size bucket; parameters are configuration, fitted from
+// measured latency), so a tenant's share is of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
+// tag max(V, its last finish tag); finish = start + cost / weight; the command with the smallest start tag goes next; V is
+// the start tag of the command last dispatched. Work-conserving by construction: an idle tenant's share goes to the others.
+// Ablation switches (Config): bytes instead of device time; no lending (a tenant may not use more than its weight's share
+// of a window even when the others are idle); a static queue partition (tenant t only on its own slice of the depth).
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <stdexcept>
+#include <vector>
+
+namespace xmem::arbiter {
+
+struct Cmd {
+    uint32_t tenant;
+    uint8_t op;            // NVMe opcode: 0x02 read, 0x01 write
+    uint64_t lba;
+    uint32_t bytes;
+    uint32_t extent;       // the tenant's registered VRAM extent (extent.h) and the byte offset in it: the issuer
+    uint64_t offset;       //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
+    uint64_t tag;          // caller's id, returned on completion
+    double charged = 0;    // set by the arbiter at dispatch: the cost it counts against the in-flight budget
+};
+
+// One cost class: commands with this op and bytes <= max_bytes cost c0_ns + ns_per_byte x bytes. The first match wins.
+struct Class { uint8_t op; uint32_t max_bytes; double c0_ns, ns_per_byte; };
+
+struct Config {
+    unsigned depth = 378;          // commands in flight on the drive (the matched depth of EXP-H2)
+    double inflight_budget_ns = 0; // > 0: the sum of the per-class cost of commands in flight stays <= this (a command
+                                   //   whose cost does not fit waits; one always goes when nothing is in flight)
+    std::vector<Class> classes;    // at least one per op the tenants use; see config.h for the file format
+    bool bytes_only = false;       // ablation: account bytes, not device time
+    bool lending = true;           // ablation off: cap each tenant at its share of every window
+    double window_ns = 1e6;        //   the window for that cap
+    double device_rate = 1;        //   device time the drive serves per ns of wall time (its parallelism), calibrated
+    bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more, and with a
+                                   //   budget B, B x w_t / sum(w) of in-flight cost (one command always goes when it has none)
+    bool reserve = false;          // with a budget B: tenant t owns a slice R_t = B x w_t / sum(w) of in-flight cost and may
+                                   //   always fill it (even past B: the owner reclaims at dispatch); it may borrow beyond
+                                   //   R_t only while every other tenant with commands queued keeps its unused slice free
+                                   //   (reservation + share, as mClock, in work units)
+    bool reserve_inflight = false; //   variant: a tenant with commands in flight (not only queued) also keeps its slice
+    bool calibrate = false;        // online: scale each class's cost by an EWMA of observed / predicted time
+    double ewma_alpha = 0.02;      //   its weight per completion
+    bool fifo = false;             // baseline: commands go in arrival order across tenants (no fairness, no caps)
+    bool charge_to_cause = false;  // with calibrate: a read's extra time while writes are in flight is charged to the
+                                   //   writers (per-write interference cost), not to the reader (README)
+};
+
+class Wfq {
+public:
+    Wfq(Config c, std::vector<double> weights) : c_(c), t_(weights.size())
+    {
+        if (weights.empty() || c.depth == 0)
+            throw std::invalid_argument("arbiter: no tenants or depth 0");
+        double sum = 0;
+        for (double w : weights) {
+            if (!(w > 0))
+                throw std::invalid_argument("arbiter: weights must be > 0");
+            sum += w;
+        }
+        ratio_.assign(c.classes.size(), 1.0);
+        for (size_t i = 0; i < t_.size(); i++) {
+            t_[i].w = weights[i];
+            t_[i].share = weights[i] / sum;
+            t_[i].slots = std::max(1u, unsigned(c.depth * t_[i].share));
+        }
+    }
+
+    // A tenant's command, validated at this boundary (the tenant is not trusted).
+    void enqueue(const Cmd& x)
+    {
+        if (x.tenant >= t_.size() || x.bytes == 0 || (x.op != 0x01 && x.op != 0x02) || !find(x))
+            throw std::invalid_argument("arbiter: bad command");
+        T& t = t_[x.tenant];
+        // shortcut: std::deque allocates a block every few hundred commands; a fixed ring per tenant once the issuer exists
+        if (t.q.empty())
+            t.start = std::max(v_, t.finish);  // a tenant that was idle starts at the current virtual time
+        t.q.push_back(x);
+        if (c_.fifo) order_.push_back(x.tenant);
+    }
+
+    // The next command to send, or false when none may go now (drive full, all empty, or every backlogged tenant capped).
+    bool pick(double now_ns, Cmd& out)
+    {
+        if (inflight_ >= c_.depth)
+            return false;
+        if (!c_.lending && now_ns - win0_ >= c_.window_ns) {
+            win0_ = now_ns;
+            for (T& t : t_)
+                t.used = 0;
+        }
+        T* best = nullptr;
+        if (c_.fifo) {  // arrival order: the oldest command goes or nothing does
+            if (order_.empty() || !fits(t_[order_.front()].q.front())) return false;
+            best = &t_[order_.front()];
+            order_.pop_front();
+        }
+        for (T& t : t_) {
+            if (c_.fifo) break;
+            if (t.q.empty() || (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
+                 t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
+                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) ||
+                !(c_.reserve && c_.inflight_budget_ns > 0 ? may_go(t) : fits(t.q.front())))
+                continue;
+            if (!best || t.start < best->start)
+                best = &t;
+        }
+        if (!best)
+            return false;
+        out = best->q.front();
+        best->q.pop_front();
+        out.charged = service(out);
+        inflight_cost_ += out.charged;
+        best->cost_in += out.charged;
+        const double cost = this->cost(out);
+        v_ = best->start;
+        best->finish = best->start + cost / best->w;
+        best->start = best->finish;  // the next command of a still-backlogged tenant
+        best->used += cost;
+        best->inflight++, inflight_++;
+        if (out.op == 0x01) {
+            writes_++;
+            if (c_.calibrate && c_.charge_to_cause) {  // this write's share of the reads' extra time since the last write
+                interf_ += c_.ewma_alpha * (pending_ - interf_);
+                pending_ = 0;
+            }
+        }
+        best->served += cost;
+        return true;
+    }
+
+    // A tenant that went away: its queued commands are dropped (those in flight complete as usual). Returns how many.
+    size_t drop(uint32_t tenant)
+    {
+        if (tenant >= t_.size()) return 0;
+        const size_t n = t_[tenant].q.size();
+        t_[tenant].q.clear();
+        if (c_.fifo) order_.erase(std::remove(order_.begin(), order_.end(), tenant), order_.end());
+        return n;
+    }
+    void done(uint32_t tenant, uint8_t op)
+    {
+        if (tenant >= t_.size() || !t_[tenant].inflight || (op == 0x01 && !writes_))
+            throw std::logic_error("arbiter: completion without a command in flight");
+        t_[tenant].inflight--, inflight_--;
+        writes_ -= op == 0x01;
+    }
+    // A completion with the command and its observed dispatch -> completion time. The observation is the command's
+    // device time only while the drive does not queue behind its channels (depth <= the drive's parallelism): the
+    // calibration assumes that, so it is meant for the capped depth.
+    void done(uint32_t tenant, const Cmd& x, double observed_ns)
+    {
+        const bool behind_write = writes_ > (x.op == 0x01 ? 1u : 0u);  // another write in flight at completion
+        done(tenant, x.op);
+        inflight_cost_ = std::max(0.0, inflight_cost_ - x.charged);
+        t_[tenant].cost_in = std::max(0.0, t_[tenant].cost_in - x.charged);
+        const Class* k = find(x);
+        if (!c_.calibrate || !k || c_.bytes_only || !(observed_ns > 0))
+            return;
+        double& r = ratio_[k - c_.classes.data()];
+        const double model = k->c0_ns + k->ns_per_byte * x.bytes;
+        if (!(model > 0))
+            return;
+        if (c_.charge_to_cause && x.op == 0x02 && behind_write) {  // extra over the read's calibrated base goes to writers
+            pending_ += std::max(0.0, observed_ns - model * r);
+            return;
+        }
+        r += c_.ewma_alpha * (observed_ns / model - r);  // the class's own (base) cost
+    }
+
+    double cost(const Cmd& x) const
+    {
+        if (c_.bytes_only)
+            return x.bytes;
+        const Class* k = find(x);
+        const double base = (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
+        return x.op == 0x01 && c_.calibrate && c_.charge_to_cause ? base + interf_ : base;
+    }
+    double interference() const { return interf_; }
+    double inflight_cost() const { return inflight_cost_; }
+    // the class model's predicted service time (calibrated if calibration is on), whatever the accounting mode
+    double service(const Cmd& x) const
+    {
+        const Class* k = find(x);
+        return (k->c0_ns + k->ns_per_byte * x.bytes) * ratio_[k - c_.classes.data()];
+    }
+    bool fits(const Cmd& x) const
+    {
+        return c_.inflight_budget_ns <= 0 || inflight_ == 0 || inflight_cost_ + service(x) <= c_.inflight_budget_ns;
+    }  // per-write charge for reads' extra time (charge_to_cause)
+    double ratio(size_t cls) const { return ratio_.at(cls); }  // the calibration's current correction per class
+    const Class* find(const Cmd& x) const
+    {
+        for (const Class& k : c_.classes)
+            if (k.op == x.op && x.bytes <= k.max_bytes)
+                return &k;
+        return nullptr;
+    }
+    double served(uint32_t tenant) const { return t_.at(tenant).served; }  // accounted cost dispatched so far
+    unsigned inflight() const { return inflight_; }
+
+private:
+    struct T {
+        double w = 1, share = 1, start = 0, finish = 0, used = 0, served = 0, cost_in = 0;  // cost_in: charged cost in flight
+        unsigned slots = 1, inflight = 0;
+        std::deque<Cmd> q;
+    };
+    // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
+    bool may_go(const T& t) const
+    {
+        const double c = service(t.q.front()), b = c_.inflight_budget_ns;
+        if (!t.inflight || t.cost_in + c <= b * t.share)
+            return true;
+        double held = 0;  // the unused slices of the other tenants that have commands queued
+        for (const T& u : t_)
+            if (&u != &t && (!u.q.empty() || (c_.reserve_inflight && u.inflight)))
+                held += std::max(0.0, b * u.share - u.cost_in);
+        return inflight_cost_ + c + held <= b;
+    }
+    Config c_;
+    std::vector<T> t_;
+    std::vector<double> ratio_;  // per class: observed / predicted, EWMA (1 without calibration)
+    double interf_ = 0, pending_ = 0;  // charge_to_cause: per-write charge (EWMA), reads' extra time since the last write
+    unsigned writes_ = 0;              // writes in flight
+    std::deque<uint32_t> order_;       // fifo: tenants in command arrival order
+    double inflight_cost_ = 0;         // sum of `charged` over commands in flight
+    double v_ = 0, win0_ = 0;
+    unsigned inflight_ = 0;
+};
+
+}  // namespace xmem::arbiter

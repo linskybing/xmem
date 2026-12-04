@@ -35,6 +35,7 @@ sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and rando
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
+sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT
 ```
 
 `XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
