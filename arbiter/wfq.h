@@ -219,7 +219,6 @@ private:
         unsigned slots = 1, inflight = 0;
         std::deque<Cmd> q;
     };
-    // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
     // With reserve, while the next in tag order waits for room: the next of the tenants whose start tag is not past the
     // virtual time (they have not run ahead of the others) and whose head fits their own slice.
     T* within_own_slice()
@@ -238,6 +237,7 @@ private:
                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate);
     }
     bool own_slice(const T& t) const { return !t.inflight || t.cost_in + service(t.q.front()) <= c_.inflight_budget_ns * t.share; }
+    // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
     bool may_go(const T& t) const
     {
         const double c = service(t.q.front()), b = c_.inflight_budget_ns;

@@ -6,6 +6,7 @@
 #include "check.h"
 #include "fake_sysfs.h"
 #include "xmem/topology.h"
+#include "xmem/main.h"
 
 using ids = std::vector<std::string>;
 
@@ -57,12 +58,4 @@ static int run()
     return 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "topology: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("topology", run); }

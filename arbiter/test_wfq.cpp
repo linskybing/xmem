@@ -9,6 +9,7 @@
 #include <sstream>
 #include "config.h"
 #include "sim.h"
+#include "xmem/main.h"
 
 using namespace xmem::arbiter;
 using sim::Opts;
@@ -336,12 +337,4 @@ static int run()
     return fails != 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "test_wfq: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("test_wfq", run); }

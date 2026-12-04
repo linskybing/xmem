@@ -27,13 +27,19 @@
 #include "xmem/cache.cuh"
 
 struct soft_region { uint64_t bus = 0, len = 0; uint8_t* host = nullptr; CUdeviceptr dev = 0; };  // host == nullptr: VRAM at dev
+// The queue memory soft_queues allocates (host-mapped SQs and doorbells, CQs and queue array in VRAM); its controller frees it.
+struct soft_rings {
+    uint8_t *sq = nullptr, *db = nullptr, *cq = nullptr;
+    xmem::nvme_queue* dq = nullptr;
+    void release() const { cudaFreeHost(sq), cudaFreeHost(db), cudaFree(cq), cudaFree(dq); }
+};
 
 class soft_nvme {
 public:
     struct queue { const uint32_t* sq = nullptr; CUdeviceptr cq = 0; const volatile uint32_t* sq_db = nullptr; unsigned head = 0, cq_tail = 0; };
 
-    soft_nvme(std::vector<int> fds, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues)
-        : fds_(std::move(fds)), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues))
+    soft_nvme(std::vector<int> fds, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues, const soft_rings& rings)
+        : fds_(std::move(fds)), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues)), rings_(rings)
     {
         cuCtxGetCurrent(&ctx_);
         cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
@@ -44,6 +50,7 @@ public:
         stop_ = true;
         thread_.join();
         cuStreamDestroy(stream_);
+        rings_.release();
     }
 
     std::atomic<bool> fail_reads{false}, fail_writes{false}, stalled{false};  // faults for tests
@@ -173,6 +180,7 @@ private:
     CUcontext ctx_;
     CUstream stream_;
     std::atomic<bool> stop_{false};
+    soft_rings rings_;
     std::thread thread_;
 };
 
@@ -180,13 +188,14 @@ private:
 inline xmem::nvme_queue* soft_queues(unsigned nq, std::vector<int> fds, unsigned blk, std::vector<soft_region> regions,
                                      std::unique_ptr<soft_nvme>& ctrl)
 {
-    uint8_t *sq, *db, *cq, *dsq, *ddb;
-    xmem::nvme_queue* dq;
+    soft_rings r;
+    uint8_t *dsq, *ddb;
     const size_t n = nq;
-    if (cudaHostAlloc(&sq, n * 4096, cudaHostAllocMapped) || cudaHostAlloc(&db, n * 8, cudaHostAllocMapped) ||
-        cudaMalloc(&cq, n * xmem::QD * 16) || cudaMemset(cq, 0, n * xmem::QD * 16) ||
-        cudaHostGetDevicePointer(&dsq, sq, 0) || cudaHostGetDevicePointer(&ddb, db, 0) || cudaMalloc(&dq, n * sizeof(*dq)))
-        return nullptr;
+    if (cudaHostAlloc(&r.sq, n * 4096, cudaHostAllocMapped) || cudaHostAlloc(&r.db, n * 8, cudaHostAllocMapped) ||
+        cudaMalloc(&r.cq, n * xmem::QD * 16) || cudaMemset(r.cq, 0, n * xmem::QD * 16) || cudaHostGetDevicePointer(&dsq, r.sq, 0) ||
+        cudaHostGetDevicePointer(&ddb, r.db, 0) || cudaMalloc(&r.dq, n * sizeof(xmem::nvme_queue)))
+        return r.release(), nullptr;
+    const auto [sq, db, cq, dq] = r;
     memset(db, 0, n * 8);
     std::vector<xmem::nvme_queue> hq(n);
     std::vector<soft_nvme::queue> sqs;
@@ -200,8 +209,8 @@ inline xmem::nvme_queue* soft_queues(unsigned nq, std::vector<int> fds, unsigned
                        reinterpret_cast<const uint32_t*>(db + i * 8)});
     }
     if (cudaMemcpy(dq, hq.data(), n * sizeof(*dq), cudaMemcpyHostToDevice))
-        return nullptr;
-    ctrl = std::make_unique<soft_nvme>(std::move(fds), blk, std::move(regions), std::move(sqs));
+        return r.release(), nullptr;
+    ctrl = std::make_unique<soft_nvme>(std::move(fds), blk, std::move(regions), std::move(sqs), r);
     return dq;
 }
 
@@ -230,26 +239,43 @@ public:
             for (size_t k = 0; k < list_pieces; k++)
                 lists_bus[d * list_pieces + k] = BUS3 + d * soft_nvme::STEP + k * xmem::MPS;
         }
-        uint8_t* l2;
-        if (cudaMalloc(&c_.l1, n1 * page) || cudaHostAlloc(&l2, std::max(n2, 1u) * page, cudaHostAllocMapped) ||
+        if (cudaMalloc(&c_.l1, n1 * page) || cudaHostAlloc(&l2_, std::max(n2, 1u) * page, cudaHostAllocMapped) ||
             xmem::set_slots(c_, piece, lists_.data(), lists_bus.data()))
-            throw std::runtime_error("soft_device: CUDA allocation failed");
+            fail("soft_device: CUDA allocation failed");
         c_.q = soft_queues(c_.nd * c_.nq, std::move(fds), blk,
                            {{BUS1, n1 * page, nullptr, reinterpret_cast<CUdeviceptr>(c_.l1)},
-                            {BUS2, n2 * page, l2, 0},
+                            {BUS2, n2 * page, l2_, 0},
                             {BUS3, lists_.size() * 8, reinterpret_cast<uint8_t*>(lists_.data()), 0}}, ctrl_);
-        if (!c_.q || cudaHostGetDevicePointer(&c_.l2, l2, 0) || xmem::alloc_state(c_, pages))
-            throw std::runtime_error("soft_device: queues or cache state failed");
+        if (!c_.q || cudaHostGetDevicePointer(&c_.l2, l2_, 0) || xmem::alloc_state(c_, pages))
+            fail("soft_device: queues or cache state failed");
     }
+
+    soft_device(const soft_device&) = delete;
+    soft_device& operator=(const soft_device&) = delete;
+    ~soft_device() { release(); }
 
     const xmem::cache& get() const { return c_; }
     soft_nvme& controller() { return *ctrl_; }
     static constexpr uint64_t LBA0 = 16;
 
 private:
+    void release()  // the controller stopped first: it reads and writes L1 and L2
+    {
+        ctrl_.reset();
+        xmem::free_state(c_);
+        cudaFree(c_.l1), cudaFreeHost(l2_);
+        c_.l1 = nullptr, l2_ = nullptr;
+    }
+    [[noreturn]] void fail(const char* what)  // from the constructor, where the destructor will not run
+    {
+        release();
+        throw std::runtime_error(what);
+    }
+
     // Made-up bus addresses of L1, L2 and the PRP lists.
     static constexpr uint64_t BUS1 = 0x7e0000000000ull, BUS2 = 0x7f0000000000ull, BUS3 = 0x7d0000000000ull;
     xmem::cache c_{};
     std::vector<uint64_t> lists_;  // PRP lists, read by the controller
+    uint8_t* l2_ = nullptr;
     std::unique_ptr<soft_nvme> ctrl_;
 };

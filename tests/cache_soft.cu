@@ -22,6 +22,7 @@
 #include "check.h"
 #include "softnvme.h"
 #include "xmem/cache.cuh"
+#include "xmem/main.h"
 
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
@@ -338,12 +339,26 @@ __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long lon
             atomicAdd(wrong, 1);
 }
 
-size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool flipped);
+constexpr size_t ALL = SIZE_MAX;
+
+// Words of pages [first, first + n) in the file not as expected: the first `flipped` words of each page ~word (ALL:
+// every word), the rest word.
+size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, size_t flipped)
+{
+    std::vector<uint64_t> page(page_len / 8);
+    size_t bad = 0;
+    for (uint64_t p = first; p < first + n; p++) {
+        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+        for (unsigned w = 0; w < page.size(); w++)
+            bad += page[w] != (w < flipped ? ~word(p, w) : word(p, w));
+    }
+    return bad;
+}
 
 // A temporary file of pages pages, word w of page p holding word(p, w); unlinked.
 int patterned(uint64_t pages, size_t page_len)
 {
-    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-cache-XXXXXX";
+    std::string path = xmem::env_str("TMPDIR", "/tmp") + "/xmem-cache-XXXXXX";
     const int fd = mkstemp(path.data());
     CK(fd >= 0);
     unlink(path.c_str());
@@ -403,7 +418,7 @@ bool read_ahead(size_t page_len)
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
-    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, true);
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, ALL);
     printf("read-ahead with L2 and dirty pages: wrong words %llu, L2 hits %llu, SSD writes %llu, wrong words in the file "
            "%zu, NVMe error 0x%x\n", *wrong, n[1], n[3], file_wrong, e);
     ok = ok && !*wrong && !e && n[1] && n[3] && !file_wrong;
@@ -447,7 +462,7 @@ bool parted(size_t page_len)
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
-    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, false);
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, 0);
     printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, SSD writes %llu, wrong words "
            "in the file %zu, NVMe error 0x%x\n", *wrong, n[0], n[1], n[2], n[3], file_wrong, e);
     const bool ok = !*wrong && !e && n[1] && n[3] && !file_wrong;
@@ -462,7 +477,7 @@ bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
 {
     const uint64_t pages = 4ull * n2;
     const uint32_t m = n2 / 2;
-    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-warm-XXXXXX";
+    std::string path = xmem::env_str("TMPDIR", "/tmp") + "/xmem-warm-XXXXXX";
     const int fd = mkstemp(path.data());
     CK(fd >= 0);
     unlink(path.c_str());
@@ -525,7 +540,8 @@ bool races(size_t page_len)
 {
     const uint32_t n1 = 64, n2 = 256;
     const uint64_t pages = 4ull * n2;
-    const unsigned per = std::min<size_t>(page_len / 8, 512);
+    constexpr size_t TRAFFIC = 2 << 20;  // words written per page x page bytes: the soft controller moves the same at any page size
+    const unsigned per = std::min(page_len / 8, TRAFFIC / page_len);
     const int fd = patterned(pages, page_len);
     unsigned long long* wrong;
     int* held;
@@ -542,13 +558,7 @@ bool races(size_t page_len)
         finishes("in-place writes beside the L2 hand");
         e = xmem::error(c);
     }
-    size_t lost = 0;  // words of the file not as written: the first `per` of a page flipped, the rest as made
-    std::vector<uint64_t> page(page_len / 8);
-    for (uint64_t p = 0; p < pages; p++) {
-        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
-        for (unsigned w = 0; w < page.size(); w++)
-            lost += page[w] != (w < per ? ~word(p, w) : word(p, w));
-    }
+    const size_t lost = wrong_in_file(fd, page_len, 0, pages, per);  // the first `per` words of each page written
     printf("in-place writes beside the L2 hand: wrong reads %llu, writes lost %zu, NVMe error 0x%x\n", *wrong, lost, e);
     bool ok = !*wrong && !lost && !e;
     close(fd);
@@ -598,25 +608,12 @@ bool small_l2(size_t page_len)
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
-    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, true);
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, ALL);
     printf("L2 smaller than L1: wrong reads %llu, L2 hits %llu, wrong words in the file %zu, NVMe error 0x%x\n", *wrong,
            n[1], file_wrong, e);
     cudaFree(wrong);
     close(fd);
     return !*wrong && !file_wrong && !e;
-}
-
-// Words of pages [first, first + n) in the file that are not ~word (flipped) or word.
-size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool flipped)
-{
-    std::vector<uint64_t> page(page_len / 8);
-    size_t bad = 0;
-    for (uint64_t p = first; p < first + n; p++) {
-        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
-        for (unsigned w = 0; w < page.size(); w++)
-            bad += page[w] != (flipped ? ~word(p, w) : word(p, w));
-    }
-    return bad;
 }
 
 // I/O errors from the soft controller, with L1 64 and L2 256 slots over a file of 4096 pages: (1) a flush whose writes
@@ -645,11 +642,11 @@ bool faults(size_t page_len)
         wrong[0] = 0;
         check<<<64, 256>>>(c, 0, 200, true, wrong);
         CK(cudaDeviceSynchronize() == cudaSuccess);
-        const size_t written = wrong_in_file(fd, page_len, 0, 200, false);  // words that changed while writes failed
+        const size_t written = wrong_in_file(fd, page_len, 0, 200, 0);  // words that changed while writes failed
         d.controller().fail_writes = false;
         xmem::flush(c, 0);
         CK(cudaDeviceSynchronize() == cudaSuccess);
-        const size_t left = wrong_in_file(fd, page_len, 0, 200, true);
+        const size_t left = wrong_in_file(fd, page_len, 0, 200, ALL);
         printf("faults, writes: error 0x%x, wrong reads after the failed flush %llu, words written by it %zu, "
                "words not written by the next flush %zu\n", e, wrong[0], written, left);
         ok = ok && e == 0x4 && !wrong[0] && !written && !left;
@@ -836,7 +833,7 @@ bool striped(size_t page_len)
     const uint64_t pages = 2050, flipped = 300;
     const unsigned nd = 3;
     auto at = [&](uint64_t p) { return (p % nd * soft_device::LBA0 + p / nd) * page_len; };  // page p in file p % nd
-    std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-stripe-XXXXXX";
+    std::string path = xmem::env_str("TMPDIR", "/tmp") + "/xmem-stripe-XXXXXX";
     std::vector<uint64_t> page(page_len / 8);
     int fd[nd];
     unsigned flushes[nd];
@@ -885,9 +882,9 @@ static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     const size_t page_len = (size_t) 1 << xmem::page_shift();
-    const uint32_t n1 = arg_u32(argc, argv, 1, 256), n2 = arg_u32(argc, argv, 2, 1024);
+    const uint32_t n1 = xmem::arg_u32(argc, argv, 1, 256, 1), n2 = xmem::arg_u32(argc, argv, 2, 1024);  // n2 0: no L2
     const uint64_t pages = xmem::arg_u64(argc, argv, 3, 8192, 1);
-    const unsigned threads = arg_u32(argc, argv, 4, 4096), nreads = arg_u32(argc, argv, 5, 64),
+    const unsigned threads = xmem::arg_u32(argc, argv, 4, 4096, 1), nreads = xmem::arg_u32(argc, argv, 5, 64, 1),
                    writers = std::min<uint64_t>(pages / 2, 2ull * (n1 + n2));  // fills take the next as many
     const int fd = patterned(pages, page_len);
     std::vector<uint64_t> page(page_len / 8);
@@ -929,15 +926,8 @@ static int run(int argc, char** argv)
                     (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && read_ahead(page_len) && parted(page_len) &&
                     races(page_len) && small_l2(page_len) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
+    cudaFree(wrong);
     return !ok;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "cache_soft: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("cache_soft", run, argc, argv); }

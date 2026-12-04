@@ -30,6 +30,7 @@ constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER 
 constexpr uint32_t NO_ROOM = CLAIMED - 1;  // l2_victim: no L2 slot can be taken now
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed
+constexpr unsigned VISIT_MAX = 32;  // the most hits one visit adds: PROMOTE (<= 96) plus one visit fits l2_hits' 7 bits
 using policy = XMEM_POLICY;       // replacement, admission and promotion decisions (policy.cuh)
 static_assert(policy::PROMOTE <= 96, "l2_hits counts up to PROMOTE - 1 + 32 below L2_REF");
 constexpr uint8_t BAD = 2;        // l1_dirty: the page's SSD read failed: never written back or kept in L2
@@ -228,9 +229,11 @@ __device__ inline bool give_up(const cache& c, uint64_t& t0)
 // error (every slot a shadow, being promoted or read in place), NO_ROOM.
 __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
+    enum : uint32_t { NOT_YET, TOOK, NOT_ADMITTED, NONE_NOW };  // the leader's outcome of a step
+    const uint32_t two_turns = 2 * c.n2 + 64;
     uint64_t t0 = 0;
     for (uint32_t step = 0;; step++) {
-        uint32_t j = 0, got = 0;
+        uint32_t j = 0, got = NOT_YET;
         if (lane_id() == leader) {
             j = atomicAdd(&c.hand[1], 1ull) % c.n2;
             const uint32_t o = vload(c.l2_owner[j]);
@@ -240,12 +243,12 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             if (f)
                 c.freq[o - 1] = policy::aged(f);
             if (o == 0)
-                got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0;
+                got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0 ? TOOK : NOT_YET;
             else if (o != CLAIMED && step == 0 && admit && !policy::admit(vload(c.freq[q]), f))
-                got = 2;  // not admitted, nothing evicted
+                got = NOT_ADMITTED;  // nothing evicted
             else if (o != CLAIMED && spare && (h & L2_REF))
                 c.l2_hits[j] = h & ~L2_REF;
-            else if (o != CLAIMED && !spare && (!dirty || !failed || step >= 2 * c.n2 + 64) &&
+            else if (o != CLAIMED && !spare && (!dirty || !failed || step >= two_turns) &&
                      lock(c, o - 1, L2 | j)) {
                 unsigned s = 0;
                 __threadfence();  // after the lock: an in-place writer's flag, set before its reference went, is seen
@@ -262,17 +265,17 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                 else {  // timed out: the SSD may still read slot j, so it is never used again (left CLAIMED)
                     c.l2_owner[j] = CLAIMED;
                     publish(c, o - 1, SSD);
-                    got = !s;
+                    got = s ? NOT_YET : TOOK;
                 }
             }
-            if (!got && step >= 2 * c.n2 + 64 && give_up(c, t0))
-                got = 2;  // a dirty q is then dropped (evict_l1), a loss c.error already reports
-            else if (!got && step >= 2 * c.n2 + 64 && !vload(*c.error))
-                got = 3;  // two turns found none to take (shadows, promotions, readers): none now
+            if (!got && step >= two_turns && give_up(c, t0))
+                got = NOT_ADMITTED;  // a dirty q is then dropped (evict_l1), a loss c.error already reports
+            else if (!got && step >= two_turns && !vload(*c.error))
+                got = NONE_NOW;  // two turns found none to take (shadows, promotions, readers)
         }
         got = shfl(mask, got, leader);
         if (got)
-            return got == 2 ? CLAIMED : got == 3 ? NO_ROOM : shfl(mask, j, leader);
+            return got == NOT_ADMITTED ? CLAIMED : got == NONE_NOW ? NO_ROOM : shfl(mask, j, leader);
     }
 }
 
@@ -376,31 +379,32 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
                                  bool acquire, bool in_place = false)
 {
     const unsigned lane = lane_id();
-    uint32_t s = 0, act = 0;  // 1: hit, 2: claimed for filling
+    enum : uint32_t { NOTHING, HIT_L1, FILL, HIT_L2 };  // what lane h found
+    uint32_t s = 0, act = NOTHING;
     if (lane == h) {
         s = (uint32_t) vload(c.where[p]);
         if ((s & TIER) == L1) {
             s = ref(c, p, n, acquire);
-            act = (s & TIER) == L1;
+            act = (s & TIER) == L1 ? HIT_L1 : NOTHING;
             if (!act)
                 unref(c, p, n);
         } else if ((s & TIER) != BUSY && lock(c, p, s))  // fails while L2 readers hold references
-            act = 2;
+            act = FILL;
         else if (in_place && (s & TIER) == L2) {
             s = ref(c, p, n);
-            act = (s & TIER) == L2 ? 3 : 0;
+            act = (s & TIER) == L2 ? HIT_L2 : NOTHING;
             if (!act)
                 unref(c, p, n);
         }
-        if (act == 1 || act == 3) {
+        if (act == HIT_L1 || act == HIT_L2) {
             i = s & ~TIER;
-            count(c, act == 1 ? L1_HITS : L2_HITS);
+            count(c, act == HIT_L1 ? L1_HITS : L2_HITS);
         }
     }
     act = shfl(mask, act, h);
     s = shfl(mask, s, h);
-    if (act != 2)
-        return act == 1 ? IN_L1 : act == 3 ? IN_L2 : BUSY_NOW;
+    if (act != FILL)
+        return act == HIT_L1 ? IN_L1 : act == HIT_L2 ? IN_L2 : BUSY_NOW;
     uint32_t q, slot = l1_victim(c, mask, h, q);
     const uint32_t j = s & ~TIER;
     if (slot != CLAIMED && q != CLAIMED && !evict_l1(c, slot, q, mask, h))
@@ -494,7 +498,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 h = vload(c.l2_hits[s & ~TIER]);
             if (l2_element && h % L2_REF < policy::PROMOTE) {
                 i = s & ~TIER, in_l2 = true;
-                c.l2_hits[i] = (h + min(32u, (unsigned) policy::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
+                c.l2_hits[i] = (h + min(VISIT_MAX, policy::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
                 f = vload(c.freq[p]);
             } else
                 unref(c, p, refs);

@@ -6,6 +6,7 @@
 #include "config.h"
 #include "extent.h"
 #include "issuer.h"
+#include "xmem/main.h"
 
 using namespace xmem::arbiter;
 static int fails = 0;
@@ -117,12 +118,4 @@ static int run()
     return fails != 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "test_extent: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("test_extent", run); }

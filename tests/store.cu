@@ -9,6 +9,7 @@
 
 #include "check.h"
 #include "xmem/store.h"
+#include "xmem/main.h"
 
 __host__ __device__ inline uint64_t word(uint64_t p, uint64_t w) { return p << 32 ^ w * 0x9E3779B97F4A7C15ull; }
 
@@ -69,12 +70,4 @@ static int run(int argc, char** argv)
     return !(right && freed);
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "store: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("store", run, argc, argv); }

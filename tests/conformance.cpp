@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "xmem/main.h"
 #include "xmem/paths/emu.h"
 #if XMEM_KIT_CUDA
 #include <cuda_runtime.h>
@@ -327,12 +328,4 @@ static int run()
     return failed ? 1 : 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "conformance: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("conformance", run); }

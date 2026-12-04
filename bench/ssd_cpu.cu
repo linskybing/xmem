@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "xmem/host.h"
+#include "xmem/main.h"
 
 using namespace xmem;
 [[noreturn]] static void fail(const std::string& s) { throw std::runtime_error(s); }
@@ -52,9 +53,10 @@ static int run(int argc, char** argv)
     const int blk = open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_EXCL);  // closed after the queue: refused while mounted or in use
     if (blk < 0)
         fail("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
-    if (!getenv("XMEM_QID"))
+    const std::string qid_s = xmem::env_str("XMEM_QID");
+    if (qid_s.empty())
         fail("set XMEM_QID to a reserved queue id (above Linux's own)");
-    const uint64_t qid = u64_in(getenv("XMEM_QID"), "XMEM_QID", 1, UINT16_MAX);
+    const uint64_t qid = u64_in(qid_s, "XMEM_QID", 1, UINT16_MAX);
     const uint32_t nsid = ns.nsid;
     const int xm = open("/dev/xmem", O_RDWR);
     if (xm < 0)
@@ -194,12 +196,4 @@ static int run(int argc, char** argv)
     return errors || check;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "ssd_cpu: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("ssd_cpu", run, argc, argv); }

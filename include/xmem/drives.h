@@ -2,12 +2,12 @@
 #pragma once
 #include <dirent.h>
 #include <unistd.h>
-#include <limits.h>
-#include <stdlib.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -56,12 +56,21 @@ inline uint64_t u64_in(const std::string& s, const std::string& what, uint64_t l
 inline double f64_in(const std::string& s, const std::string& what, double lo)
 {
     double x = 0;
-    if (!to_f64(s, x) || x < lo)
-        throw std::runtime_error("xmem: " + what + " must be a number >= " + std::to_string(lo) + ": " + s);
+    if (!to_f64(s, x) || x < lo) {
+        char bound[32];
+        snprintf(bound, sizeof bound, "%g", lo);  // to_string would print 1e-9 as 0.000000
+        throw std::runtime_error("xmem: " + what + " must be a number >= " + bound + ": " + s);
+    }
     return x;
 }
 
-// Environment variable name as such a number; def when unset.
+// Environment variable name, or def when unset or empty.
+inline std::string env_str(const char* name, const std::string& def = "")
+{
+    const char* s = getenv(name);
+    return s && *s ? s : def;
+}
+// Environment variable name as such a number; def when unset (set but empty is refused, as any other non-number).
 inline uint64_t env_u64(const char* name, uint64_t def, uint64_t lo = 0, uint64_t hi = UINT64_MAX)
 {
     const char* s = getenv(name);
@@ -77,6 +86,10 @@ inline double env_f64(const char* name, double def, double lo)
 inline uint64_t arg_u64(int argc, char** argv, int i, uint64_t def, uint64_t lo = 0, uint64_t hi = UINT64_MAX)
 {
     return i < argc ? u64_in(argv[i], "argument " + std::to_string(i), lo, hi) : def;
+}
+inline unsigned arg_u32(int argc, char** argv, int i, unsigned def, unsigned lo = 0, unsigned hi = UINT32_MAX)
+{
+    return static_cast<unsigned>(arg_u64(argc, argv, i, def, lo, hi));
 }
 
 // The comma-separated items of environment variable name, at most `most` (one per SSD: a value for an SSD that is
@@ -150,9 +163,9 @@ inline namespace_info probe(const std::string& sys, const std::string& part, con
     n.max_transfer = num(disk + "/queue/max_hw_sectors_kb") * 1024;
     n.nsid = num(disk + "/nsid");
     n.bytes = num(at + "/size") * 512;
-    n.lba0 = whole ? 0 : num(at + "/start") * 512 / n.lba_bytes;
     if (!n.lba_bytes)
         fail("logical block size 0");
+    n.lba0 = whole ? 0 : num(at + "/start") * 512 / n.lba_bytes;
     char real[PATH_MAX];
     const std::string found = realpath((disk + "/device/device").c_str(), real) ? strrchr(real, '/') + 1 : "";
     n.bdf = given.empty() ? found : given;

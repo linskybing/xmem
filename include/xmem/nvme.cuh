@@ -154,7 +154,9 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell (accepted risk for a non-PTX observer: a system fence here would cost every command)
+    // the publisher's system fence is cumulative: it covers this entry before the doorbell (accepted risk for a non-PTX
+    // observer: a system fence here would cost every command)
+    __threadfence();
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;

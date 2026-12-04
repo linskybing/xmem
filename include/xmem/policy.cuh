@@ -3,7 +3,7 @@
 // xmem header. The calls are resolved at compile time.
 // A policy must keep to this: l1_spare(false) is false and l2_spare turns false for every page as step grows (a hand
 // takes only pages that are not spared: else a warp looks for an L1 slot forever, and an L2 search ends without a slot);
-// PROMOTE is at most 96 (a slot's hits are counted in 7 bits; visit is taken as at most 32). Not the policy's, fixed in
+// PROMOTE is at most 96 (a slot's hits are counted in 7 bits; visit is taken as at most VISIT_MAX). Not the policy's, fixed in
 // cache.cuh: a hit marks its page and a hand clears the mark of a page it passes; admit is asked at most once per search,
 // at the first page the L2 hand meets if that slot holds one; an L2 search that finds no slot in two turns of the hand
 // (2 * slots + 64 steps: shadows, promotions, pages read in place) sends the page to the SSD (a dirty one written from

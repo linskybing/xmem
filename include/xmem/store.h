@@ -19,7 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
-#include <sstream>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -219,18 +219,11 @@ private:
 
     uint64_t auto_l2() const
     {
-        uint64_t avail = 0;
-        FILE* f = fopen("/proc/meminfo", "r");
-        char line[256];
-        while (f && fgets(line, sizeof line, f))
-            if (strncmp(line, "MemAvailable:", 13) == 0) {
-                if (!(std::istringstream(line + 13) >> avail))  // kB
-                    avail = 0;
-                break;
-            }
-        if (f)
-            fclose(f);
-        avail *= 1024;
+        uint64_t avail = 0;  // kB
+        std::ifstream f("/proc/meminfo");
+        for (std::string key; f >> key >> avail && key != "MemAvailable:";)
+            f.ignore(256, '\n');
+        avail = f ? avail * 1024 : 0;
         const uint64_t reserve = HOST_RESERVE, all = pages_ * page_;
         avail = avail > reserve ? avail - reserve : 0;
         if (avail >= all)

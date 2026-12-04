@@ -3,6 +3,7 @@
 
 #include "check.h"
 #include "xmem/split.h"
+#include "xmem/main.h"
 
 using namespace xmem::split;
 
@@ -42,20 +43,20 @@ static int run() {
     fastest_of b(c);
     auto index = [&](long f) { return f == 1024 ? 0 : f == H ? 1 : f == 0 ? 2 : 3; };
     std::vector<int> picks;
-    auto run = [&](const std::vector<double>& ms, int steps) {
+    auto steer = [&](const std::vector<double>& ms, int steps) {
         for (int i = 0; i < steps; i++) {
             long f = b.choose(8, H)[0];
             picks.push_back(index(f));
             b.observe(one(8, {f, H - f}, 0.5, ms[picks.back()] / 1e3));
         }
     };
-    run({10, 7, 20, 9}, 600);
+    steer({10, 7, 20, 9}, 600);
     for (int i = 0; i < 15; i++) CK(picks[i] == 0);
     CK(picks[15] == 1 && picks[16] == 2 && picks[17] == 3);
     int ones = 0, twos = 0;
     for (int i = 18; i < 600; i++) ones += picks[i] == 1, twos += picks[i] == 2;
     CK(ones >= 0.97 * 582 && twos <= 5);
-    run({10, 7, 20, 3}, 400);  // candidate 3 becomes the fastest
+    steer({10, 7, 20, 3}, 400);  // candidate 3 becomes the fastest
     int threes = 0;
     for (int i = 900; i < 1000; i++) threes += picks[i] == 3;
     CK(threes >= 90);
@@ -73,12 +74,4 @@ static int run() {
     return 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "split: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("split", run); }

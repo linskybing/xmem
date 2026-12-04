@@ -6,6 +6,7 @@
 #include "check.h"
 #include "fake_sysfs.h"
 #include "xmem/split/model.h"
+#include "xmem/main.h"
 
 using namespace xmem;
 using ids = std::vector<std::string>;
@@ -142,12 +143,4 @@ static int run()
     return 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "model: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("model", run); }
