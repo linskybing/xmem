@@ -93,6 +93,17 @@ int main()
         assert(n.bdf == "0000:01:00.0" && n.nsid == 2 && n.linux_queues == -1);
         assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme9n9", ""); }, "cannot read"));
     }
+    assert(xmem::u64_in("7", "x", 1, 9) == 7 && throws<std::runtime_error>([] { xmem::u64_in("10", "COUNT", 1, 9); }, "COUNT"));
+    assert(xmem::f64_in("0.5", "s", 0) == 0.5 && throws<std::runtime_error>([] { xmem::f64_in("-1", "SECONDS", 0); }, "SECONDS"));
+    {
+        char a0[] = "prog", a1[] = "12", a2[] = "x";
+        char* av[] = {a0, a1, a2};
+        assert(xmem::arg_u64(3, av, 1, 5, 1, 99) == 12 && xmem::arg_u64(2, av, 2, 5) == 5);  // absent: the default
+        assert(throws<std::runtime_error>([&] { xmem::arg_u64(3, av, 2, 5); }, "argument 2"));
+        setenv("XMEM_RANGE_TEST", "300", 1);
+        assert(throws<std::runtime_error>([] { xmem::env_u64("XMEM_RANGE_TEST", 0, 0, 255); }, "XMEM_RANGE_TEST"));
+        unsetenv("XMEM_RANGE_TEST");
+    }
     double f = 0;
     assert(xmem::to_f64("2.5", f) && f == 2.5 && xmem::to_f64("1e3", f) && f == 1000);
     for (const char* bad : {"", " 1", "1 ", "1x", "inf", "nan", "1e999"})

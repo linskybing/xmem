@@ -117,12 +117,8 @@ public:
         for (T& t : t_)  // the next in tag order among the tenants their own caps let go
             if (!c_.fifo && !t.q.empty() && !capped(t) && (!best || t.start < best->start))
                 best = &t;
-        if (best && !c_.fifo && !(reserve ? may_go(*best) : fits(best->q.front()))) {
-            best = nullptr;  // it waits for room; with reserve, a tenant whose start tag is not past the virtual time (it
-            for (T& t : t_)  // has not run ahead of the others) may still fill its own slice
-                if (reserve && !t.q.empty() && !capped(t) && t.start <= v_ && own_slice(t) && (!best || t.start < best->start))
-                    best = &t;
-        }
+        if (best && !c_.fifo && !(reserve ? may_go(*best) : fits(best->q.front())))
+            best = reserve ? within_own_slice() : nullptr;  // it waits for room
         if (!best)
             return false;
         out = best->q.front();
@@ -224,6 +220,16 @@ private:
         std::deque<Cmd> q;
     };
     // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
+    // With reserve, while the next in tag order waits for room: the next of the tenants whose start tag is not past the
+    // virtual time (they have not run ahead of the others) and whose head fits their own slice.
+    T* within_own_slice()
+    {
+        T* best = nullptr;
+        for (T& t : t_)
+            if (!t.q.empty() && !capped(t) && t.start <= v_ && own_slice(t) && (!best || t.start < best->start))
+                best = &t;
+        return best;
+    }
     // the tenant's own caps: its static partition (slots, and its share of a budget) or, without lending, its window
     bool capped(const T& t) const
     {

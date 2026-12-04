@@ -28,7 +28,6 @@
 #include "cpu_issuer.h"
 
 using namespace xmem::arbiter;
-using cli::die;
 using cli::now_ns;
 
 struct Spec { bool qd, idle; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
@@ -52,55 +51,55 @@ constexpr uint64_t EXTENT = 64ull << 20;
 
 static int run(int argc, char** argv)
 {
-    if (argc < 4) die("usage: bench_arbiter CONFIG SECONDS kind:op:bytes:weight:n:lo_GiB:hi_GiB [...]");
+    if (argc < 4) throw std::runtime_error("usage: bench_arbiter CONFIG SECONDS kind:op:bytes:weight:n:lo_GiB:hi_GiB [...]");
     std::ifstream cf(argv[1]);
-    if (!cf) die(std::string("open ") + argv[1]);
+    if (!cf) throw std::runtime_error(std::string("open ") + argv[1]);
     Config cfg = parse_config(cf);
-    const double secs = cli::f64_from(argv[2], "SECONDS", 1e-9);
+    const double secs = xmem::f64_in(argv[2], "SECONDS", 1e-9);
     std::vector<Spec> sp;
     for (int i = 3; i < argc; i++) {
         std::vector<std::string> f;
         for (const char* s = argv[i]; s; s = strchr(s, ':') ? strchr(s, ':') + 1 : nullptr)
             f.emplace_back(s, strcspn(s, ":"));
         if (f.size() != 7 || (f[0] != "greedy" && f[0] != "qd" && f[0] != "idle") || (f[1] != "r" && f[1] != "w"))
-            die("bad tenant " + std::string(argv[i]));
+            throw std::runtime_error("bad tenant " + std::string(argv[i]));
         Spec x{};
         x.qd = f[0] == "qd", x.idle = f[0] == "idle", x.op = f[1] == "w" ? 0x01 : 0x02;
-        x.bytes = cli::u64_in(f[2], "bytes", 4096, EXTENT);  // > 0: the generators divide by it
-        x.w = cli::f64_from(f[3], "weight", 0);
-        x.n = cli::u64_in(f[4], "n", 1, RING / 2);
-        const double lo = cli::f64_from(f[5], "lba_lo_GiB", 0), hi = cli::f64_from(f[6], "lba_hi_GiB", 0);
+        x.bytes = xmem::u64_in(f[2], "bytes", 4096, EXTENT);  // > 0: the generators divide by it
+        x.w = xmem::f64_in(f[3], "weight", 0);
+        x.n = xmem::u64_in(f[4], "n", 1, RING / 2);
+        const double lo = xmem::f64_in(f[5], "lba_lo_GiB", 0), hi = xmem::f64_in(f[6], "lba_hi_GiB", 0);
         x.lo = uint64_t(lo * (1ull << 30)), x.hi = uint64_t(hi * (1ull << 30));
         if (x.bytes % 4096 || EXTENT % x.bytes || x.hi <= x.lo || x.hi - x.lo < x.bytes)
-            die("bad tenant " + std::string(argv[i]) + ": bytes a multiple of 4096 dividing 64 MiB, at least bytes between lo and hi");
+            throw std::runtime_error("bad tenant " + std::string(argv[i]) + ": bytes a multiple of 4096 dividing 64 MiB, at least bytes between lo and hi");
         sp.push_back(x);
     }
     const char* part = getenv("ARB_PART");
-    if (!part) die("set ARB_PART");
+    if (!part) throw std::runtime_error("set ARB_PART");
     const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
     if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
-        die(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
-    if (ns.linux_queues < 0) die(std::string("cannot count Linux's queues of ") + part);
-    for (const Spec& x : sp) if (x.hi > ns.bytes) die(std::string("an LBA range is past the end of ") + part);
+        throw std::runtime_error(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
+    if (ns.linux_queues < 0) throw std::runtime_error(std::string("cannot count Linux's queues of ") + part);
+    for (const Spec& x : sp) if (x.hi > ns.bytes) throw std::runtime_error(std::string("an LBA range is past the end of ") + part);
     const unsigned qid0 = ns.linux_queues + 1;
-    const unsigned nq = cli::env_in("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = cli::env_in("ARB_QDEPTH", 63, 1, xmem::IDS);
+    const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
     const std::vector<unsigned> cores = cli::cpus("ARB_CORES", 2);  // the arbiter's, then at least one for the tenants
 
     // VRAM extents: one per tenant, pinned through xmem.ko for this controller
     CUdevice cd; CUcontext ctx;
-    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) die("CUDA context");
+    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
     const int pin_fd = open("/dev/xmem", O_RDWR);
-    if (pin_fd < 0) die("open /dev/xmem");
+    if (pin_fd < 0) throw std::runtime_error("open /dev/xmem");
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
     const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     for (uint32_t t = 0; t < sp.size(); t++) {
         CUmemGenericAllocationHandle h; CUdeviceptr va; int vfd;
-        if (cuMemCreate(&h, EXTENT, &prop, 0) || cuMemAddressReserve(&va, EXTENT, 0, 0, 0) || cuMemMap(va, EXTENT, 0, h, 0)) die("VRAM");
+        if (cuMemCreate(&h, EXTENT, &prop, 0) || cuMemAddressReserve(&va, EXTENT, 0, 0, 0) || cuMemMap(va, EXTENT, 0, h, 0)) throw std::runtime_error("VRAM");
         CUmemAccessDesc a{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-        if (cuMemSetAccess(va, EXTENT, &a, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) die("VRAM access");
+        if (cuMemSetAccess(va, EXTENT, &a, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("VRAM access");
         std::vector<uint64_t> vb(EXTENT / GPU_PAGE);
         xmem::xmem_pin p{vfd, 0, EXTENT, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
-        if (ioctl(pin_fd, XMEM_PIN, &p)) die("pin VRAM");
+        if (ioctl(pin_fd, XMEM_PIN, &p)) throw std::runtime_error("pin VRAM");
         close(vfd);
         ex.add({t, EXTENT, vb});
         ex.drive(t, {ns.lba0, ns.bytes / ns.lba_bytes});  // the whole of ARB_PART; each tenant's range is kept by its generator below
@@ -146,8 +145,9 @@ static int run(int argc, char** argv)
         cli::pin_to(cores[0]);
         try {
             while (!stop) serve(rp, ex, q, rec, now_ns(), st);
-        } catch (const std::exception& e) {
-            die(e.what());  // exit: closing /dev/xmem deletes the queues
+        } catch (const std::exception& e) {  // no way back to main from this thread: report and end the process
+            fprintf(stderr, "bench_arbiter: %s\n", e.what());
+            std::_Exit(1);  // closing /dev/xmem deletes the queues
         }
     });
     std::this_thread::sleep_for(std::chrono::seconds(1));  // warm-up: calibration settles, queues fill
@@ -182,10 +182,10 @@ static int run(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
-    cli::prog = "bench_arbiter";
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {
-        die(e.what());  // exit: closing the issuer's /dev/xmem deletes the queues before any pin goes
+        fprintf(stderr, "bench_arbiter: %s\n", e.what());
+        return 1;
     }
 }

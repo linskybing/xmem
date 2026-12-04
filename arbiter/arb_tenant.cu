@@ -20,57 +20,54 @@
 #include "xproc.h"
 
 using namespace xmem::arbiter;
-using cli::die;
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
-    cli::prog = "arb_tenant";
-    if (argc != 8) die("usage: arb_tenant ID greedy|qd r|w BYTES N LBA_SPAN_GiB SECONDS");
+    if (argc != 8) throw std::runtime_error("usage: arb_tenant ID greedy|qd r|w BYTES N LBA_SPAN_GiB SECONDS");
     const std::string kind = argv[2], ops = argv[3];
-    if ((kind != "greedy" && kind != "qd") || (ops != "r" && ops != "w")) die("KIND greedy|qd, OP r|w");
-    const uint32_t id = cli::u64_in(argv[1], "ID", 0, UINT32_MAX);
+    if ((kind != "greedy" && kind != "qd") || (ops != "r" && ops != "w")) throw std::runtime_error("KIND greedy|qd, OP r|w");
+    const uint32_t id = xmem::u64_in(argv[1], "ID", 0, UINT32_MAX);
     const bool qd = kind == "qd";
     const uint8_t op = ops == "w" ? 0x01 : 0x02;
-    const uint64_t ext = cli::env_in("ARB_EXTENT_MB", 64, 1, 1024) << 20;
-    const uint32_t bytes = cli::u64_in(argv[4], "BYTES", 4096, ext);
-    const unsigned n = cli::u64_in(argv[5], "N", 1, XRING - 1);
-    const uint64_t span = uint64_t(cli::f64_from(argv[6], "LBA_SPAN_GiB", 0) * (1ull << 30));
-    const double secs = cli::f64_from(argv[7], "SECONDS", 1e-9), warm = cli::env_f64("ARB_WARM", 2, 0);
+    const uint64_t ext = xmem::env_u64("ARB_EXTENT_MB", 64, 1, 1024) << 20;
+    const uint32_t bytes = xmem::u64_in(argv[4], "BYTES", 4096, ext);
+    const unsigned n = xmem::u64_in(argv[5], "N", 1, XRING - 1);
+    const uint64_t span = uint64_t(xmem::f64_in(argv[6], "LBA_SPAN_GiB", 0) * (1ull << 30));
+    const double secs = xmem::f64_in(argv[7], "SECONDS", 1e-9), warm = xmem::env_f64("ARB_WARM", 2, 0);
     const char* sockp = getenv("ARB_SOCK");
     const char* part = getenv("ARB_PART");
-    if (!sockp || !part || bytes % 4096 || ext % bytes || span < bytes) die("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
-    if (getenv("ARB_CORE")) cli::pin_to(cli::env_in("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
-    xmem::namespace_info ns;
-    try { ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : ""); } catch (const std::exception& e) { die(e.what()); }
+    if (!sockp || !part || bytes % 4096 || ext % bytes || span < bytes) throw std::runtime_error("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
+    if (getenv("ARB_CORE")) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
+    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
 
     CUdevice cd; CUcontext ctx;
-    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) die("CUDA context");
+    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
     const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     CUmemGenericAllocationHandle h; int vfd;
-    if (cuMemCreate(&h, ext, &prop, 0)) die("cuMemCreate");
-    if (cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) die("export");
+    if (cuMemCreate(&h, ext, &prop, 0)) throw std::runtime_error("cuMemCreate");
+    if (cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("export");
     CUdeviceptr va;
     CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-    if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) die("map");
+    if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) throw std::runtime_error("map");
     const int xfd = open("/dev/xmem", O_RDWR);
     std::vector<uint64_t> vb(ext / GPU_PAGE);
     xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
-    if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) die(std::string("pin: ") + strerror(errno));
+    if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) throw std::runtime_error(std::string("pin: ") + strerror(errno));
 
     const int s = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un a = addr(sockp);
-    for (int i = 0; connect(s, (sockaddr*) &a, sizeof a); i++) { if (i > 600) die("connect"); usleep(100000); }
+    for (int i = 0; connect(s, (sockaddr*) &a, sizeof a); i++) { if (i > 600) throw std::runtime_error("connect"); usleep(100000); }
     Hello hl{id, ext};
     const int fds[2] = {vfd, xfd};
     send_fds(s, &hl, sizeof hl, fds, 2);
-    if (send(s, vb.data(), vb.size() * 8, MSG_NOSIGNAL) != ssize_t(vb.size() * 8)) die("send bus addresses");
+    if (send(s, vb.data(), vb.size() * 8, MSG_NOSIGNAL) != ssize_t(vb.size() * 8)) throw std::runtime_error("send bus addresses");
     Reply rp{};
-    if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0 || !rp.lba) die("refused by the server");
+    if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0 || !rp.lba) throw std::runtime_error("refused by the server");
     rp.shm[sizeof rp.shm - 1] = 0;
     const uint32_t extent = rp.ok - 1;
     XRings* r = map_rings(rp.shm, false);
     char go;
-    if (recv(s, &go, 1, MSG_WAITALL) != 1) die("no start");
+    if (recv(s, &go, 1, MSG_WAITALL) != 1) throw std::runtime_error("no start");
 
     std::mt19937_64 rng(id + 1);
     std::vector<double> sent(XRING), lat;
@@ -104,4 +101,14 @@ int main(int argc, char** argv)
            rate, rate * bytes / 1e9, lat.empty() ? 0.0 : lat[lat.size() / 2], lat.empty() ? 0.0 : lat[lat.size() * 99 / 100],
            gap / 1e6, rejected);
     return 0;  // closing the socket tells the server this tenant is gone
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "arb_tenant: %s\n", e.what());
+        return 1;
+    }
 }

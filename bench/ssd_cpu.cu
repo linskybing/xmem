@@ -28,72 +28,71 @@
 #include "xmem/host.h"
 
 using namespace xmem;
-[[noreturn]] static void die(const std::string& s) { fprintf(stderr, "ssd_cpu: %s\n", s.c_str()); exit(1); }
+[[noreturn]] static void fail(const std::string& s) { throw std::runtime_error(s); }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     if (argc != 6)
-        die("usage: ssd_cpu BYTES DEPTH SECONDS FIRST LEN");
-    uint64_t bytes, d64, first, len;
-    double seconds;
-    if (!to_u64(argv[1], bytes) || !to_u64(argv[2], d64) || !to_f64(argv[3], seconds) || !to_u64(argv[4], first) ||
-        !to_u64(argv[5], len) || bytes < 4096 || bytes > 65536 || (bytes & (bytes - 1)) || d64 < 1 || d64 > IDS ||
-        !(seconds > 0) || len < bytes || first % bytes || first + len < first)
-        die("BYTES 4096..65536 (power of two), DEPTH 1..63, SECONDS > 0, FIRST a multiple of BYTES, LEN >= BYTES");
-    const unsigned depth = d64;
+        fail("usage: ssd_cpu BYTES DEPTH SECONDS FIRST LEN");
+    const uint64_t bytes = u64_in(argv[1], "BYTES", 4096, 65536), first = u64_in(argv[4], "FIRST"), len = u64_in(argv[5], "LEN", bytes);
+    const unsigned depth = u64_in(argv[2], "DEPTH", 1, IDS);
+    const double seconds = f64_in(argv[3], "SECONDS", 0);
+    if ((bytes & (bytes - 1)) || !(seconds > 0) || first % bytes || first + len < first)
+        fail("BYTES a power of two, SECONDS > 0, FIRST a multiple of BYTES");
     const std::vector<std::string> parts = xmem::parts();
     const std::vector<std::string> nvme = env_list("XMEM_NVME", 1);
-    uint64_t qid = 0;
     if (parts.size() != 1)
-        die("set XMEM_PART to one partition or namespace");
-    namespace_info ns;
-    try { ns = probe("/sys", parts[0], nvme.empty() ? "" : nvme[0]); } catch (const std::exception& e) { die(e.what()); }
+        fail("set XMEM_PART to one partition or namespace");
+    const namespace_info ns = probe("/sys", parts[0], nvme.empty() ? "" : nvme[0]);
     const uint64_t lba = ns.lba_bytes, lba0 = ns.lba0;
     const uint32_t dma_dev = ns.pci;
     const std::string bdf = ns.bdf;
     if (first + len > ns.bytes || bytes % lba)
-        die("range past the end of the device, or BYTES not a multiple of its LBA size");
-    if (open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
-        die("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
-    if (!getenv("XMEM_QID") || !to_u64(getenv("XMEM_QID"), qid) || !qid || qid > 0xffff)
-        die("set XMEM_QID to a reserved queue id (above Linux's own), at most 65535");
+        fail("range past the end of the device, or BYTES not a multiple of its LBA size");
+    const int blk = open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_EXCL);  // closed after the queue: refused while mounted or in use
+    if (blk < 0)
+        fail("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
+    if (!getenv("XMEM_QID"))
+        fail("set XMEM_QID to a reserved queue id (above Linux's own)");
+    const uint64_t qid = u64_in(getenv("XMEM_QID"), "XMEM_QID", 1, UINT16_MAX);
     const uint32_t nsid = ns.nsid;
     const int xm = open("/dev/xmem", O_RDWR);
     if (xm < 0)
-        die("open /dev/xmem");
+        fail("open /dev/xmem");
 
     // VRAM: DEPTH read buffers of BYTES, exported and pinned as host.h does (works with the fd and the stock kernel paths).
-    cuInit(0);
-    CUdevice cd; CUcontext ctx;
-    cuDeviceGet(&cd, 0); cuDevicePrimaryCtxRetain(&ctx, cd); cuCtxSetCurrent(ctx);  // cuCtxCreate changed its arguments in CUDA 13
+    CUdevice cd; CUcontext ctx;  // the primary context: cuCtxCreate changed its arguments in CUDA 13
+    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx))
+        fail("CUDA context");
     const CUmemAllocationProp prop = p2p_vram(cd);
     size_t gran;
-    cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM))
+        fail("allocation granularity");
     const size_t vlen = (depth * bytes + gran - 1) / gran * gran;
     CUmemGenericAllocationHandle h; CUdeviceptr vram; int vfd;
     if (cuMemCreate(&h, vlen, &prop, 0) || cuMemAddressReserve(&vram, vlen, 0, 0, 0) || cuMemMap(vram, vlen, 0, h, 0))
-        die("VRAM allocation");
+        fail("VRAM allocation");
     CUmemAccessDesc access_desc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
     if (cuMemSetAccess(vram, vlen, &access_desc, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0))
-        die("VRAM access / export");
+        fail("VRAM access / export");
     std::vector<uint64_t> vbus(vlen >> 16);
     xmem_pin pin{vfd, 0, vlen, (uint64_t) vbus.data(), dma_dev, 0, (uint64_t) vram};
     if (ioctl(xm, XMEM_PIN, &pin))
-        die("pin VRAM");
+        fail("pin VRAM");
     if (cuMemsetD8(vram, 0xa5, vlen))  // a read that never lands keeps the pattern
-        die("fill VRAM");
+        fail("fill VRAM");
     auto vaddr = [&](uint64_t off) { return vbus[off >> 16] + (off & 0xffff); };
 
     // Host RAM: SQ page, CQ page, one PRP list page per buffer.
     const size_t hpages = 2 + depth, hlen = hpages * 4096;
     uint8_t* host = (uint8_t*) aligned_alloc(4096, hlen);
     if (!host)
-        die("host RAM");
+        fail("host RAM");
     memset(host, 0, hlen);
     std::vector<uint64_t> hbus(hpages);
     xmem_host hp{(uint64_t) host, hlen, (uint64_t) hbus.data(), dma_dev, 0};
     if (ioctl(xm, XMEM_HOST, &hp))
-        die("pin host RAM");
+        fail("pin host RAM");
     uint32_t* sq = (uint32_t*) host;
     const volatile uint32_t* cq = (const uint32_t*) (host + 4096);
     const unsigned pieces = bytes / 4096;
@@ -109,21 +108,21 @@ int main(int argc, char** argv)
     const std::string res = "/sys/bus/pci/devices/" + bdf + "/resource0";
     const int r = open(res.c_str(), O_RDWR | O_SYNC);
     if (r < 0)
-        die("open " + res);
+        fail("open " + res);
     void* regs = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
     if (regs == MAP_FAILED)
-        die("map " + res);
+        fail("map " + res);
     const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
     munmap(regs, 4096);
     const size_t dlen = ((2 * qid + 2) * stride + 4095) / 4096 * 4096;
     uint8_t* db = (uint8_t*) mmap(nullptr, dlen, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
     if (db == MAP_FAILED)
-        die("map doorbells");
+        fail("map doorbells");
     volatile uint32_t* sq_db = (uint32_t*) (db + 2 * qid * stride);
     volatile uint32_t* cq_db = (uint32_t*) (db + (2 * qid + 1) * stride);
     xmem_queue x{dma_dev, (uint16_t) qid, (uint16_t) QD, hbus[0], hbus[1]};
     if (ioctl(xm, XMEM_QUEUE, &x))
-        die("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
+        fail("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
 
     std::mt19937_64 rng(1);
     const uint64_t slots = len / bytes;
@@ -191,5 +190,16 @@ int main(int argc, char** argv)
     printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, reads / t,
            reads * bytes / t / 1e9, errors, check);
     close(xm);  // deletes the queue before the memory it uses is unpinned
+    close(blk);
     return errors || check;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ssd_cpu: %s\n", e.what());
+        return 1;
+    }
 }

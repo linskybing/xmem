@@ -37,10 +37,10 @@ inline XRings* map_rings(const std::string& name, bool create, uid_t owner = (ui
     if (create) shm_unlink(name.c_str());
     const int fd = shm_open(name.c_str(), create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
     if (fd < 0) throw std::runtime_error("shm_open " + name);
-    if (create && owner != (uid_t) -1 && fchown(fd, owner, (gid_t) -1)) { close(fd); throw std::runtime_error("fchown " + name); }
-    if (create && ftruncate(fd, sizeof(XRings))) throw std::runtime_error("ftruncate " + name);
-    void* p = mmap(nullptr, sizeof(XRings), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    const bool sized = !create || ((owner == (uid_t) -1 || !fchown(fd, owner, (gid_t) -1)) && !ftruncate(fd, sizeof(XRings)));
+    void* p = sized ? mmap(nullptr, sizeof(XRings), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
+    if (!sized) throw std::runtime_error("fchown / ftruncate " + name);
     if (p == MAP_FAILED) throw std::runtime_error("mmap " + name);
     return create ? new (p) XRings() : (XRings*) p;
 }
@@ -54,12 +54,14 @@ inline sockaddr_un addr(const std::string& path)
     return a;
 }
 
-// Data plus up to 4 fds in one message (SCM_RIGHTS).
+constexpr unsigned MAX_FDS = 4;  // fds one message carries
+
+// Data plus up to MAX_FDS fds in one message (SCM_RIGHTS).
 inline void send_fds(int sock, const void* data, size_t len, const int* fds, unsigned n)
 {
-    if (n > 4) throw std::invalid_argument("send_fds: at most 4 fds");
-    iovec io{(void*) data, len};
-    char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
+    if (n > MAX_FDS) throw std::invalid_argument("send_fds: too many fds");
+    iovec io{const_cast<void*>(data), len};  // sendmsg only reads it
+    char ctl[CMSG_SPACE(MAX_FDS * sizeof(int))] = {};
     msghdr m{};
     m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = CMSG_SPACE(n * sizeof(int));
     cmsghdr* c = CMSG_FIRSTHDR(&m);
@@ -68,18 +70,18 @@ inline void send_fds(int sock, const void* data, size_t len, const int* fds, uns
     if (sendmsg(sock, &m, MSG_NOSIGNAL) != (ssize_t) len) throw std::runtime_error("sendmsg");
 }
 
-// Returns how many fds came (into fds[0..3]), or -1.
+// Returns how many fds came (into fds[0 .. MAX_FDS - 1]), or -1.
 inline int recv_fds(int sock, void* data, size_t len, int* fds)
 {
     iovec io{data, len};
-    char ctl[CMSG_SPACE(4 * sizeof(int))] = {};
+    char ctl[CMSG_SPACE(MAX_FDS * sizeof(int))] = {};
     msghdr m{};
     m.msg_iov = &io, m.msg_iovlen = 1, m.msg_control = ctl, m.msg_controllen = sizeof ctl;
     const ssize_t got = recvmsg(sock, &m, MSG_WAITALL);
     cmsghdr* c = got < 0 ? nullptr : CMSG_FIRSTHDR(&m);
     int n = 0;
     if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-        n = std::min(4, int((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)));
+        n = std::min(int(MAX_FDS), int((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)));
         memcpy(fds, CMSG_DATA(c), n * sizeof(int));
     }
     if (got == (ssize_t) len && n) return n;

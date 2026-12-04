@@ -30,15 +30,15 @@
 #include "xproc.h"
 
 using namespace xmem::arbiter;
-using cli::die;
+constexpr time_t HELLO_SECONDS = 2;  // a client's hello must arrive within this
 
 static int run(int argc, char** argv)
 {
-    if (argc < 4) die("usage: arb_server CONFIG SECONDS weight:lo_GiB:hi_GiB[:uid] [...]");
+    if (argc < 4) throw std::runtime_error("usage: arb_server CONFIG SECONDS weight:lo_GiB:hi_GiB[:uid] [...]");
     std::ifstream cf(argv[1]);
-    if (!cf) die("open config");
+    if (!cf) throw std::runtime_error("open config");
     Config cfg = parse_config(cf);
-    const double secs = cli::f64_from(argv[2], "SECONDS", 0);
+    const double secs = xmem::f64_in(argv[2], "SECONDS", 0);
     struct T { double w; uint64_t lo, hi; uid_t uid; int sock = -1; XRings* r = nullptr; bool dead = false; };
     std::vector<T> ts;
     bool any_uid = false;
@@ -46,27 +46,27 @@ static int run(int argc, char** argv)
         std::vector<std::string> f;
         for (const char* s = argv[i]; s; s = strchr(s, ':') ? strchr(s, ':') + 1 : nullptr)
             f.emplace_back(s, strcspn(s, ":"));
-        if (f.size() != 3 && f.size() != 4) die(std::string("bad tenant ") + argv[i]);
-        const double lo = cli::f64_from(f[1], "lba_lo_GiB", 0), hi = cli::f64_from(f[2], "lba_hi_GiB", 0);
-        if (!(lo < hi)) die(std::string("bad tenant ") + argv[i]);
-        const uid_t uid = f.size() == 4 ? uid_t(cli::u64_in(f[3], "uid", 0, uid_t(-2))) : geteuid();
+        if (f.size() != 3 && f.size() != 4) throw std::runtime_error(std::string("bad tenant ") + argv[i]);
+        const double lo = xmem::f64_in(f[1], "lba_lo_GiB", 0), hi = xmem::f64_in(f[2], "lba_hi_GiB", 0);
+        if (!(lo < hi)) throw std::runtime_error(std::string("bad tenant ") + argv[i]);
+        const uid_t uid = f.size() == 4 ? uid_t(xmem::u64_in(f[3], "uid", 0, uid_t(-2))) : geteuid();
         any_uid = any_uid || f.size() == 4;
-        ts.push_back({cli::f64_from(f[0], "weight", 0), uint64_t(lo * (1ull << 30)), uint64_t(hi * (1ull << 30)), uid});
+        ts.push_back({xmem::f64_in(f[0], "weight", 0), uint64_t(lo * (1ull << 30)), uint64_t(hi * (1ull << 30)), uid});
     }
     const char* part = getenv("ARB_PART");
     const char* sockp = getenv("ARB_SOCK");
-    if (!part || !sockp) die("set ARB_PART and ARB_SOCK");
+    if (!part || !sockp) throw std::runtime_error("set ARB_PART and ARB_SOCK");
     const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
     if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
-        die(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
-    if (ns.linux_queues < 0) die(std::string("cannot count Linux's queues of ") + part);
-    for (const T& t : ts) if (t.hi > ns.bytes) die(std::string("an LBA range is past the end of ") + part);
+        throw std::runtime_error(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
+    if (ns.linux_queues < 0) throw std::runtime_error(std::string("cannot count Linux's queues of ") + part);
+    for (const T& t : ts) if (t.hi > ns.bytes) throw std::runtime_error(std::string("an LBA range is past the end of ") + part);
     const unsigned qid0 = ns.linux_queues + 1;
-    const unsigned nq = cli::env_in("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = cli::env_in("ARB_QDEPTH", 63, 1, xmem::IDS);
-    const double warm = cli::env_f64("ARB_WARM", 2, 0);
+    const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
+    const double warm = xmem::env_f64("ARB_WARM", 2, 0);
 
     CUdevice cd; CUcontext ctx;
-    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) die("CUDA context");
+    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
 
@@ -77,12 +77,12 @@ static int run(int argc, char** argv)
     const mode_t mask = umask(077);  // born 0600: no moment in which another user could connect
     const bool bound = ls >= 0 && !bind(ls, (sockaddr*) &a, sizeof a);
     umask(mask);
-    if (!bound || listen(ls, 16) || (any_uid && chmod(sockp, 0666))) die("listen on " + std::string(sockp));
+    if (!bound || listen(ls, 16) || (any_uid && chmod(sockp, 0666))) throw std::runtime_error("listen on " + std::string(sockp));
     struct stat xs{};
-    if (stat("/dev/xmem", &xs)) die("stat /dev/xmem");
+    if (stat("/dev/xmem", &xs)) throw std::runtime_error("stat /dev/xmem");
     for (size_t got = 0; got < ts.size();) {
         const int s = accept(ls, nullptr, nullptr);
-        if (s < 0) die("accept");
+        if (s < 0) throw std::runtime_error("accept");
         ucred pc{};
         socklen_t pl = sizeof pc;
         const auto waiting = [&](const T& t) { return t.sock < 0 && t.uid == pc.uid; };
@@ -90,10 +90,10 @@ static int run(int argc, char** argv)
             close(s);  // a user no unregistered tenant names is turned away before anything is read
             continue;
         }
-        const timeval tv{2, 0};  // a client that connects and sends nothing must not hold registration up
+        const timeval tv{HELLO_SECONDS, 0};  // a client that connects and sends nothing must not hold registration up
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         Hello h{};
-        int fds[4] = {-1, -1, -1, -1};
+        int fds[MAX_FDS] = {-1, -1, -1, -1};
         const int nf = recv_fds(s, &h, sizeof h, fds);
         Reply rp{0, ns.lba_bytes, {}};
         CUmemGenericAllocationHandle mh = 0;
@@ -138,7 +138,7 @@ static int run(int argc, char** argv)
     std::vector<double> w;
     for (const T& t : ts) w.push_back(t.w);
     Wfq q(cfg, w);
-    if (getenv("ARB_CORE")) cli::pin_to(cli::env_in("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
+    if (getenv("ARB_CORE")) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
     std::vector<XRings*> rings(ts.size());
     for (uint32_t i = 0; i < ts.size(); i++) {
         const char go = 1;
@@ -187,11 +187,11 @@ static int run(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
-    cli::prog = "arb_server";
     signal(SIGPIPE, SIG_IGN);  // a tenant that closes its socket must not end the server
     try {
         return run(argc, argv);
-    } catch (const std::exception& e) {
-        die(e.what());  // exit: closing the issuer's /dev/xmem deletes the queues before any pin goes
+    } catch (const std::exception& e) {  // unwound: the issuer closed its /dev/xmem, which deleted its queues
+        fprintf(stderr, "arb_server: %s\n", e.what());
+        return 1;
     }
 }
