@@ -39,11 +39,12 @@ struct nvme_queue {                // in VRAM; zero everything but the pointers
 
 template <class T> __device__ inline T vload(const T& x) { return *(const volatile T*) &x; }
 
-// Takes every new completion; caller holds cq_lock.
+// Takes the new completions, at most QD - 1 (as many as a controller may post past the head doorbell, so one call ends
+// even with a controller that ignores the doorbell); caller holds cq_lock.
 __device__ inline void nvme_reap(nvme_queue& q)
 {
     unsigned h = vload(q.cq_head), n = 0;
-    for (;; h++, n++) {
+    for (; n < QD - 1; h++, n++) {
         const uint32_t dw3 = q.cq[h % QD * 4 + 3];
         if ((dw3 >> 16 & 1) == (h / QD & 1))  // phase still from the previous pass
             break;
@@ -72,10 +73,11 @@ __device__ inline void nvme_reap(nvme_queue& q)
     __threadfence();
 }
 
-// Takes the new completions unless another thread is doing so; false then.
+// Takes the new completions unless another thread is doing so; false then. The lock is taken with acquire: cq_head
+// and the entries are read after the previous holder's writes.
 __device__ inline bool nvme_try_reap(nvme_queue& q)
 {
-    if (vload(q.cq_lock) || atomicCAS(&q.cq_lock, 0, 1))  // test, then test-and-set
+    if (vload(q.cq_lock) || cas_acquire(&q.cq_lock, 0, 1))  // test, then test-and-set
         return false;
     nvme_reap(q);
     atomicExch(&q.cq_lock, 0);
@@ -120,12 +122,12 @@ __device__ inline unsigned long long nvme_claim(nvme_queue& q)
     const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
-    while (vload(q.free[id]) != gen) {
-        nvme_try_reap(q);
+    while (vload(q.free[id]) != gen) {  // checked again after every reap, before the deadline
         if (now() - t0 > TIMEOUT_NS || vload(q.dead)) {
             timed_out(q);  // its ring entry is never written: nothing after it is published
             return NO_POS;
         }
+        nvme_try_reap(q);
     }
     return pos;
 }
@@ -152,7 +154,7 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell
+    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell (accepted risk for a non-PTX observer: a system fence here would cost every command)
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;
@@ -177,12 +179,13 @@ __device__ inline unsigned nvme_take(nvme_queue& q, unsigned long long pos)
 {
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
-    while (vload(q.done[id]) != DONE * (gen + 1)) {
-        if (!nvme_try_reap(q))
-            __nanosleep(128);
+    while (vload(q.done[id]) != DONE * (gen + 1)) {  // checked again after every reap, before the deadline
         if (now() - t0 > TIMEOUT_NS)
             return timed_out(q);
+        if (!nvme_try_reap(q))
+            __nanosleep(128);
     }
+    __threadfence();  // status after done
     const unsigned s = vload(q.status[id]);
     __threadfence();
     atomicExch(&q.free[id], gen + 1);
@@ -194,11 +197,11 @@ __device__ inline unsigned nvme_result(nvme_queue& q, const unsigned* result)
 {
     const uint64_t t0 = now();
     unsigned s;
-    while (!(s = vload(*result))) {
-        if (!nvme_try_reap(q))
-            __nanosleep(128);
+    while (!(s = vload(*result))) {  // checked again after every reap, before the deadline; the status is this word itself
         if (now() - t0 > TIMEOUT_NS)
             return timed_out(q);
+        if (!nvme_try_reap(q))
+            __nanosleep(128);
     }
     return s - 1;
 }
