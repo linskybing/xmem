@@ -890,6 +890,14 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
     return cudaMemset(m - total, 0, total);
 }
 
+// Frees what alloc_state and set_slots allocated (alloc_state's arrays are one block starting at where).
+inline void free_state(cache& c)
+{
+    cudaFree(c.where);
+    cudaFree((void*) c.bus);
+    c.where = nullptr, c.bus = nullptr;
+}
+
 // Warm start: L2 slots 0..m-1 already hold logical pages page[0..m-1] (written into c.l2 by the caller). dirty: the SSD
 // does not hold them (they reach it only if evicted or flushed). The L2 hand starts at m, so free slots go first. Call
 // after alloc_state and before any kernel uses the cache.

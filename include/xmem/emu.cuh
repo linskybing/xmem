@@ -95,13 +95,42 @@ struct emu_device {
     emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr,
                uint8_t* l2 = nullptr)
     {
+        try {
+            setup(n1, n2, nq, pages, host_disk, image, l2);
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~emu_device() { release(); }
+    emu_device(const emu_device&) = delete;
+    emu_device& operator=(const emu_device&) = delete;
+
+    // Starts the controller (iops, bytes_per_s: 0 for no ceiling); it runs until stop_controller().
+    void start(uint64_t lat_ns, uint64_t iops, uint64_t bytes_per_s = 0)
+    {
+        running_ = true;
+        cudaMemset(stop, 0, 4), cudaMemset(clock, 0, 8);
+        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
+                                          bytes_per_s ? 1000000000000ull / bytes_per_s : 0, clock, stop);
+    }
+    void stop_controller()
+    {
+        cudaMemset(stop, 1, 4);  // legacy stream: runs beside the controller's non-blocking stream
+        cudaStreamSynchronize(stream);
+        running_ = false;
+    }
+
+private:
+    void setup(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk, uint8_t* image, uint8_t* l2)
+    {
         c.nd = 1, c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid[0] = 1, c.shift = xmem::page_shift();
         const size_t page = xmem::page_bytes(c);
-        uint8_t *sq, *lists, *dlists, *dsq;
-        uint32_t *db, *cq;
+        uint8_t *dlists, *dsq;
+        own_disk_ = !image, host_disk_ = host_disk;
         if (cudaMalloc(&c.l1, n1 * page) ||
-            (!l2 && cudaHostAlloc(&l2, xmem::pieces(c, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
-            cudaHostGetDevicePointer(&c.l2, l2, 0) ||
+            (!l2 && cudaHostAlloc(&own_l2_, xmem::pieces(c, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
+            cudaHostGetDevicePointer(&c.l2, l2 ? l2 : own_l2_, 0) ||
             cudaHostAlloc(&lists, xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
@@ -138,16 +167,24 @@ struct emu_device {
         xmem::log_write_ordering();
     }
 
-    // Starts the controller (iops, bytes_per_s: 0 for no ceiling); it runs until stop_controller().
-    void start(uint64_t lat_ns, uint64_t iops, uint64_t bytes_per_s = 0)
+    // The controller stopped, then everything this device allocated freed (not the caller's image or L2).
+    void release()
     {
-        cudaMemset(stop, 0, 4), cudaMemset(clock, 0, 8);
-        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
-                                          bytes_per_s ? 1000000000000ull / bytes_per_s : 0, clock, stop);
+        if (running_)
+            stop_controller();
+        cudaDeviceSynchronize();
+        xmem::free_state(c);
+        cudaFree(c.l1), cudaFree(c.q), cudaFree(eq), cudaFree(stop), cudaFree(clock), cudaFree(db), cudaFree(cq);
+        cudaFreeHost(own_l2_), cudaFreeHost(lists), cudaFreeHost(sq);
+        if (own_disk_)
+            host_disk_ ? cudaFreeHost(disk) : cudaFree(disk);
+        if (stream)
+            cudaStreamDestroy(stream);
+        c.l1 = nullptr, c.q = nullptr, eq = nullptr, stop = nullptr, clock = nullptr, db = nullptr, cq = nullptr;
+        own_l2_ = lists = sq = disk = nullptr, stream = nullptr;
     }
-    void stop_controller()
-    {
-        cudaMemset(stop, 1, 4);  // legacy stream: runs beside the controller's non-blocking stream
-        cudaStreamSynchronize(stream);
-    }
+
+    uint8_t *own_l2_ = nullptr, *lists = nullptr, *sq = nullptr;  // host RAM: L2 unless given, PRP lists, submission rings
+    uint32_t *db = nullptr, *cq = nullptr;                         // doorbells, completion rings
+    bool own_disk_ = false, host_disk_ = false, running_ = false;
 };
