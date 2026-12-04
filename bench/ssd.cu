@@ -14,7 +14,7 @@
 #include <cstring>
 #include <memory>
 
-#include "xmem/drives.h"
+#include "xmem/options.h"
 #include "../tests/softnvme.h"
 #include "xmem/host.h"
 #include "xmem/main.h"
@@ -64,13 +64,11 @@ static int run(int argc, char** argv)
                reads = xmem::arg_u32(argc, argv, 6, 256, 0),
                hot = xmem::arg_u32(argc, argv, 7, 50, 0, 100);
     const bool soft = !xmem::env_str("XMEM_SOFT").empty();
-    if (soft)
-        setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     std::unique_ptr<xmem::device> hw;
     std::unique_ptr<soft_device> sw;
     if (soft) {
         std::vector<int> fds;
-        for (const std::string& part : xmem::parts()) {
+        for (const std::string& part : xmem::checked_parts(xmem::options::from_env().drives.parts)) {
             const std::string dev = "/dev/" + part;
             fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
             if (fds.back() < 0)
@@ -79,10 +77,10 @@ static int run(int argc, char** argv)
         for (int fd : fds)
             if (lseek(fd, 0, SEEK_END) < (off_t) ((pages + fds.size() - 1) / fds.size() << xmem::page_shift()))
                 throw std::runtime_error("xmem: a partition of XMEM_PART is smaller than its share of the array");
-        sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, 0);  // pages from block 0, as the SSD path
+        sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, xmem::page_shift(), 0);  // pages from block 0, as the SSD path
     } else
-        hw = std::make_unique<xmem::device>(n1, n2, pages);
-    const xmem::cache& c = soft ? sw->get() : hw->get();
+        hw = std::make_unique<xmem::device>(n1, n2, pages, nullptr, xmem::drive_options::from_env());
+    const xmem::cache& c = sw ? sw->get() : hw->get();
     unsigned long long* out;
     cudaMallocManaged(&out, 8);
     *out = 0;

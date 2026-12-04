@@ -7,8 +7,8 @@
 struct plain_clock : xmem::clock_policy {
     __device__ static bool admit(uint8_t, uint8_t) { return true; }
 };
-#define XMEM_POLICY plain_clock
+#define CACHE_SOFT_POLICY plain_clock
 
 #include "cache_soft.cu"
 
-static_assert(std::is_same<xmem::policy, plain_clock>::value, "the policy named by XMEM_POLICY is the one in use");
+static_assert(std::is_same<test_cache::policy, plain_clock>::value, "the policy named for cache_soft is the one in use");

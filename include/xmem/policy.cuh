@@ -1,6 +1,6 @@
-// The cache's replacement, admission and promotion decisions; cache.cuh applies them. To plug another policy, derive
-// from clock_policy (or write a type with the same members) and define XMEM_POLICY to it before including any other
-// xmem header. The calls are resolved at compile time.
+// The cache's replacement, admission and promotion decisions; cache.cuh applies them. Another policy is a type derived
+// from clock_policy (or with the same members), named in the cache's type: basic_cache<Policy, Backend>. The calls are
+// resolved at compile time; one cache has one policy (one clock), several caches in a process may differ.
 // A policy must keep to this: l1_spare(false) is false and l2_spare turns false for every page as step grows (a hand
 // takes only pages that are not spared: else a warp looks for an L1 slot forever, and an L2 search ends without a slot);
 // PROMOTE is at most 96 (a slot's hits are counted in 7 bits; visit is taken as at most VISIT_MAX). Not the policy's, fixed in

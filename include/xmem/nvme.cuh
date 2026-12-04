@@ -1,22 +1,16 @@
 // GPU-built NVMe I/O: any GPU thread submits a command on a queue pair and waits for it.
-// SQ: one 4 KiB page of host RAM (the SSD fetches it); CQ: VRAM (the SSD writes it, the GPU
-// polls locally); doorbells: NVMe BAR0 mapped into the GPU.
+// SQ: host RAM (the SSD fetches it); CQ: VRAM (the SSD writes it, the GPU polls); doorbells: NVMe BAR0 mapped into the GPU.
 #pragma once
 #include <cstdint>
 
+#include "xmem/backend.h"
 #include "xmem/cuda_compat.h"
 
 namespace xmem {
 
 constexpr unsigned QD = 64;        // entries per queue: one 4 KiB SQ page
 constexpr unsigned IDS = QD - 1;   // command ids; QD - 1 in flight keeps the ring from filling
-constexpr unsigned TIMEOUT = ~0u;  // status: no completion in time; the SSD may still run the command
 constexpr unsigned IN_FLIGHT = 1, NO_TAKER = 2, DONE = 4;  // done[id]: see nvme_queue
-constexpr unsigned NOT_SENT = ~1u; // status: the queue timed out before, so the command was not sent
-#ifndef XMEM_TIMEOUT_NS
-#define XMEM_TIMEOUT_NS 10'000'000'000ull  // tests set it lower to time commands out quickly
-#endif
-constexpr uint64_t TIMEOUT_NS = XMEM_TIMEOUT_NS;
 enum : uint8_t { NVME_FLUSH = 0x00, NVME_WRITE = 0x01, NVME_READ = 0x02 };
 
 struct nvme_queue {                // in VRAM; zero everything but the pointers
@@ -29,18 +23,15 @@ struct nvme_queue {                // in VRAM; zero everything but the pointers
     unsigned long long ready[QD];  // position + 1 once its entry is written
     unsigned cq_head;              // completions consumed
     int sq_lock, cq_lock;
-    unsigned done[IDS];            // per id: DONE * completions, + IN_FLIGHT while a command is out, + NO_TAKER if it
-                                   // is one nobody takes (see nvme_submit, result)
+    unsigned done[IDS];            // per id: DONE * completions, + IN_FLIGHT while a command is out, + NO_TAKER if nobody takes it
     unsigned status[IDS];
     unsigned free[IDS];            // generation allowed to use the id next
     unsigned* result[IDS];         // per id: where the reaper leaves status + 1 of a NO_TAKER command
     int dead;                      // set by a timeout: later commands fail at once (see timed_out)
 };
 
-template <class T> __device__ inline T vload(const T& x) { return *static_cast<const volatile T*>(&x); }
-
-// Takes the new completions, at most QD - 1 (as many as a controller may post past the head doorbell, so one call ends
-// even with a controller that ignores the doorbell); caller holds cq_lock.
+// Takes the new completions, at most QD - 1 so one call ends even if the controller ignores the doorbell; caller
+// holds cq_lock.
 __device__ inline void nvme_reap(nvme_queue& q)
 {
     unsigned h = vload(q.cq_head), n = 0;
@@ -49,8 +40,8 @@ __device__ inline void nvme_reap(nvme_queue& q)
         if ((dw3 >> 16 & 1) == (h / QD & 1))  // phase still from the previous pass
             break;
         const unsigned id = dw3 & 0xffff, d = id < IDS ? vload(q.done[id]) : 0;
-        // No command of this queue, or none out under that id (never sent, or completed already): the controller
-        // cannot be trusted, the queue is dead (see timed_out).
+        // No command out under that id (never sent, or completed already): the controller cannot be trusted, the queue is
+        // dead (see timed_out).
         if (!(d & IN_FLIGHT)) {
             atomicExch(&q.dead, 1);
             break;
@@ -73,8 +64,8 @@ __device__ inline void nvme_reap(nvme_queue& q)
     __threadfence();
 }
 
-// Takes the new completions unless another thread is doing so; false then. The lock is taken with acquire: cq_head
-// and the entries are read after the previous holder's writes.
+// Takes the new completions unless another thread is doing so; false then. The lock is taken with acquire: cq_head and
+// the entries are read after the previous holder's writes.
 __device__ inline bool nvme_try_reap(nvme_queue& q)
 {
     if (vload(q.cq_lock) || cas_acquire(&q.cq_lock, 0, 1))  // test, then test-and-set
@@ -100,8 +91,8 @@ __device__ inline void nvme_publish(nvme_queue& q)
     __threadfence();
 }
 
-// The queue after a timeout: a command it timed out may still run (the SSD reading or writing its buffer), and its id
-// and ring slot are never freed, so nothing else is sent on it (a reset of the controller would be needed).
+// The queue after a timeout: the timed-out command may still touch its buffer, so its id and ring slot are never freed
+// and nothing else is sent on it (a controller reset would be needed).
 __device__ inline unsigned timed_out(nvme_queue& q)
 {
     atomicExch(&q.dead, 1);
@@ -109,11 +100,8 @@ __device__ inline unsigned timed_out(nvme_queue& q)
     return TIMEOUT;
 }
 
-// The next command's ring position, once its id is free (the id's previous command consumed); NO_POS when the queue
-// timed out before or meanwhile. That command may be one nobody takes (see nvme_submit, result) whose sender computes
-// or waits for this thread, so a thread waiting here takes completions: no thread waits for something that only a
-// thread waiting for it would free. A step of its own so that callers wait before they work out the command's fields:
-// the wait then holds fewer registers (the cache's kernels sit where a few more cost them a block per SM).
+// The next command's ring position, once its id is free; NO_POS when the queue timed out. A thread waiting here takes
+// completions (docs/design.md, "NVMe queues"). A step of its own so the wait holds fewer registers.
 constexpr unsigned long long NO_POS = ~0ull;
 __device__ inline unsigned long long nvme_claim(nvme_queue& q)
 {
@@ -133,10 +121,8 @@ __device__ inline unsigned long long nvme_claim(nvme_queue& q)
 }
 
 // First half of a command (nblocks in LBA units, at most 65536) at pos from nvme_claim: writes its entry and publishes
-// it. Returns pos for nvme_take, or NO_POS when it was never sent (pos is NO_POS, or the queue timed out before this
-// entry was published). A kernel may end between the halves, so nothing has to stay on an SM while the SSD works.
-// result: for a command nobody takes (AGILE's rule that an issuer holds no queue resource across its I/O): whoever
-// reaps its completion stores status + 1 there (zero it first; see nvme_result) and frees its id.
+// it. Returns pos for nvme_take, or NO_POS when it was never sent. A kernel may end between the halves.
+// result: for a command nobody takes: whoever reaps its completion stores status + 1 there (zero it first) and frees its id.
 __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long long pos, uint32_t nsid, uint8_t op,
                                                  uint64_t lba, unsigned nblocks, uint64_t prp1, uint64_t prp2,
                                                  unsigned* result = nullptr)
@@ -167,16 +153,15 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
                 timed_out(q);
             atomicExch(&q.sq_lock, 0);
         } else
-            __nanosleep(64);
-        if (give_up)  // returning from inside the branch made BFS's warps hang (codegen)
+            __nanosleep(BACKOFF_NS / 2);  // another lane publishes: shorter than a reap
+        if (give_up)  // no return inside the branch (a compiler issue hung warps)
             return NO_POS;
     }
     return pos;
 }
 
-// Second half: the NVMe status (0 = success) of the command nvme_submit put at pos, or TIMEOUT (not completed in time).
-// It waits only if the completion is not posted yet: after a stream-ordered wait for it (host.h, nvme_wait) it returns
-// at once.
+// Second half: the NVMe status (0 = success) of the command nvme_submit put at pos, or TIMEOUT. It waits only if the
+// completion is not posted yet; after a stream-ordered nvme_wait (host.h) it returns at once.
 __device__ inline unsigned nvme_take(nvme_queue& q, unsigned long long pos)
 {
     const unsigned id = pos % IDS, gen = pos / IDS;
@@ -185,7 +170,7 @@ __device__ inline unsigned nvme_take(nvme_queue& q, unsigned long long pos)
         if (now() - t0 > TIMEOUT_NS)
             return timed_out(q);
         if (!nvme_try_reap(q))
-            __nanosleep(128);
+            __nanosleep(BACKOFF_NS);
     }
     __threadfence();  // status after done
     const unsigned s = vload(q.status[id]);
@@ -203,7 +188,7 @@ __device__ inline unsigned nvme_result(nvme_queue& q, const unsigned* result)
         if (now() - t0 > TIMEOUT_NS)
             return timed_out(q);
         if (!nvme_try_reap(q))
-            __nanosleep(128);
+            __nanosleep(BACKOFF_NS);
     }
     return s - 1;
 }

@@ -1,5 +1,8 @@
 # Tests and benchmarks
 
+The soft-controller tests and the emulator programs need `CUDA_MODULE_LOADING=EAGER` (they check it); `make check-gpu` runs
+the GPU tests on the CPU-played controller and on the store without an SSD and with the emulated one.
+
 ```sh
 sudo build/tests/pins 64     # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules)
 build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
@@ -7,6 +10,7 @@ build/tests/nvme_soft        # the GPU queue protocol against a CPU-played contr
 build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead, groups of one warp
                              # in the cache together and fault handling, against a CPU-played controller
 build/tests/cache_plain      # cache_soft with another cache policy plugged in
+build/tests/contract         # the cache over a backend written against backend.h alone (waits, read-ahead, flush)
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
 build/tests/paths            # path registry, configuration parsing, emu faults and pacing
@@ -18,7 +22,16 @@ build/tests/split_run        # xmem::split::runner: a GPU kernel and a CPU loop 
                              # and the division converges
 ```
 
-A plugin is compiled into the conformance kit with `make KIT_PLUGINS=its.h host`.
+The NVMe queue protocol (`nvme.cuh`) as a TLA+ model, checked with TLC (tla2tools.jar, Java 11 or newer): no deadlock,
+its invariants, every command completes without timeouts, and with them every lane ends.
+
+```sh
+make check-model TLA2TOOLS=path/to/tla2tools.jar
+```
+
+A plugin is compiled into the conformance kit with `make KIT_PLUGINS=its.h host`. `make check-host` also runs
+`tools/rules.sh` (layering, configuration and logging rules). On a CUDA host, `tools/regs.sh A B` compares the
+registers of every kernel in two trees and `tools/sass.py` their SASS.
 
 Path `rdma` against an exporter on another host (`nvidia_peermem` loaded for GPU slots):
 

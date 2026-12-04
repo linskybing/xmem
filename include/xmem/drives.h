@@ -1,4 +1,5 @@
-// The SSDs the environment names: XMEM_PART, the partitions that hold the array, and XMEM_QUEUES, GPU queues on each.
+// Checks of the SSDs a configuration names (the partitions that hold the array, the GPU queues on each) and of the
+// numbers it gives; options.h reads them from the environment.
 #pragma once
 #include <dirent.h>
 #include <unistd.h>
@@ -7,7 +8,6 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
-#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +23,7 @@ namespace xmem {
 
 constexpr unsigned DRIVES = 8;   // SSDs one array can be striped over
 constexpr unsigned QUEUES = 16;  // GPU queues over all SSDs: one 64 KiB VRAM page of page-aligned completion queues
+constexpr unsigned DEFAULT_QUEUES = 8;  // per SSD, when XMEM_QUEUES is unset
 
 // v as an unsigned decimal or 0x number in x; false if v is empty, signed, spaced, not a number or too large.
 inline bool to_u64(const std::string& v, uint64_t& x)
@@ -64,24 +65,6 @@ inline double f64_in(const std::string& s, const std::string& what, double lo)
     return x;
 }
 
-// Environment variable name, or def when unset or empty.
-inline std::string env_str(const char* name, const std::string& def = "")
-{
-    const char* s = getenv(name);
-    return s && *s ? s : def;
-}
-// Environment variable name as such a number; def when unset (set but empty is refused, as any other non-number).
-inline uint64_t env_u64(const char* name, uint64_t def, uint64_t lo = 0, uint64_t hi = UINT64_MAX)
-{
-    const char* s = getenv(name);
-    return s ? u64_in(s, name, lo, hi) : def;
-}
-inline double env_f64(const char* name, double def, double lo)
-{
-    const char* s = getenv(name);
-    return s ? f64_in(s, name, lo) : def;
-}
-
 // Command-line argument i as such a number; def when there are not that many arguments.
 inline uint64_t arg_u64(int argc, char** argv, int i, uint64_t def, uint64_t lo = 0, uint64_t hi = UINT64_MAX)
 {
@@ -90,18 +73,6 @@ inline uint64_t arg_u64(int argc, char** argv, int i, uint64_t def, uint64_t lo 
 inline unsigned arg_u32(int argc, char** argv, int i, unsigned def, unsigned lo = 0, unsigned hi = UINT32_MAX)
 {
     return static_cast<unsigned>(arg_u64(argc, argv, i, def, lo, hi));
-}
-
-// The comma-separated items of environment variable name, at most `most` (one per SSD: a value for an SSD that is
-// not there is a mistake); none when unset.
-inline std::vector<std::string> env_list(const char* name, size_t most = SIZE_MAX)
-{
-    std::vector<std::string> v;
-    for (const char* s = getenv(name); s; s = strchr(s, ',') ? strchr(s, ',') + 1 : nullptr)
-        v.emplace_back(s, strcspn(s, ","));
-    if (v.size() > most)
-        throw std::runtime_error(std::string("xmem: ") + name + " has more than " + std::to_string(most) + " items");
-    return v;
 }
 
 // Partitions that hold the array: 1 to DRIVES, each a block device name (empty, ".", ".." or a '/' would leave
@@ -193,41 +164,16 @@ inline namespace_info probe(const std::string& sys, const std::string& part, con
     return n;
 }
 
-// The partitions XMEM_PART names.
-inline std::vector<std::string> parts() { return checked_parts(env_list("XMEM_PART")); }
-
-// GPU queues on each of nd SSDs: 1 to QUEUES / nd; unset: 8, or QUEUES / nd if that is fewer.
+// GPU queues on each of nd SSDs: 1 to QUEUES / nd; unset: DEFAULT_QUEUES, or QUEUES / nd if that is fewer.
 inline uint32_t checked_queues(std::optional<uint64_t> n, size_t nd)
 {
     const uint64_t most = QUEUES / nd;
     if (!n)
-        return std::min<uint64_t>(8, most);
+        return std::min<uint64_t>(DEFAULT_QUEUES, most);
     if (!*n || *n > most)  // none: the device side would divide by zero choosing a queue
         throw std::runtime_error("xmem: XMEM_QUEUES must be 1 to " + std::to_string(most) + " with " + std::to_string(nd) +
                                  " SSDs (" + std::to_string(QUEUES) + " queues over all)");
     return *n;
 }
-
-// Environment variable name as a number; none when unset.
-inline std::optional<uint64_t> env_opt(const char* name)
-{
-    return getenv(name) ? std::optional<uint64_t>(env_u64(name, 0)) : std::nullopt;
-}
-
-// GPU queues on each of nd SSDs, from XMEM_QUEUES.
-inline uint32_t queues_per_drive(size_t nd) { return checked_queues(env_opt("XMEM_QUEUES"), nd); }
-
-// What xmem::device takes from the environment, for callers that name their drives themselves instead of setting
-// variables: parts as XMEM_PART; nvme and qid as XMEM_NVME / XMEM_QID (an empty or missing item: from sysfs); queues
-// per drive as XMEM_QUEUES and page bytes as XMEM_PAGE (unset: the defaults). The device checks every field.
-struct drive_options {
-    std::vector<std::string> parts, nvme, qid;
-    std::optional<uint64_t> queues, page;
-    static drive_options from_env()
-    {
-        return {env_list("XMEM_PART"), env_list("XMEM_NVME"), env_list("XMEM_QID"), env_opt("XMEM_QUEUES"),
-                env_opt("XMEM_PAGE")};
-    }
-};
 
 }  // namespace xmem

@@ -28,7 +28,6 @@ __global__ void check(xmem::cache c, uint64_t pages, uint64_t words, unsigned lo
 
 static int run(int argc, char** argv)
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // the emulator's kernel never ends: load ours first
     CK(argc > 1);
     const uint64_t pages = xmem::arg_u64(argc, argv, 1, 0), per_put = xmem::arg_u64(argc, argv, 3, 4096, 1);
     xmem::store::sizes s;

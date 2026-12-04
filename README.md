@@ -48,7 +48,6 @@ __global__ void fill(xmem::cache c, uint64_t n)
 
 int main()
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // XMEM_EMU=1: the emulator's kernel never ends, so load ours first
     cudaFree(0);
     const uint64_t pages = 1 << 20;
     xmem::store st(pages);  // the SSD from XMEM_PART or XMEM_EMU=1; L1 and L2 sized from free VRAM and RAM
@@ -74,7 +73,8 @@ xmem reads environment variables; the main ones:
 
 - `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted. Several on
   different SSDs, comma-separated, stripe the array.
-- `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition.
+- `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition (with
+  `CUDA_MODULE_LOADING=EAGER`: its kernel never ends, so kernels must be loaded before it starts).
 - `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues per SSD (default 8) and page bytes (default 4096).
 - `XMEM_PATHS`: path instances, `name:key=value,...;name:...`.
 
@@ -83,6 +83,7 @@ All variables, with defaults: [configuration](docs/configuration.md).
 ## Tests
 
 ```sh
+export CUDA_MODULE_LOADING=EAGER  # the GPU programs refuse lazy loading
 make check-host          # path registry and conformance kit; no CUDA, no device
 build/tests/nvme_soft    # the GPU queue protocol against a CPU-played controller
 build/tests/cache_soft   # the three tiers against a CPU-played controller

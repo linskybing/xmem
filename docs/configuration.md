@@ -12,7 +12,8 @@ XMEM_PAGE=4096
 # Controller PCI address and first free queue ID, where sysfs lacks them (multipath), one per SSD in XMEM_PART's
 # order, comma-separated; an empty item, or none, takes sysfs's.
 # XMEM_NVME, XMEM_QID   (default: unset)
-# xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s).
+# xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s); 0 or 1, not with XMEM_PART.
+# Its kernel never ends, so kernels must be loaded before it starts: set CUDA_MODULE_LOADING=EAGER (checked).
 XMEM_EMU=0
 # bench/ssd: any value (even 0) turns it on; it lets a CPU thread play the controller on any block device.
 # XMEM_SOFT=1           (default: unset)
@@ -25,3 +26,6 @@ rates (`resources:id=<reader>,rate=...`) for `split/model.h`. `tests/conformance
 may overwrite the first pages of that source.
 
 `XMEM_TIMEOUT_NS` (default 10 s) is set at build time.
+
+The library reads these in one place (`xmem/options.h`: `options::from_env`, or `options::parse` over any lookup) and
+never writes the environment. The soft-controller tests and the emulator benchmarks also need `CUDA_MODULE_LOADING=EAGER`.

@@ -1,16 +1,26 @@
-// The path registry and configuration parsing (xmem/registry.h) and the emu path's faults and pacing; no device.
+// The path registry and configuration parsing (xmem/registry.h, xmem/options.h) and the emu path's faults and pacing; no device.
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 
 #include "check.h"
 #include "fake_sysfs.h"
-#include "xmem/drives.h"
+#include "xmem/options.h"
 #include "xmem/paths/emu.h"
 #include "xmem/main.h"
 
 constexpr size_t SLOT = 4096;  // emu path's page size by default
+
+// options::parse over a table of variables.
+static xmem::options parsed(const std::map<std::string, std::string>& vars)
+{
+    return xmem::options::parse([&](const char* name) {
+        const auto it = vars.find(name);
+        return it == vars.end() ? std::nullopt : std::optional<std::string>(it->second);
+    });
+}
 
 template <class E, class F> static bool throws(F&& f, const char* text = "")
 {
@@ -24,36 +34,39 @@ template <class E, class F> static bool throws(F&& f, const char* text = "")
 
 static int run()
 {
-    // XMEM_PART and XMEM_QUEUES: no partition, an empty item, too many, no queue and more than 16 over all are refused;
-    // so are more per-SSD values than SSDs
-    for (const char* bad : {"", ",b", "a,,b", "a,", "a,b,c,d,e,f,g,h,i"}) {
-        setenv("XMEM_PART", bad, 1);
-        CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
-    }
-    unsetenv("XMEM_PART");
-    CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
-    setenv("XMEM_PART", "a,b,c", 1);
-    CK(xmem::parts() == std::vector<std::string>({"a", "b", "c"}) && xmem::env_list("XMEM_NVME").empty());
-    setenv("XMEM_QID", "9,9", 1);
-    CK(xmem::env_list("XMEM_QID", 2).size() == 2);
-    CK(throws<std::runtime_error>([] { xmem::env_list("XMEM_QID", 1); }, "XMEM_QID"));
-    unsetenv("XMEM_QID");
-    unsetenv("XMEM_QUEUES");
-    CK(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
-    for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"}) {
-        setenv("XMEM_QUEUES", bad, 1);
-        CK(throws<std::runtime_error>([] { xmem::queues_per_drive(2); }, "XMEM_QUEUES"));
-    }
-    setenv("XMEM_QUEUES", "8", 1);
-    CK(xmem::queues_per_drive(2) == 8);
+    // options: every variable checked by name when parsed (from a table here: the test's environment is not changed)
+    for (const char* bad : {"", ",b", "a,,b", "a,", "a,b,c,d,e,f,g,h,i"})
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", bad}}); }, "XMEM_PART"));
+    CK(parsed({}).drives.parts.empty() && !parsed({}).emu && parsed({}).paths.empty());  // no SSD
+    CK(throws<std::runtime_error>([] { xmem::checked_parts({}); }, "XMEM_PART"));
+    CK(parsed({{"XMEM_PART", "a,b,c"}}).drives.parts == std::vector<std::string>({"a", "b", "c"}) &&
+       parsed({{"XMEM_PART", "a,b,c"}}).drives.nvme.empty());
+    CK(xmem::items("XMEM_QID", "9,9", 2).size() == 2);
+    CK(throws<std::runtime_error>([] { xmem::items("XMEM_QID", "9,9", 1); }, "XMEM_QID"));
+    CK(xmem::checked_queues(std::nullopt, 1) == 8 && xmem::checked_queues(std::nullopt, 2) == 8 &&
+       xmem::checked_queues(std::nullopt, 3) == 5);
+    for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"})
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", bad}}); }, "XMEM_QUEUES"));
+    CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "8"}}).drives.queues == 8u);
     uint64_t x = 0;
     CK(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
-    setenv("XMEM_QUEUES", "0x4", 1);
-    CK(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
-    for (const char* bad : {"a/b", "..", ".", "../nvme0n1"}) {  // names leave /sys/class/block and /dev
-        setenv("XMEM_PART", bad, 1);
-        CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
-    }
+    CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "0x4"}}).drives.queues == 4u);  // decimal or 0x; 010 above is ten
+    for (const char* bad : {"a/b", "..", ".", "../nvme0n1"})  // names leave /sys/class/block and /dev
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", bad}}); }, "XMEM_PART"));
+    CK(throws<std::runtime_error>([] { parsed({{"XMEM_PART", "a"}, {"XMEM_EMU", "1"}}); }, "not both"));
+    CK(parsed({{"XMEM_EMU", "1"}}).emu && !parsed({{"XMEM_EMU", "0"}}).emu);
+    for (const char* bad : {"2", "yes", ""})
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_EMU", bad}}); }, "XMEM_EMU"));
+    for (const char* bad : {"1000", "256", "131072", "x"})
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PAGE", bad}}); }, "XMEM_PAGE"));
+    CK(parsed({{"XMEM_PAGE", "8192"}}).drives.page == 8192u && xmem::page_shift_of(8192) == 13 &&
+       xmem::page_shift_of(std::nullopt) == 12);
+    CK(parsed({{"XMEM_PATHS", "emu:page=8192"}}).paths == "emu:page=8192");
+    // drive_options: what device takes; unset numbers stay unset (the defaults); a set 0 is refused by name
+    const xmem::drive_options o = parsed({{"XMEM_PART", "p1,p2"}}).drives;
+    CK(o.parts.size() == 2 && !o.queues && !o.page && o.nvme.empty());
+    CK(throws<std::runtime_error>([] { parsed({{"XMEM_PART", "p1,p2"}, {"XMEM_QUEUES", "0"}}); }, "XMEM_QUEUES"));
+    CK(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
     uint32_t id = 0;
     CK(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
     for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", "", " 0:3:0.0", "-1:3:0.0",
@@ -103,23 +116,11 @@ static int run()
         char* av[] = {a0, a1, a2};
         CK(xmem::arg_u64(3, av, 1, 5, 1, 99) == 12 && xmem::arg_u64(2, av, 2, 5) == 5);  // absent: the default
         CK(throws<std::runtime_error>([&] { xmem::arg_u64(3, av, 2, 5); }, "argument 2"));
-        setenv("XMEM_RANGE_TEST", "300", 1);
-        CK(throws<std::runtime_error>([] { xmem::env_u64("XMEM_RANGE_TEST", 0, 0, 255); }, "XMEM_RANGE_TEST"));
-        unsetenv("XMEM_RANGE_TEST");
     }
     double f = 0;
     CK(xmem::to_f64("2.5", f) && f == 2.5 && xmem::to_f64("1e3", f) && f == 1000);
     for (const char* bad : {"", " 1", "1 ", "1x", "inf", "nan", "1e999"})
         CK(!xmem::to_f64(bad, f));
-    unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
-    // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)
-    setenv("XMEM_PART", "p1,p2", 1), setenv("XMEM_QUEUES", "0", 1);
-    const xmem::drive_options o = xmem::drive_options::from_env();
-    CK(o.parts.size() == 2 && o.queues == 0u && !o.page && o.nvme.empty());
-    CK(throws<std::runtime_error>([&] { xmem::checked_queues(o.queues, 2); }, "XMEM_QUEUES"));  // 0 set is refused
-    CK(xmem::checked_queues(std::nullopt, 2) == 8);
-    CK(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
-    unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
 
     auto p = xmem::parse_paths("emu:page=8192,slots=16;;other");
     CK(p.size() == 2 && p[0].first == "emu" && p[0].second.at("page") == "8192" && p[0].second.size() == 2);
