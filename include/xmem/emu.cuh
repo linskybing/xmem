@@ -8,9 +8,11 @@
 #pragma once
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
-#include "xmem/cache.cuh"
+#include "xmem/default_cache.cuh"
+#include "xmem/options.h"
 
 struct emu_queue { const uint4* sq; const volatile uint32_t* sq_db; volatile uint32_t* cq; };
 
@@ -89,15 +91,15 @@ struct emu_device {
     unsigned long long* clock = nullptr;
     cudaStream_t stream{};
 
-    // Page size from XMEM_PAGE (xmem::page_shift). host_disk: the image in pinned host RAM, for arrays larger than VRAM
-    // (the controller then moves data over PCIe, as an SSD does). image: one the caller made (GPU-addressable, pages
-    // pages; e.g. filled before the cache took its VRAM), used instead of a new one. l2: the L2 pages in the caller's
-    // cudaHostAlloc'ed mapped memory (see adopt_l2), used instead of new memory.
-    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk = false, uint8_t* image = nullptr,
-               uint8_t* l2 = nullptr)
+    // host_disk: the image in pinned host RAM, for arrays larger than VRAM (the controller then moves data over PCIe, as
+    // an SSD does). image: one the caller made (GPU-addressable, pages pages; e.g. filled before the cache took its
+    // VRAM), used instead of a new one. l2: the L2 pages in the caller's cudaHostAlloc'ed mapped memory (see adopt_l2),
+    // used instead of new memory. shift: page bytes as a shift.
+    emu_device(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, uint32_t shift, bool host_disk = false,
+               uint8_t* image = nullptr, uint8_t* l2 = nullptr)
     {
         try {
-            setup(n1, n2, nq, pages, host_disk, image, l2);
+            setup(n1, n2, nq, pages, host_disk, image, l2, shift);
         } catch (...) {
             release();
             throw;
@@ -112,7 +114,7 @@ struct emu_device {
     {
         running_ = true;
         cudaMemsetAsync(stop, 0, 4, stream), cudaMemsetAsync(clock, 0, 8, stream);  // ordered before the controller's first read
-        emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
+        emu_nvme<<<c.dev.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
                                           bytes_per_s ? 1000000000000ull / bytes_per_s : 0, clock, stop);
     }
     void stop_controller()
@@ -123,30 +125,32 @@ struct emu_device {
     }
 
 private:
-    void setup(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk, uint8_t* image, uint8_t* l2)
+    void setup(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk, uint8_t* image, uint8_t* l2,
+               uint32_t shift)
     {
-        c.nd = 1, c.n1 = n1, c.n2 = n2, c.nq = nq, c.lbas = 1, c.nsid[0] = 1, c.shift = xmem::page_shift();
-        const size_t page = xmem::page_bytes(c);
+        c.dev.nd = 1, c.n1 = n1, c.n2 = n2, c.dev.nq = nq, c.dev.lbas = 1, c.dev.nsid[0] = 1, c.shift = shift;
+        const size_t page = xmem::page_bytes(c), lists_len = xmem::prp_list_bytes(shift, 1, size_t{n1} + n2);
         uint8_t *dlists, *dsq;
         own_disk_ = !image, host_disk_ = host_disk;
         if (image)
             disk = image;
         const size_t cq_bytes = 16ul * xmem::QD * nq;
         if (cudaMalloc(&c.l1, n1 * page) ||
-            (!l2 && cudaHostAlloc(&own_l2_, xmem::pieces(c, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
+            (!l2 && cudaHostAlloc(&own_l2_, xmem::pieces(shift, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
             cudaHostGetDevicePointer(&c.l2, l2 ? l2 : own_l2_, 0) ||
-            cudaHostAlloc(&lists, xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
+            cudaHostAlloc(&lists, lists_len + xmem::MPS, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, 4096ul * nq, cudaHostAllocMapped) ||
             cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, 8ul * nq) || cudaMemset(db, 0, 8ul * nq) ||
             cudaMalloc(&cq, cq_bytes) || cudaMemset(cq, 0, cq_bytes) ||
             (!image && (host_disk ? cudaHostAlloc(&disk, pages * page, cudaHostAllocMapped) || cudaHostGetDevicePointer(&disk, disk, 0)
                                   : cudaMalloc(&disk, pages * page) != cudaSuccess)) ||
             cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
-            xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
+            xmem::alloc_state(c, pages) || cudaMalloc(&c.dev.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
-            throw std::runtime_error("emu_device: CUDA allocation failed");
-        const size_t p1 = xmem::pieces(c, n1), p2 = xmem::pieces(c, n2);
-        std::vector<uint64_t> piece(p1 + p2), lists_bus(xmem::prp_list_bytes(c) / xmem::MPS);
+            throw std::runtime_error("emu_device: CUDA allocation failed (" + std::to_string(pages * page) + " B of disk, " +
+                                     std::to_string(n1) + " L1 slots): " + cudaGetErrorString(cudaGetLastError()));
+        const size_t p1 = xmem::pieces(shift, n1), p2 = xmem::pieces(shift, n2);
+        std::vector<uint64_t> piece(p1 + p2), lists_bus(lists_len / xmem::MPS);
         for (size_t k = 0; k < p1; k++)
             piece[k] = reinterpret_cast<uint64_t>(c.l1 + k * xmem::MPS);
         for (size_t k = 0; k < p2; k++)
@@ -163,11 +167,10 @@ private:
             hq[k].cq_db = db + k * 2 + 1;
             he[k] = {reinterpret_cast<const uint4*>(dsq + k * 4096), db + k * 2, cq + k * xmem::QD * 4};
         }
-        if (xmem::set_slots(c, piece, reinterpret_cast<uint64_t*>(lists), lists_bus.data()) ||
-            cudaMemcpy(c.q, hq.data(), nq * sizeof(hq[0]), cudaMemcpyHostToDevice) ||
+        if (xmem::set_slots(c.dev, shift, n1, n2, piece, reinterpret_cast<uint64_t*>(lists), lists_bus.data()) ||
+            cudaMemcpy(c.dev.q, hq.data(), nq * sizeof(hq[0]), cudaMemcpyHostToDevice) ||
             cudaMemcpy(eq, he.data(), nq * sizeof(he[0]), cudaMemcpyHostToDevice))
             throw std::runtime_error("emu_device: CUDA copy failed");
-        xmem::log_write_ordering();
     }
 
     // The controller stopped, then everything this device allocated freed (not the caller's image or L2).
@@ -176,14 +179,18 @@ private:
         if (running_)
             stop_controller();
         cudaDeviceSynchronize();
-        xmem::free_state(c);
-        cudaFree(c.l1), cudaFree(c.q), cudaFree(eq), cudaFree(stop), cudaFree(clock), cudaFree(db), cudaFree(cq);
-        cudaFreeHost(own_l2_), cudaFreeHost(lists), cudaFreeHost(sq);
+        xmem::freed(xmem::free_state(c), "the page table");
+        xmem::freed(xmem::free_slots(c.dev), "the slot table");
+        for (void* p : {static_cast<void*>(c.l1), static_cast<void*>(c.dev.q), static_cast<void*>(eq), static_cast<void*>(stop),
+                        static_cast<void*>(clock), static_cast<void*>(db), static_cast<void*>(cq)})
+            xmem::freed(cudaFree(p), "the emulator's device memory");
+        for (void* p : {static_cast<void*>(own_l2_), static_cast<void*>(lists), static_cast<void*>(sq)})
+            xmem::freed(cudaFreeHost(p), "the emulator's host memory");
         if (own_disk_)
-            host_disk_ ? cudaFreeHost(disk) : cudaFree(disk);
+            xmem::freed(host_disk_ ? cudaFreeHost(disk) : cudaFree(disk), "the emulator's disk");
         if (stream)
             cudaStreamDestroy(stream);
-        c.l1 = nullptr, c.q = nullptr, eq = nullptr, stop = nullptr, clock = nullptr, db = nullptr, cq = nullptr;
+        c.l1 = nullptr, c.dev.q = nullptr, eq = nullptr, stop = nullptr, clock = nullptr, db = nullptr, cq = nullptr;
         own_l2_ = lists = sq = disk = nullptr, stream = nullptr;
     }
 

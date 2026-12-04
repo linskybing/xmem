@@ -40,10 +40,10 @@ static int run(int argc, char** argv)
     const double seconds = f64_in(argv[3], "SECONDS", 0);
     if ((bytes & (bytes - 1)) || !(seconds > 0) || first % bytes || first + len < first)
         fail("BYTES a power of two, SECONDS > 0, FIRST a multiple of BYTES");
-    const std::vector<std::string> parts = xmem::parts();
-    const std::vector<std::string> nvme = env_list("XMEM_NVME", 1);
-    if (parts.size() != 1)
-        fail("set XMEM_PART to one partition or namespace");
+    const xmem::drive_options drives = xmem::options::from_env().drives;
+    const std::vector<std::string> parts = checked_parts(drives.parts), &nvme = drives.nvme;
+    if (parts.size() != 1 || nvme.size() > 1 || drives.qid.size() > 1)
+        fail("set XMEM_PART to one partition or namespace, and at most one XMEM_NVME and XMEM_QID");
     const namespace_info ns = probe("/sys", parts[0], nvme.empty() ? "" : nvme[0]);
     const uint64_t lba = ns.lba_bytes, lba0 = ns.lba0;
     const uint32_t dma_dev = ns.pci;
@@ -53,7 +53,7 @@ static int run(int argc, char** argv)
     const int blk = open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_EXCL);  // closed after the queue: refused while mounted or in use
     if (blk < 0)
         fail("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
-    const std::string qid_s = xmem::env_str("XMEM_QID");
+    const std::string qid_s = drives.qid.empty() ? "" : drives.qid[0];
     if (qid_s.empty())
         fail("set XMEM_QID to a reserved queue id (above Linux's own)");
     const uint64_t qid = u64_in(qid_s, "XMEM_QID", 1, UINT16_MAX);

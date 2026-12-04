@@ -1,99 +1,78 @@
-// Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, a victim tier that keeps
-// a promoted page's slot as its shadow) or on the SSD. Each lane looks up its own page; lanes that miss share one fill per page, in
-// which one lane decides and the whole warp copies pages between tiers. Reads and writes of a page in L2 are
-// served there, over PCIe, until the policy (policy.cuh) promotes it; then it is copied to L1 and its L2 slot stays
-// as a shadow, so evicting it again costs nothing unless it was written. With a host tier, dirty pages reach the SSD
-// from host RAM (an SSD reading VRAM is a peer read that some root complexes do not route); without one, from VRAM.
+// Pages of a large array live in VRAM slots (L1), pinned host RAM slots (L2, a victim tier) or on the SSD.
+// Each lane looks up its own page; lanes that miss share one fill per page (docs/design.md, "Access", "Eviction").
+// Dirty pages reach the SSD from host RAM when there is an L2, else from VRAM.
 #pragma once
-#include <algorithm>
 #include <array>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include <vector>
 
+#include "xmem/backend.h"
 #include "xmem/cuda_compat.h"
-#include "xmem/drives.h"
-#include "xmem/nvme.cuh"
 #include "xmem/policy.cuh"
-
-#ifndef XMEM_POLICY
-#define XMEM_POLICY clock_policy
-#endif
 
 namespace xmem {
 
-constexpr unsigned MPS = 4096;       // NVMe memory page: PRP entries point at pieces of this size
-constexpr unsigned PRP_LIST = 128;   // bytes of PRP list per slot: 15 entries after PRP1, pages up to 64 KiB
 constexpr uint32_t SSD = 0, L1 = 1u << 30, L2 = 2u << 30, BUSY = 3u << 30, TIER = 3u << 30, CLAIMED = ~0u;
 constexpr uint32_t NO_ROOM = CLAIMED - 1;  // l2_victim: no L2 slot can be taken now
 constexpr unsigned SHARDS = 128;  // counter sets, one per SM (mod SHARDS), so hits do not contend on one address
 constexpr uint8_t L2_REF = 0x80;  // l2_hits bit: hit since the L2 hand last passed
 constexpr unsigned VISIT_MAX = 32;  // the most hits one visit adds: PROMOTE (<= 96) plus one visit fits l2_hits' 7 bits
-using policy = XMEM_POLICY;       // replacement, admission and promotion decisions (policy.cuh)
-static_assert(policy::PROMOTE <= 96, "l2_hits counts up to PROMOTE - 1 + 32 below L2_REF");
-constexpr uint8_t BAD = 2;        // l1_dirty: the page's SSD read failed: never written back or kept in L2
-constexpr unsigned OUT_OF_RANGE = 0x80;  // io() status for a page past the array (NVMe "LBA Out of Range")
+constexpr uint8_t BAD = 2;        // l1_dirty: the page's read failed: never written back or kept in L2
 enum { L1_HITS, L2_HITS, SSD_READS, SSD_WRITES };
 
-struct cache {                 // passed by value to kernels
-    uint64_t lba0[DRIVES];     // per drive: LBA of its first page
-    uint64_t pages;            // logical pages; io() refuses others so no LBA leaves the partitions
-    uint32_t shift;            // page = 1 << shift bytes, 512 B to 64 KiB
-    uint32_t lbas;             // LBAs per page
-    uint32_t nsid[DRIVES];
-    uint32_t nd;               // drives: page p is page p / nd of drive p % nd (striped by page, as BaM does)
-    uint32_t n1, n2, nq;       // n2 = 0: no host tier, dirty pages are written from VRAM; nq: queues per drive
-    uint8_t* l1;               // n1 pages of VRAM
-    uint8_t* l2;               // n2 pages of host RAM mapped into the GPU
-    const uint64_t* bus;       // per drive, as it addresses them: PRP1 of each slot (n1 of L1, then n2 of L2), then
-                               // each slot's PRP2 (0 up to 4 KiB pages, the second 4 KiB for 8 KiB, else a PRP list)
-    nvme_queue* q;             // nd * nq: each drive's queues together
-    // GPU state, zeroed: every page starts on the SSD
-    unsigned long long* where; // per page: references << 32 | tier | slot; one atomic finds a page and pins it
-    uint8_t* freq;             // per page: accesses outside L1, halved when the L2 hand passes (admission to L2)
-    uint32_t* l1_owner;        // per slot: page + 1, 0 free, CLAIMED
-    uint32_t* l1_shadow;       // per slot: L2 slot + 1 still holding the page's copy (it came from there), 0 none
-    uint8_t* l1_used;          // second chance for the clock
-    uint8_t* l1_dirty;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
-    unsigned* l1_ahead;        // per slot: status + 1 of the read sent ahead into it, 0 until its completion is reaped
-    uint32_t* l2_owner;
-    uint8_t* l2_dirty;
-    uint8_t* l2_hits;          // in-place accesses since the page came to this slot, | L2_REF
-    unsigned long long* hand;  // [2] clock hands
-    unsigned long long* count; // [SHARDS][4] L1_HITS .. SSD_WRITES; sum with counters()
-    unsigned* error;           // the first failed I/O's status (xmem::error)
+struct tiers {                 // the cache's own state, inside basic_cache
+    uint64_t pages = 0;                  // logical pages; io() refuses others, so no move leaves the device's span
+    uint32_t shift = 0;                  // page = 1 << shift bytes, 512 B to 64 KiB
+    uint32_t n1 = 0, n2 = 0;             // n2 = 0: no host tier, dirty pages are written from VRAM
+    uint8_t* l1 = nullptr;               // n1 pages of VRAM
+    uint8_t* l2 = nullptr;               // n2 pages of host RAM mapped into the GPU
+    // GPU state, zeroed: every page starts on the device
+    unsigned long long* where = nullptr; // per page: references << 32 | tier | slot; one atomic finds a page and pins it
+    uint8_t* freq = nullptr;             // per page: accesses outside L1, halved when the L2 hand passes (admission to L2)
+    uint32_t* l1_owner = nullptr;        // per slot: page + 1, 0 free, CLAIMED
+    uint32_t* l1_shadow = nullptr;       // per slot: L2 slot + 1 still holding the page's copy (it came from there), 0 none
+    uint8_t* l1_used = nullptr;          // second chance for the clock
+    uint8_t* l1_dirty = nullptr;         // dirty flags are read with vload: another SM's L1 may hold a stale copy
+    unsigned* l1_ahead = nullptr;        // per slot: status + 1 of the read sent ahead into it, 0 until its completion is reaped
+    uint32_t* l2_owner = nullptr;
+    uint8_t* l2_dirty = nullptr;
+    uint8_t* l2_hits = nullptr;          // in-place accesses since the page came to this slot, | L2_REF
+    unsigned long long* hand = nullptr;  // [2] clock hands
+    unsigned long long* count = nullptr; // [SHARDS][4] L1_HITS .. SSD_WRITES; sum with counters()
+    unsigned* error = nullptr;           // the first failed I/O's status (xmem::error)
 };
 
-// The lanes of mask where pred holds. Masked here: when another group of the warp runs the same call with a mask of
-// its own at that moment, the intrinsic's result can name that group's lanes, and a caller that then waits for such a
-// lane waits forever.
+// A cache: its tiers and a backend's state. Policy decides what stays where (policy.cuh), Backend moves pages between
+// a device and the slots (backend.h); both are resolved at compile time. Passed by value to kernels.
+template <class Policy, class Backend> struct basic_cache : tiers {
+    static_assert(Policy::PROMOTE <= 96, "l2_hits counts up to PROMOTE - 1 + 32 below L2_REF");
+    using policy = Policy;
+    using backend = Backend;
+    typename Backend::state dev{};  // the backend's side of the device
+    basic_cache() = default;
+    // The same cache under another policy, for a caller that owns the cache (one policy per cache at a time).
+    template <class Other> explicit basic_cache(const basic_cache<Other, Backend>& c) : tiers(c), dev(c.dev) {}
+};
+
+// The lanes of mask where pred holds. Masked here: with another group's call running at once, the intrinsic's result
+// can name that group's lanes, and a wait for such a lane never ends.
 __device__ inline unsigned ballot(unsigned mask, bool pred) { return __ballot_sync(mask, pred) & mask; }
 
 // The intrinsics take lane numbers as int; ours are unsigned.
 __device__ inline unsigned first_lane(unsigned mask) { return __ffs(static_cast<int>(mask)) - 1; }
 template <class T> __device__ inline T shfl(unsigned mask, T v, unsigned lane) { return __shfl_sync(mask, v, static_cast<int>(lane)); }
 
-__device__ inline void count(const cache& c, int k, unsigned long long n = 1)
+__device__ inline void count(const tiers& c, int k, unsigned long long n = 1)
 {
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
 }
 
-// Queue of drive d for the calling warp: its SM and warp slot together, so small grids (which the block scheduler
-// places on every other SM first) still use every queue.
-__device__ inline nvme_queue& queue(const cache& c, uint32_t d)
-{
-    const unsigned w = warp_slot();
-    return c.q[d * c.nq + ((sm_id() * 0x9E3779B1u + w * 0x85EBCA77u) >> 16) % c.nq];
-}
-
-__host__ __device__ inline size_t page_bytes(const cache& c) { return size_t(1) << c.shift; }
+__host__ __device__ inline size_t page_bytes(const tiers& c) { return size_t(1) << c.shift; }
 
 constexpr unsigned long long REF = 1ull << 32, LOC = 0xffffffffull;
 
 // False for a page past the array (where[] ends there), with OUT_OF_RANGE in c.error.
-__device__ inline bool in_range(const cache& c, uint64_t p)
+__device__ inline bool in_range(const tiers& c, uint64_t p)
 {
     if (p < c.pages)
         return true;
@@ -101,40 +80,33 @@ __device__ inline bool in_range(const cache& c, uint64_t p)
     return false;
 }
 
-// A command sent for a page: its queue and ring position (see nvme_submit).
-struct sent { nvme_queue* q; unsigned long long pos; };
+enum class rw : uint8_t { read, write };  // device -> slot, slot -> device
 
-// Sends one NVMe command between page (in range) and slot (L1 slot i: i; L2 slot j: n1 + j), on the page's drive.
-// result: see nvme_submit.
-__device__ inline sent send(const cache& c, uint8_t op, uint64_t page, uint32_t slot, unsigned* result = nullptr)
+// The first failure stays in c.error (see xmem::error); returns s.
+__device__ inline unsigned noted(const tiers& c, unsigned s)
 {
-    const uint32_t d = page % c.nd, slots = c.n1 + c.n2;
-    nvme_queue& q = queue(c, d);
-    const unsigned long long pos = nvme_claim(q);  // first: see nvme_claim
-    const uint64_t* bus = c.bus + (size_t) d * 2 * slots;
-    return {&q, nvme_submit(q, pos, c.nsid[d], op, c.lba0[d] + page / c.nd * c.lbas, c.lbas, bus[slot], bus[slots + slot], result)};
-}
-
-// Waits for a sent command; returns its status (0: done). The first failure stays in c.error (see xmem::error).
-__device__ inline unsigned taken(const cache& c, sent x, const unsigned* result = nullptr)
-{
-    const unsigned s = x.pos == NO_POS ? NOT_SENT : result ? nvme_result(*x.q, result) : nvme_take(*x.q, x.pos);
     if (s)
         atomicCAS(c.error, 0, s);
     return s;
 }
 
-// One NVMe command between page and slot, waited for in place; returns its status.
-__device__ inline unsigned io(const cache& c, uint8_t op, uint64_t page, uint32_t slot)
+// One move between page and slot (L1 slot i: i; L2 slot j: n1 + j), waited for in place; returns its status. A write
+// to a read-only backend never starts (NOT_SENT).
+template <class P, class B> __device__ inline unsigned io(const basic_cache<P, B>& c, rw m, uint64_t page, uint32_t slot)
 {
-    return in_range(c, page) ? taken(c, send(c, op, page, slot)) : OUT_OF_RANGE;
+    if (!in_range(c, page))
+        return OUT_OF_RANGE;
+    if (m == rw::read)
+        return noted(c, B::wait(c.dev, B::submit_read(c.dev, page, slot)));
+    else if constexpr (can_write<B>)
+        return noted(c, B::wait(c.dev, B::submit_write(c.dev, page, slot)));
+    else
+        return noted(c, NOT_SENT);
 }
 
-// n references on page p, wherever it is; returns its location. A page with references is not moved, so its
-// data is read after this (read before, a slot recycled away from p and back would pass with stale data). acquire: for
-// callers that read the page with plain loads, which this SM's L1 could serve from the slot's previous page (an acquire
-// invalidates the L1; cursor::release's fence does too, but before the reference).
-__device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1, bool acquire = false)
+// n references on page p, wherever it is; returns its location. A page with references is not moved, so read its data
+// after this call. acquire: for plain loads, which this SM's L1 could serve from the slot's previous page.
+__device__ inline uint32_t ref(const tiers& c, uint64_t p, unsigned n = 1, bool acquire = false)
 {
     unsigned long long w;
     if (acquire)
@@ -143,16 +115,16 @@ __device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1, bool 
         w = atomicAdd(&c.where[p], n * REF);
     return (uint32_t) w;
 }
-__device__ inline void unref(const cache& c, uint64_t p, unsigned n = 1) { atomicAdd(&c.where[p], 0ull - n * REF); }
+__device__ inline void unref(const tiers& c, uint64_t p, unsigned n = 1) { atomicAdd(&c.where[p], 0ull - n * REF); }
 
 // Takes page p, found at location s with no references, for moving it (where[p] becomes BUSY).
-__device__ inline bool lock(const cache& c, uint64_t p, uint32_t s)
+__device__ inline bool lock(const tiers& c, uint64_t p, uint32_t s)
 {
     return atomicCAS(&c.where[p], (unsigned long long) s, (unsigned long long) BUSY) == s;
 }
 
 // Moves page p (BUSY) to location to, keeping the references readers hold for a moment and adding refs.
-__device__ inline void publish(const cache& c, uint64_t p, uint32_t to, unsigned refs = 0)
+__device__ inline void publish(const tiers& c, uint64_t p, uint32_t to, unsigned refs = 0)
 {
     __threadfence();
     for (unsigned long long w = vload(c.where[p]);;) {
@@ -164,17 +136,15 @@ __device__ inline void publish(const cache& c, uint64_t p, uint32_t to, unsigned
 }
 
 // Makes claimed slot i hold page p with n references for the caller; used: the clock's second chance.
-__device__ inline void install(const cache& c, uint32_t i, uint64_t p, unsigned n, bool used = true)
+__device__ inline void install(const tiers& c, uint32_t i, uint64_t p, unsigned n, bool used = true)
 {
     c.l1_used[i] = used;
     c.l1_owner[i] = p + 1;
     publish(c, p, L1 | i, n);
 }
 
-// All lanes in mask copy one page; 8 loads in flight per lane (a lone thread is latency bound), and
-// each load instruction covers consecutive 16-byte pieces across the lanes, so over PCIe it becomes whole
-// 128-byte requests rather than one 32-byte sector per lane (EMOGI's merged vs strided pattern).
-// sys: the SSD will read dst (a dirty page in host RAM), so the copy must be visible system-wide.
+// All lanes in mask copy one page, 8 loads in flight per lane; each load covers consecutive 16-byte pieces across the
+// lanes, so over PCIe it is whole 128-byte requests. sys: the SSD will read dst, so the copy must be visible system-wide.
 __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes, unsigned mask, bool sys)
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
@@ -201,17 +171,17 @@ __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes,
 }
 
 // Counts an access to page p outside L1 (a hint: a lost update only blurs the count).
-__device__ inline void seen(const cache& c, uint64_t p)
+template <class P, class B> __device__ inline void seen(const basic_cache<P, B>& c, uint64_t p)
 {
     const uint8_t f = vload(c.freq[p]);
-    if (f < policy::FREQ_MAX)
+    if (f < P::FREQ_MAX)
         c.freq[p] = f + 1;
 }
 
-// For a warp that keeps finding no slot (one lane calls it, t0 = 0 at first): true once the cache has an error and
-// the warp has waited TIMEOUT_NS. Slots kept by commands that timed out are never freed: when all are, it would wait
-// forever; without an error every slot comes free again, so waiting is safe.
-__device__ inline bool give_up(const cache& c, uint64_t& t0)
+// For a warp that keeps finding no slot (one lane calls it, t0 = 0 at first): true once the cache has an error and the
+// warp has waited TIMEOUT_NS. Slots of timed-out commands are never freed, so waiting could be forever; without an error
+// every slot comes free again.
+__device__ inline bool give_up(const tiers& c, uint64_t& t0)
 {
     const uint64_t t = now();
     if (!t0)
@@ -219,15 +189,10 @@ __device__ inline bool give_up(const cache& c, uint64_t& t0)
     return t - t0 > TIMEOUT_NS && vload(*c.error);
 }
 
-// A free L2 slot for page q, by clock: the policy says which pages the hand passes (l2_spare), how it ages the freq of
-// each page it passes (aged) and whether a clean q (admit) enters at all, given the first page the hand meets; if
-// not, returns CLAIMED. A dirty page whose write fails stays in its slot, dirty, and the hand moves on; once the
-// cache has an error, dirty pages are passed over (their writes would fail too) for two turns of this warp's hand and
-// only then dropped unwritten, a loss c.error already reports. One whose write timed out is dropped at once and its
-// slot is never used again (kept in place with a reference, it could never be locked, and a reader promoting it would
-// wait forever). When none is left, CLAIMED (see give_up); when two turns of the hand find none to take without an
-// error (every slot a shadow, being promoted or read in place), NO_ROOM.
-__device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
+// A free L2 slot for page q, by clock, or CLAIMED (the policy does not admit q, or none is left: see give_up), or NO_ROOM
+// (none can be taken now). See docs/design.md, "Eviction".
+template <class P, class B>
+__device__ inline uint32_t l2_victim(const basic_cache<P, B>& c, unsigned mask, unsigned leader, uint64_t q, bool admit)
 {
     enum : uint32_t { NOT_YET, TOOK, NOT_ADMITTED, NONE_NOW };  // the leader's outcome of a step
     const uint32_t two_turns = 2 * c.n2 + 64;
@@ -239,12 +204,12 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             const uint32_t o = vload(c.l2_owner[j]);
             const uint8_t h = vload(c.l2_hits[j]), f = o && o != CLAIMED ? vload(c.freq[o - 1]) : 0;
             const bool dirty = o && o != CLAIMED && vload(c.l2_dirty[j]), failed = vload(*c.error);
-            const bool spare = policy::l2_spare(step, h & L2_REF, dirty);
+            const bool spare = P::l2_spare(step, h & L2_REF, dirty);
             if (f)
-                c.freq[o - 1] = policy::aged(f);
+                c.freq[o - 1] = P::aged(f);
             if (o == 0)
                 got = atomicCAS(&c.l2_owner[j], 0, CLAIMED) == 0 ? TOOK : NOT_YET;
-            else if (o != CLAIMED && step == 0 && admit && !policy::admit(vload(c.freq[q]), f))
+            else if (o != CLAIMED && step == 0 && admit && !P::admit(vload(c.freq[q]), f))
                 got = NOT_ADMITTED;  // nothing evicted
             else if (o != CLAIMED && spare && (h & L2_REF))
                 c.l2_hits[j] = h & ~L2_REF;
@@ -256,7 +221,7 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                     s = 1;
                 else if (dirty && !failed) {
                     __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
-                    s = io(c, NVME_WRITE, o - 1, c.n1 + j);
+                    s = io(c, rw::write, o - 1, c.n1 + j);
                     if (!s)
                         count(c, SSD_WRITES);
                 }
@@ -279,20 +244,16 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
     }
 }
 
-// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier or when L2 does not
-// admit it (clean: its data is there). A shadow (the L2 slot q was promoted from; no one else can take it while q is
-// not there) is reused: written back only if q is dirty. With no L2 slot to take (l2_victim's NO_ROOM) a dirty page is
-// written from VRAM. A page whose read failed (BAD) is dropped; so is a dirty page written from VRAM whose write fails
-// (no host tier, or no L2 slot: c.error reports it), unless the write timed out: the SSD may still read slot i, so q
-// stays there, dirty, with a reference never given back (as a read that timed out keeps its slot). Returns false then
-// (slot i is not free).
-__device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
+// Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD when L2 has no slot for it or does not
+// admit it (a clean page is just dropped). Returns false if slot i stays taken (a write timed out); see docs/design.md,
+// "Eviction".
+template <class P, class B>
+__device__ inline bool evict_l1(const basic_cache<P, B>& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
     unsigned s = 0;
-    // The leader's reads decide for the warp: it rewrites both words below, and a lane that read them after that would
-    // take another path, whose barriers on mask (matched by mask, not by place) would release the others out of step.
-    // (Every lane loads, so no lane-dependent select: the variant that loaded in the leader only took 5 more registers.)
+    // The leader's reads decide for the warp: it rewrites both words below, and a lane that read them after that would take
+    // another path, whose barriers on mask would release the others out of step. Every lane loads, so no lane-dependent select.
     const unsigned d = shfl(mask, unsigned{vload(c.l1_dirty[i])}, leader);
     const bool dirty = d == 1;
     bool from_vram = !c.n2 || d == BAD;  // BAD: never written (dirty is false)
@@ -315,7 +276,7 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
         }
     }
     if (from_vram && lane_id() == leader && dirty) {
-        s = io(c, NVME_WRITE, q, i);
+        s = io(c, rw::write, q, i);
         if (!s)
             count(c, SSD_WRITES);
     }
@@ -330,11 +291,11 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
     return shfl(mask, s, leader) != TIMEOUT;
 }
 
-// Claims an L1 slot by clock (the policy says which pages the hand passes: l1_spare), within 2 * n1 steps of the
-// hand; q = the page still in it, locked (BUSY; it had no references) for the caller to move out, or CLAIMED if the
-// slot was free.
-// Returns CLAIMED when no slot could be taken (all claimed or referenced), so a warp never waits holding claims.
-__device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned leader, uint32_t& q)
+// Claims an L1 slot by clock (l1_spare says which pages the hand passes), within 2 * n1 steps of the hand; q = the page
+// still in it, locked (BUSY) for the caller to move out, or CLAIMED if the slot was free. Returns CLAIMED when none could
+// be taken, so a warp never waits holding claims.
+template <class P, class B>
+__device__ inline uint32_t l1_victim(const basic_cache<P, B>& c, unsigned mask, unsigned leader, uint32_t& q)
 {
     for (uint32_t step = 0; step < 2 * c.n1; step++) {
         uint32_t i = 0, got = 0;
@@ -344,7 +305,7 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
             const uint32_t o = vload(c.l1_owner[i]);
             if (o == 0)
                 got = atomicCAS(&c.l1_owner[i], 0, CLAIMED) == 0;
-            else if (o != CLAIMED && policy::l1_spare(vload(c.l1_used[i])))
+            else if (o != CLAIMED && P::l1_spare(vload(c.l1_used[i])))
                 c.l1_used[i] = 0;
             else if (o != CLAIMED && lock(c, o - 1, L1 | i)) {
                 c.l1_owner[i] = CLAIMED;
@@ -359,26 +320,25 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
 }
 
 // The SSD read of page p into claimed slot i ended with status s: the page goes in L1 with n references.
-__device__ inline void filled(const cache& c, uint64_t p, uint32_t i, unsigned s, unsigned n)
+template <class P, class B>
+__device__ inline void filled(const basic_cache<P, B>& c, uint64_t p, uint32_t i, unsigned s, unsigned n)
 {
     for (int r = 0; s && s < NOT_SENT && r < 2; r++)  // an error the SSD answered may pass on a retry
-        s = io(c, NVME_READ, p, i);
+        s = io(c, rw::read, p, i);
     seen(c, p);
     if (s)  // served as it is until evicted (c.error tells), then dropped and read again when next used
         c.l1_dirty[i] = BAD;
     // after a timeout the SSD may still write slot i, so one more reference keeps it from being given to another page
-    install(c, i, p, n + (s == TIMEOUT), policy::l1_fresh(c.n2));
+    install(c, i, p, n + (s == TIMEOUT), P::l1_fresh(c.n2));
 }
 
 enum { BUSY_NOW, IN_L1, IN_L2, CLAIMED_FOR_READ, NO_SLOT };
 
-// One step of a warp's misses, for the page of head lane h (all lanes in mask call it): IN_L1 = the page is
-// in L1 with the head's n references taken (already there, or just moved from L2 by the warp); IN_L2 = in_place and
-// the page is in L2 held by readers (it cannot move while they hold it; they may wait on this warp across a barrier),
-// so it is served there with the head's n references; CLAIMED_FOR_READ = slot i of head h is claimed and the page must
-// be read from the SSD; BUSY_NOW = another warp is moving it; NO_SLOT = nothing can be evicted right now. The head's
-// slot is in its i.
-__device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i, unsigned n,
+// One step of a warp's misses, for the page of head lane h (all lanes in mask call it). Result: IN_L1 (head's n references
+// taken), IN_L2 (served in place, readers hold it), CLAIMED_FOR_READ (slot i claimed, read it from the SSD), BUSY_NOW
+// (another warp is moving it), NO_SLOT (nothing can be evicted now). The head's slot is in its i.
+template <class P, class B>
+__device__ inline unsigned claim(const basic_cache<P, B>& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i, unsigned n,
                                  bool acquire, bool in_place = false)
 {
     const unsigned lane = lane_id();
@@ -433,9 +393,8 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
     return IN_L1;
 }
 
-// v once its load has returned: the shuffle needs the value, so the lane waits for the load before the warp syncs
-// and the reference goes (a load still in flight would read the slot after an evictor refilled it; a fence does
-// the same at a fraction of the L1-hit throughput).
+// v once its load has returned: a load still in flight could read the slot after an evictor refilled it, so the lane
+// waits for the value before the warp syncs and the reference goes (a fence costs more).
 template <class T> __device__ inline T landed(T v)
 {
     static_assert(sizeof(T) <= 8, "scalar T");
@@ -448,7 +407,7 @@ template <class T> __device__ inline T landed(T v)
 
 // Element `byte` of the page in slot i of L1 (or of L2: in place, over PCIe).
 template <class T>
-__device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store, bool l2 = false)
+__device__ inline void touch(const tiers& c, uint32_t i, uint64_t byte, T& v, bool store, bool l2 = false)
 {
     volatile T* x = reinterpret_cast<volatile T*>((l2 ? c.l2 : c.l1) + (static_cast<size_t>(i) << c.shift) + (byte & (page_bytes(c) - 1)));
     if (store) {
@@ -460,21 +419,16 @@ __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bo
         v = landed((T) *x);
 }
 
-// Element idx of an array of scalar T (past the array: nothing done, OUT_OF_RANGE); any subset of a warp may call. Hits
-// are looked up by all lanes at once and released; then the warp moves missing pages one at a time (L2 pages are used
-// and released at once) and keeps several SSD reads in flight together. KEEP (for cursor): each lane keeps one
-// reference on its page, at `slot` (an L1 slot, or L2 | j for a page read in place; taken by the head for its group in
-// one atomic; each lane gives its own back, so lanes may diverge later). If the warp has to wait for a slot they are
-// dropped (slot CLAIMED), so warps that each hold some pages cannot block one another. A warp that gives up waiting
-// for a slot (give_up) does nothing for the lanes still missing, as past the array, and gives them slot BUSY. use: what
-// the caller does with the page.
+// Element idx of an array of scalar T (past the array: OUT_OF_RANGE); any subset of a warp may call. KEEP (cursor):
+// each lane keeps a reference on its page at `slot`, dropped (CLAIMED) before the warp waits for a slot; a warp that
+// gives up leaves BUSY. See docs/design.md, "Access".
 enum page_use : uint8_t {
     ELEMENT,    // an element: an L2 page is read in place until it earns promotion
     WHOLE,      // reads all of it: an L2 page is promoted at once (reading it in place would move as many bytes)
     OVERWRITE,  // writes all of it: as WHOLE, and a page in neither tier gets a slot without an SSD read
 };
-template <class T, bool KEEP = false>
-__device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
+template <class T, bool KEEP = false, class P, class B>
+__device__ inline void access(const basic_cache<P, B>& c, uint64_t idx, T& v, bool store, uint32_t& slot, page_use use = ELEMENT)
 {
     const uint64_t byte = idx * sizeof(T), p = byte >> c.shift;
     if (!KEEP && !in_range(c, p)) {  // the cursor checks before it takes; a second check slows its hit path
@@ -488,7 +442,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     const unsigned refs = KEEP ? __popc(group) : 1;
     uint32_t i = CLAIMED;
     bool in_l2 = false;
-    uint8_t h, f = policy::FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
+    uint8_t h, f = P::FREQ_MAX;  // f: p's freq when L2 serves it, loaded beside the element and counted after it
     if (lane == head) {
         const uint32_t s = ref(c, p, refs, use == WHOLE);  // pinned wherever it is; let go below unless it is used
         if ((s & TIER) == L1) {
@@ -499,9 +453,9 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             const bool l2_element = (s & TIER) == L2 && use == ELEMENT;
             if (l2_element)
                 h = vload(c.l2_hits[s & ~TIER]);
-            if (l2_element && h % L2_REF < policy::PROMOTE) {
+            if (l2_element && h % L2_REF < P::PROMOTE) {
                 i = s & ~TIER, in_l2 = true;
-                c.l2_hits[i] = (h + min(VISIT_MAX, policy::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
+                c.l2_hits[i] = (h + min(VISIT_MAX, P::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
                 f = vload(c.freq[p]);
             } else
                 unref(c, p, refs);
@@ -518,7 +472,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     if (i != CLAIMED)
         touch(c, i, byte, v, store, in_l2);
     __syncwarp(mask);
-    if (lane == head && f < policy::FREQ_MAX)
+    if (lane == head && f < P::FREQ_MAX)
         c.freq[p] = f + 1;
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
@@ -545,7 +499,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         if (reads >> lane & 1) {  // the warp's SSD reads, all in flight together
             unsigned s = 0;
             if (use != OVERWRITE) {
-                s = io(c, NVME_READ, p, i);
+                s = io(c, rw::read, p, i);
                 if (s != NOT_SENT)
                     count(c, SSD_READS);
             }
@@ -573,22 +527,21 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                     i = BUSY;  // nothing done for its group
                 break;
             }
-            __nanosleep(256);
+            __nanosleep(2 * BACKOFF_NS);  // no slot anywhere: longer than a reap
         }
     }
     slot = __shfl_sync(mask, in_l2 ? L2 | i : i, head);  // L2 | CLAIMED is CLAIMED
 }
 
-// Reads (store false) or writes (store true) element idx, chosen per lane, in one warp-wide call. Prefer this
-// to lanes that diverge into separate read and write calls: each group then copies pages with only its own
-// lanes and waits apart (mixed reads and writes on the VM ran 4.5x slower that way).
-template <class T> __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store)
+// Reads (store false) or writes (store true) element idx, chosen per lane, in one warp-wide call: lanes that diverge into
+// separate read and write calls each copy pages with only their own lanes and wait apart.
+template <class T, class P, class B> __device__ inline void access(const basic_cache<P, B>& c, uint64_t idx, T& v, bool store)
 {
     uint32_t slot;
     access(c, idx, v, store, slot);
 }
 
-template <class T> __device__ inline T read(const cache& c, uint64_t idx)
+template <class T, class P, class B> __device__ inline T read(const basic_cache<P, B>& c, uint64_t idx)
 {
     T v;
     uint32_t slot;
@@ -596,22 +549,18 @@ template <class T> __device__ inline T read(const cache& c, uint64_t idx)
     return v;
 }
 
-template <class T> __device__ inline void write(const cache& c, uint64_t idx, T v)
+template <class T, class P, class B> __device__ inline void write(const basic_cache<P, B>& c, uint64_t idx, T v)
 {
     uint32_t slot;
     access(c, idx, v, true, slot);
 }
 
-// A lane's hold on the page it last read through it, so reading it again needs no lookup and no atomics
-// (BaM's reference reuse). Each lane holds its own reference, so lanes may diverge between reads; lanes that move
-// together take and give back references in one atomic per page. A page in L2 is held and read there (promoting
-// it first would make every warp on it wait for the copy). L1 and L2 need more slots than the distinct pages that
-// warps holding cursors keep. An element read of a page held in place is served in place even past PROMOTE (the page
-// cannot move while held), but page() and fill() wait until every holder lets go: never call them for a page that
-// another lane or warp holds in place while that holder waits for this one (a warp or block barrier).
-class cursor {
+// A lane's hold on the page it last read, so reading it again needs no lookup. page() and fill() wait until every
+// holder of an in-place page lets go: never call them while such a holder waits for this warp (a barrier). See
+// docs/design.md, "Cursor".
+template <class C> class cursor {
 public:
-    __device__ explicit cursor(const cache& c) : c_(c) {}
+    __device__ explicit cursor(const C& c) : c_(c) {}
     __device__ ~cursor() { release(); }
     cursor(const cursor&) = delete;  // a copy would give the page's references back twice
     cursor& operator=(const cursor&) = delete;
@@ -626,9 +575,8 @@ public:
         return v;
     }
 
-    // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it
-    // (e.g. 16-byte vectors, close to plain VRAM speed); returns its first element (nullptr past the array, or
-    // when the warp gave up waiting for a slot: see access). No kernel may write the page meanwhile.
+    // The page holding element idx, held as by read and brought into L1, for the caller's own loads over all of it; returns
+    // its first element (nullptr past the array or when the warp gave up waiting for a slot). No kernel may write it meanwhile.
     template <class T> __device__ const T* page(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
@@ -641,8 +589,8 @@ public:
         return reinterpret_cast<const T*>(data_);
     }
 
-    // The page holding element idx if it is in L1 now, held as by page; nullptr (holding nothing) otherwise, for a
-    // caller with other work to do before it waits on page(). Any subset of a warp may call.
+    // The page holding element idx if it is in L1 now, held as by page; else nullptr and nothing held, for a caller with
+    // other work before it waits on page(). Any subset of a warp may call.
     template <class T> __device__ const T* try_page(uint64_t idx)
     {
         const uint64_t p = idx * sizeof(T) >> c_.shift;
@@ -670,9 +618,8 @@ public:
         return reinterpret_cast<const T*>(data_);
     }
 
-    // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
-    // stores before the cursor moves on (appends, output pages): one not cached is not read from the SSD first.
-    // nullptr as for page.
+    // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole before the cursor
+    // moves on; one not cached is not read from the SSD first. nullptr as for page.
     template <class T> __device__ T* fill(uint64_t idx)
     {
         const uint64_t byte = idx * sizeof(T);
@@ -710,22 +657,19 @@ private:
         page_ = NONE;
     }
 
-    const cache& c_;
+    const C& c_;
     uint64_t page_ = NONE;
     uint8_t* data_ = nullptr;  // the page, in L1 or L2 (in_l2_)
     bool in_l2_ = false;
 };
 
-// A warp's read-ahead (AGILE's asynchronous read): start() sends the SSD reads of the lanes' pages and returns, the
-// lanes compute meanwhile, and finish() (also the destructor) waits for the reads and leaves the pages in L1, unheld,
-// to be read as usual. A hint: nothing is sent for a page that is cached, being moved, past the array, or when no slot
-// is free. The reads hold no command id or queue entry past their completion (whoever reaps it frees them), so any
-// number may be outstanding. Until finish() the pages' slots stay claimed and a warp that needs one of the pages waits
-// for this one, so between start() and finish() the warp must not use the cache, except pages its cursor holds.
-// start() itself may wait: making room can move a page to L2 or write a dirty one back first.
-class ahead {
+// A warp's read-ahead (a hint): start() sends the SSD reads of the lanes' pages, finish() (also the destructor) waits
+// and leaves them in L1. Between the two the warp uses no page but those its cursor holds. See docs/design.md,
+// "Read-ahead".
+template <class C> class ahead {
+    static_assert(can_read_ahead<typename C::backend>, "xmem::ahead needs a backend that reads ahead (backend.h)");
 public:
-    __device__ explicit ahead(const cache& c) : c_(c) {}
+    __device__ explicit ahead(const C& c) : c_(c) {}
     __device__ ~ahead() { finish(); }
     ahead(const ahead&) = delete;  // a copy would put the page in L1 twice
     ahead& operator=(const ahead&) = delete;
@@ -745,7 +689,7 @@ public:
                 unref(c_, p);
             if (lane == h && r == CLAIMED_FOR_READ) {
                 c_.l1_ahead[i] = 0;
-                page_ = p, slot_ = i, sent_ = send(c_, NVME_READ, p, i, &c_.l1_ahead[i]);
+                page_ = p, slot_ = i, ticket_ = C::backend::submit_read(c_.dev, p, i, &c_.l1_ahead[i]);
             }
             __syncwarp(mask);  // the sender waited alone: left apart, the lanes would compute one group after another
         }
@@ -755,7 +699,7 @@ public:
     {
         const unsigned mask = __activemask();
         if (page_ != NONE) {
-            const unsigned s = taken(c_, sent_, &c_.l1_ahead[slot_]);
+            const unsigned s = noted(c_, C::backend::wait_ahead(c_.dev, ticket_, &c_.l1_ahead[slot_]));
             if (s != NOT_SENT)
                 count(c_, SSD_READS);
             filled(c_, page_, slot_, s, 0);
@@ -766,15 +710,15 @@ public:
 
 private:
     static constexpr uint64_t NONE = ~0ull;
-    const cache& c_;
+    const C& c_;
     uint64_t page_ = NONE;  // the page this lane sent a read for
     uint32_t slot_ = 0;
-    sent sent_{};
+    typename C::backend::ticket ticket_{};
 };
 
 // Dirty L1 pages move to L2; without a host tier they are written to the SSD and stay in L1, clean (dirty if the
 // write failed). One warp per slot.
-__global__ void flush_l1(cache c)
+template <class P, class B> __global__ void flush_l1(basic_cache<P, B> c)
 {
     const unsigned warps = gridDim.x * blockDim.x / WARP;
     for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / WARP; i < c.n1; i += warps) {
@@ -791,7 +735,7 @@ __global__ void flush_l1(cache c)
             if (evict_l1(c, i, o - 1, ~0u, 0) && lane_id() == 0)  // false: a write timed out, the page keeps the slot
                 atomicExch(&c.l1_owner[i], 0u);
         } else if (lane_id() == 0) {
-            const unsigned s = io(c, NVME_WRITE, o - 1, i);
+            const unsigned s = io(c, rw::write, o - 1, i);
             if (!s) {
                 count(c, SSD_WRITES);
                 c.l1_dirty[i] = 0;
@@ -803,13 +747,13 @@ __global__ void flush_l1(cache c)
 }
 
 // Dirty L2 pages are written to the SSD and stay in L2, clean (dirty if the write failed).
-__global__ void flush_l2(cache c)
+template <class P, class B> __global__ void flush_l2(basic_cache<P, B> c)
 {
     for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < c.n2; j += gridDim.x * blockDim.x) {
         const uint32_t o = vload(c.l2_owner[j]);
         if (o && o != CLAIMED && vload(c.l2_dirty[j]) && lock(c, o - 1, L2 | j)) {
             __threadfence_system();  // see l2_victim
-            const unsigned s = io(c, NVME_WRITE, o - 1, c.n1 + j);
+            const unsigned s = io(c, rw::write, o - 1, c.n1 + j);
             if (!s) {
                 count(c, SSD_WRITES);
                 c.l2_dirty[j] = 0;
@@ -823,33 +767,33 @@ __global__ void flush_l2(cache c)
     }
 }
 
-// Commits each drive's volatile write cache, after the writes before it completed. One thread per drive.
-__global__ void flush_ssd(cache c)
+// Makes the device keep what was written to it, after the writes before it completed. One thread.
+template <class P, class B> __global__ void flush_device(basic_cache<P, B> c)
 {
-    if (const unsigned s = nvme_io(c.q[static_cast<size_t>(threadIdx.x * c.nq)], c.nsid[threadIdx.x], NVME_FLUSH, 0, 1, 0, 0))
-        atomicCAS(c.error, 0, s);
+    if constexpr (can_write<B>)
+        if (const unsigned s = B::flush(c.dev))
+            atomicCAS(c.error, 0, s);
 }
 
-// Writes every dirty page to its SSD and makes it durable (NVMe Flush); run when no kernel is accessing the cache.
-inline void flush(const cache& c, cudaStream_t s)
+// Writes every dirty page to the device and makes it durable; run when no kernel is accessing the cache.
+template <class P, class B> inline void flush(const basic_cache<P, B>& c, cudaStream_t s)
 {
     flush_l1<<<(c.n1 + 7) / 8, 256, 0, s>>>(c);
     if (c.n2)
         flush_l2<<<(c.n2 + 255) / 256, 256, 0, s>>>(c);
-    flush_ssd<<<1, c.nd, 0, s>>>(c);
+    flush_device<<<1, 1, 0, s>>>(c);
 }
 
-// The first failed I/O's status since the cache was made: 0 none, TIMEOUT, NOT_SENT, OUT_OF_RANGE, else the NVMe
-// status (TIMEOUT also if it cannot be read). After one, data read through the cache may be wrong (a page whose read
-// failed is served until evicted) and a dirty page may have been dropped unwritten; the app should stop and report it.
-inline unsigned error(const cache& c)
+// The first failed I/O's status since the cache was made: 0 none, TIMEOUT, NOT_SENT, OUT_OF_RANGE, else the NVMe status
+// (TIMEOUT also if it cannot be read). After one, data read may be wrong and a dirty page dropped: stop and report it.
+inline unsigned error(const tiers& c)
 {
     unsigned e = 0;
     return cudaMemcpy(&e, c.error, sizeof(e), cudaMemcpyDeviceToHost) == cudaSuccess ? e : TIMEOUT;
 }
 
 // Totals of L1_HITS .. SSD_WRITES over the shards.
-inline cudaError_t counters(const cache& c, unsigned long long out[4])
+inline cudaError_t counters(const tiers& c, unsigned long long out[4])
 {
     unsigned long long s[SHARDS * 4];
     const cudaError_t e = cudaMemcpy(s, c.count, sizeof(s), cudaMemcpyDeviceToHost);
@@ -861,89 +805,23 @@ inline cudaError_t counters(const cache& c, unsigned long long out[4])
     return e;
 }
 
-// Logs CUDA's GPUDirect RDMA writes ordering of the current GPU: below OWNER (100) a running kernel may see a peer's
-// writes out of order, so a page could be read stale after its completion (xmem does not flush reads yet).
-inline void log_write_ordering()
-{
-    int dev = 0, v = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&v, cudaDevAttrGPUDirectRDMAWritesOrdering, dev);
-    fprintf(stderr, "xmem: GPU %d GPUDirect RDMA writes ordering %d (%s)\n", dev, v,
-            v >= cudaGPUDirectRDMAWritesOrderingOwner ? "in order for this GPU"
-                                                       : "none: peer writes may be seen out of order");
-}
-
-// Page bytes (a power of two from 512 B to 64 KiB, unset: 4 KiB; not below the drive's block) as a shift.
-inline uint32_t page_shift_of(std::optional<uint64_t> bytes)
-{
-    const uint64_t b = bytes.value_or(MPS);
-    if (b < 512 || b > uint64_t{PRP_LIST} / 8 * MPS || (b & (b - 1)))
-        throw std::runtime_error("xmem: XMEM_PAGE must be a power of two from 512 to 65536");
-    return __builtin_ctzl(b);
-}
-
-// Page size from XMEM_PAGE, as a shift.
-inline uint32_t page_shift() { return page_shift_of(env_opt("XMEM_PAGE")); }
-
-// 4 KiB pieces of memory that n slots take (pages under 4 KiB share them).
-inline size_t pieces(const cache& c, size_t n)
-{
-    return (n * page_bytes(c) + MPS - 1) / MPS;
-}
-
-// Host RAM the PRP lists need: none up to 8 KiB pages (PRP1 and PRP2 cover them), else PRP_LIST per slot and drive.
-inline size_t prp_list_bytes(const cache& c)
-{
-    return c.shift > 13 ? (size_t{PRP_LIST} * c.nd * (c.n1 + c.n2) + MPS - 1) / MPS * MPS : 0;
-}
-
-// Uploads each slot's PRP1 and PRP2 for every drive (nd, n1, n2, shift set). piece: per drive, as it addresses them,
-// every 4 KiB piece of the L1 slots' memory, then of the L2 slots' (pieces(c, n1) and pieces(c, n2)); a page under
-// 4 KiB is one piece's part (PRP1 with an offset). lists: prp_list_bytes(c) of host RAM for the PRP lists; lists_bus:
-// per drive, the address of each of its 4 KiB pieces.
-inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint64_t* lists, const uint64_t* lists_bus)
-{
-    const size_t page = page_bytes(c), n = page / MPS, slots = c.n1 + c.n2, per = piece.size() / c.nd;
-    const size_t list_pieces = prp_list_bytes(c) / MPS;
-    std::vector<uint64_t> v(2 * slots * c.nd);
-    for (size_t d = 0; d < c.nd; d++)
-        for (size_t s = 0; s < slots; s++) {
-            const size_t at = (s < c.n1 ? s : s - c.n1) * page, k = d * per + (s < c.n1 ? 0 : pieces(c, c.n1)) + at / MPS;
-            const size_t list = (d * slots + s) * PRP_LIST;  // this drive's list for the slot holds its own addresses
-            uint64_t* prp = &v[d * 2 * slots + s];
-            prp[0] = piece[k] + at % MPS;
-            if (n == 2)
-                prp[slots] = piece[k + 1];
-            else if (n > 2) {
-                std::copy(&piece[k + 1], &piece[k + n], lists + list / 8);
-                prp[slots] = lists_bus[d * list_pieces + list / MPS] + list % MPS;
-            }
-        }
-    uint64_t* bus;
-    if (cudaError_t e = cudaMalloc(&bus, v.size() * 8))
-        return e;
-    c.bus = bus;
-    return cudaMemcpy(bus, v.data(), v.size() * 8, cudaMemcpyHostToDevice);
-}
-
 // Bytes of each array alloc_state allocates, in its order, for pages pages and n1 / n2 slots.
 inline std::array<size_t, 13> state_arrays(uint64_t pages, size_t n1, size_t n2)
 {
     return {pages * 8, pages, n1 * 4, n1 * 4, n1, n1, n1 * 4, n2 * 4, n2, n2, 16, 32ul * SHARDS, 4};
 }
 
-// VRAM the cache state takes: alloc_state's arrays (16 B aligned each) and set_slots' PRP1 and PRP2 of every slot,
-// per drive; for sizing the tiers before the cache exists.
-inline size_t state_bytes(uint64_t pages, size_t n1, size_t n2, size_t nd)
+// VRAM alloc_state's arrays take (16 B aligned each); for sizing the tiers before the cache exists.
+inline size_t state_bytes(uint64_t pages, size_t n1, size_t n2)
 {
-    size_t total = 16 * nd * (n1 + n2);
+    size_t total = 0;
     for (size_t b : state_arrays(pages, n1, n2))
         total += (b + 15) / 16 * 16;
     return total;
 }
 
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
-inline cudaError_t alloc_state(cache& c, uint64_t pages)
+inline cudaError_t alloc_state(tiers& c, uint64_t pages)
 {
     // owners hold page + 1 below CLAIMED; where[] holds a slot below the tier bits
     if (pages >= CLAIMED || c.n1 >= L1 || c.n2 >= L1)
@@ -967,18 +845,18 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
     return cudaMemset(m - total, 0, total);
 }
 
-// Frees what alloc_state and set_slots allocated (alloc_state's arrays are one block starting at where).
-inline void free_state(cache& c)
+// Frees what alloc_state allocated (one block starting at where).
+inline cudaError_t free_state(tiers& c)
 {
-    cudaFree(c.where);
-    cudaFree((void*) c.bus);
-    c.where = nullptr, c.bus = nullptr;
+    const cudaError_t e = cudaFree(c.where);
+    c.where = nullptr;
+    return e;
 }
 
 // Warm start: L2 slots 0..m-1 already hold logical pages page[0..m-1] (written into c.l2 by the caller). dirty: the SSD
 // does not hold them (they reach it only if evicted or flushed). The L2 hand starts at m, so free slots go first. Call
 // after alloc_state and before any kernel uses the cache.
-inline cudaError_t adopt_l2(const cache& c, const uint64_t* page, uint32_t m, bool dirty)
+inline cudaError_t adopt_l2(const tiers& c, const uint64_t* page, uint32_t m, bool dirty)
 {
     if (m > c.n2)
         return cudaErrorInvalidValue;

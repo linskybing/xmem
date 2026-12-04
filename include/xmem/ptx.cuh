@@ -1,8 +1,11 @@
-// The inline PTX of xmem's device code, NVIDIA only (docs/porting.md: the ROCm counterparts).
+// The low-level device helpers: inline PTX, NVIDIA only (docs/porting.md: the ROCm counterparts), and a volatile load.
 #pragma once
 #include <cstdint>
 
 namespace xmem {
+
+// x as memory holds it now: never a value kept in a register or in this SM's L1 from before.
+template <class T> __device__ inline T vload(const T& x) { return *static_cast<const volatile T*>(&x); }
 
 __device__ inline unsigned lane_id()
 {

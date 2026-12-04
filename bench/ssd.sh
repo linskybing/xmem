@@ -8,6 +8,7 @@
 # bytes at every page size; keep L1_MIB at >= 8192 slots of the largest page, two per fill/check warp), REPS (3),
 # NVCC (nvcc).
 set -euo pipefail
+export CUDA_MODULE_LOADING=EAGER  # the programs refuse lazy loading (a kernel first loaded beside a running one stalls)
 trap 'echo "ssd.sh: failed at line $LINENO" >&2' ERR
 repo=$(cd "$(dirname "$0")/.." && pwd)
 fail() { echo "ssd.sh: $*" >&2; exit 1; }

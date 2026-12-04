@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "xmem/main.h"
+#include "xmem/options.h"
 #include "xmem/paths/emu.h"
 #if XMEM_KIT_CUDA
 #include <cuda_runtime.h>
@@ -284,7 +285,7 @@ static int run()
     std::vector<std::pair<std::string, xmem::config>> entries;
     std::vector<bool> allow_write;  // per entry: its write=1 key
     try {
-        entries = xmem::paths_from_env();
+        entries = xmem::paths_of(xmem::options::from_env().paths);
         for (auto& e : entries) {
             const uint64_t w = xmem::take_u64(e.second, "write", 0);
             if (w > 1)

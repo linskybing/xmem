@@ -2,12 +2,16 @@
 
 ```
 include/xmem/        the header-only library
-  cache.cuh          tiers and device API
+  cache.cuh          tiers and device API: basic_cache<Policy, Backend>
+  backend.h          what the cache needs from a backend: the device operations, statuses, the wait limit
+  nvme_backend.cuh   GPU-issued NVMe as a backend: striping, queue choice, PRP slot tables
+  default_cache.cuh  xmem::cache, the clock policy over nvme_backend
   nvme.cuh           GPU NVMe queues
   cuda_compat.h      what device code spells per GPU vendor (CUDA only; docs/porting.md)
-  ptx.cuh            the inline PTX: lane and SM ids, the global timer, an acquire add
+  ptx.cuh            the inline PTX (lane and SM ids, the global timer, acquire atomics) and vload
   policy.cuh         the cache's replacement, admission and promotion decisions
-  drives.h           XMEM_PART and XMEM_QUEUES: the SSDs named and the queues on each
+  options.h          the configuration: every variable the library reads, parsed and checked in one place
+  drives.h           checks of the SSDs a configuration names, the queues on each, and number parsing
   host.h             xmem::device: pins, queues and doorbells for a partition
   store.h            xmem::store
   emu.cuh            an NVMe controller played by the GPU
@@ -19,7 +23,8 @@ include/xmem/        the header-only library
   paths/             path plugins; emu.h plays a source in host memory, rdma.h reads another host's memory into GPU or host slots by RDMA
   topology.h         PCIe routes and resource ids from a sysfs root
   split/model.h      the resource model: pairs, capacities, make_plan, the resources that bind
-tools/               rdma_export.cpp: exports a region of host memory to rdma readers
+tools/               rdma_export.cpp: exports a region of host memory to rdma readers; rules.sh: the layering,
+                     configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD

@@ -1,4 +1,4 @@
-// What the arbiter's programs share beyond xmem/drives.h's checked numbers: a clock and CPU pinning.
+// What the arbiter's programs share beyond xmem/options.h's checked numbers: a clock and CPU pinning.
 #pragma once
 #include <pthread.h>
 #include <sched.h>
@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "xmem/drives.h"
+#include "xmem/options.h"
 
 namespace xmem::arbiter::cli {
 

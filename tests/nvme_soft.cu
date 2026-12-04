@@ -146,7 +146,6 @@ static bool until(const volatile unsigned* flags, int f, unsigned want, int ms)
 
 static int run(int argc, char** argv)
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     const unsigned threads = xmem::arg_u32(argc, argv, 1, 4096, 1), reqs = xmem::arg_u32(argc, argv, 2, 64, 1),
                    nq = xmem::arg_u32(argc, argv, 3, 4, 1);
     std::string path = xmem::env_str("TMPDIR", "/tmp") + "/xmem-soft-XXXXXX";

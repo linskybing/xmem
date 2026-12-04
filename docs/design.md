@@ -18,9 +18,12 @@ flowchart LR
 - L2 evicts by clock with a second chance and frequency admission; dirty pages are written to the SSD from host RAM,
   or from VRAM when there is no L2.
 - Which page the clocks pass, which page enters L2 and when an L2 page moves to L1 are a policy type
-  (`xmem/policy.cuh`, default `clock_policy`). To plug another, derive from it, override the decisions that differ,
-  and define `XMEM_POLICY` to the new type before including any other xmem header (`tests/cache_plain.cu`). The
-  calls are resolved at compile time; one program has one policy.
+  (`xmem/policy.cuh`, default `clock_policy`); how pages move between a device and the slots is a backend type
+  (`xmem/backend.h`: submit, wait, flush, and wait_ahead for read-ahead; `nvme_backend.cuh` for the GPU's NVMe queues, which real SSDs,
+  the emulator and the tests' controller all serve). Both are parameters of the cache's type,
+  `basic_cache<Policy, Backend>` (`xmem::cache` is the clock over NVMe); the calls are resolved at compile time. Another
+  policy derives from `clock_policy` and overrides the decisions that differ (`tests/cache_plain.cu`); one cache has one
+  policy, several caches in a process may differ.
 - Submission queues are in host RAM and completion queues in VRAM, because root complexes route peer writes into GPU
   memory more widely than peer reads of it.
 - `xmem::ahead` splits a miss in two: a warp sends the read of a page it will need, computes, and waits for it later;
@@ -37,3 +40,49 @@ Kernel side:
 - `kernel/0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3 `nvme`): `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them.
 - `kernel/0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
 - `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes.
+
+## Backend
+
+- Slots: L1 slot i is slot i, L2 slot j is slot n1 + j.
+- `notify` is for a read nobody waits for (read-ahead): a zeroed word the backend sets to status + 1 on completion, so the move holds nothing of the backend's until it is waited for.
+- `wait` returns `NOT_SENT` if the device was gone before the move started, and `TIMEOUT` after `TIMEOUT_NS`; after a timeout the backend never again uses what the device may still touch.
+- A backend without `submit_write` and `flush` is read-only: the cache starts no write on it, and a dirty page that must reach the device is dropped as `NOT_SENT` (see `xmem::error`). Both must be plain static functions, not overloaded and not templates; a writing backend asserts `can_write<B>` after its definition.
+- `submit` and `wait` never wait on anything a waiter may hold; while they wait they complete moves for other lanes.
+
+## NVMe queues
+
+- A slot's PRP1 is the first piece of its memory; PRP2 is 0 up to 4 KiB pages, the second 4 KiB piece for 8 KiB pages, otherwise a PRP list (128 B of host RAM per slot, pages up to 64 KiB). The slot table is read only on the GPU.
+- A warp's queue is chosen from its SM and warp slot together: the block scheduler places small grids on every other SM first, so an SM-only index would leave queues idle.
+- A command gets its ring position once its id is free. A thread waiting for an id takes completions: a command nobody takes (read-ahead) is freed by whoever reaps it, and its sender may be computing or waiting for this thread. This follows AGILE's rule that an issuer holds no queue resource across its I/O.
+- Claiming the position is a step of its own so the wait holds fewer registers; the cache's kernels sit near a register limit.
+- After a timeout the queue is dead: the command may still touch its buffer, its id and ring slot are never freed, and nothing else is sent on it. Only a controller reset would revive it.
+- The doorbell publisher's system fence is cumulative and covers every entry written before it; a fence in each command would cost more than it protects against.
+
+## Eviction
+
+- With an L2, dirty pages are written from host RAM, because an SSD reading VRAM is a peer read that some root complexes do not route; without one, from VRAM.
+- The L2 hand asks the policy which pages it passes (`l2_spare`), how it ages the frequency of each (`aged`) and whether a clean page enters at all (`admit`), given the first page the hand meets; if not, no slot is taken.
+- A dirty L2 page whose write fails stays dirty and the hand moves on. Once the cache has an error, dirty pages are passed over for two turns of the warp's hand and then dropped unwritten, a loss `error` already reports.
+- A page whose write timed out is dropped at once and its slot is never used again: kept in place with a reference it could never be locked, and a reader promoting it would wait forever.
+- When no slot is left the result is `CLAIMED` (the warp may give up); when two turns find none to take without an error (every slot a shadow, being promoted or read in place), `NO_ROOM`.
+- Out of L1, a shadow (the L2 slot the page came from; nobody else can take it while the page is not there) is reused and written back only if the page is dirty. With no L2 slot to take, a dirty page is written from VRAM.
+- A page whose read failed is dropped. So is a dirty page written from VRAM whose write fails, unless the write timed out: the SSD may still read the slot, so the page stays there, dirty, with a reference never given back, as a read that timed out keeps its slot.
+
+## Access
+
+- All lanes look up their pages at once and release hits; the warp then moves missing pages one at a time (L2 pages are used and released at once) and keeps several SSD reads in flight.
+- With `KEEP` the head of a group takes the group's references in one atomic and each lane gives its own back, so lanes may diverge later. If the warp must wait for a slot the references are dropped, so warps that each hold some pages cannot block one another.
+- A warp that gives up waiting for a slot does nothing for the lanes still missing, as for a page past the array, and gives them slot `BUSY`.
+- A lane's use of the page is `ELEMENT` (an L2 page is read in place until it earns promotion), `WHOLE` (an L2 page is promoted at once) or `OVERWRITE` (as `WHOLE`, and a page in neither tier gets a slot without an SSD read).
+
+## Cursor
+
+- A cursor reuses the reference a lane holds on the page it last read, so reading it again needs no lookup and no atomics. Lanes that move together take and give back references in one atomic per page.
+- A page in L2 is held and read there; promoting it first would make every warp on it wait for the copy. Reads of a page held in place stay in place even past the promotion threshold, because the page cannot move while held.
+- `page()` and `fill()` wait until every holder of an in-place page lets go. Never call them while such a holder waits for the caller (a warp or block barrier).
+- L1 and L2 need more slots than the distinct pages that warps holding cursors keep.
+
+## Read-ahead
+
+- Between `start()` and `finish()` the pages' slots stay claimed, and a warp that needs one of them waits for the owner, so the warp must not use the cache except pages its cursor holds.
+- `start()` may wait: making room can move a page to L2 or write a dirty one back first.

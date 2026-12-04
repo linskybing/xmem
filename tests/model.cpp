@@ -127,9 +127,8 @@ static void limits_and_errors()
 
 static void entry_skips_resources()
 {
-    setenv("XMEM_PATHS", "emu:page=8192;resources:dimm:0=1e9;emu", 1);
-    const auto e = paths_from_env();
-    CK(e.size() == 2 && e[0].first == "emu" && e[1].first == "emu" && paths_spec().find("resources") != std::string::npos);
+    const auto e = paths_of("emu:page=8192;resources:dimm:0=1e9;emu");
+    CK(e.size() == 2 && e[0].first == "emu" && e[1].first == "emu");
 }
 
 static int run()

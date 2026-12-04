@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "xmem/drives.h"
 #include "xmem/emu.cuh"
 #include "xmem/main.h"
 
@@ -96,7 +95,7 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
     for (unsigned r = 0; r < reads; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % ws;
-        xmem::io(c, xmem::NVME_READ, p, slot);
+        xmem::io(c, xmem::rw::read, p, slot);
         const uint64_t* got = reinterpret_cast<const uint64_t*>(c.l1 + (static_cast<size_t>(slot) << c.shift));
         if (xmem::vload(got[1]) != word(p, 1) || xmem::vload(got[words(c) - 1]) != word(p, words(c) - 1))
             atomicAdd(wrong, 1ull);
@@ -105,7 +104,7 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
 
 static int run(int argc, char** argv)
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // kernels launch while the controller kernel runs
+    xmem::require_eager_loading();  // kernels launch while the controller kernel runs
     const char* modes[] = {"same", "lane", "mix", "mixw", "io", "page"};
     int mode = -1;
     for (int m = 0; m < 6 && argc > 1; m++)
@@ -124,7 +123,7 @@ static int run(int argc, char** argv)
     const uint64_t ws = xmem::arg_u64(argc, argv, 4, 0, 1), lat = xmem::arg_u64(argc, argv, 8, 0);
     const auto threads = xmem::arg_u32(argc, argv, 5, 0, 1),
                reads = xmem::arg_u32(argc, argv, 6, 0, 0);
-    emu_device d(n1, n2, nq, ws);
+    emu_device d(n1, n2, nq, ws, xmem::page_shift());
     pattern<<<1024, 256>>>(d.c, d.disk, ws);
     unsigned long long* wrong;
     cudaMalloc(&wrong, 8), cudaMemset(wrong, 0, 8);

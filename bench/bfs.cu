@@ -14,7 +14,6 @@
 #include <queue>
 #include <random>
 
-#include "xmem/drives.h"
 #include "xmem/emu.cuh"
 #include "xmem/main.h"
 
@@ -56,7 +55,7 @@ __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const 
 
 static int run(int argc, char** argv)
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+    xmem::require_eager_loading();  // the controller kernel never ends; cub launches kernels of its own
     if (argc < 9) {
         fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS [MBPS]]\n");
         return 2;
@@ -116,7 +115,7 @@ static int run(int argc, char** argv)
     }
 
     const uint64_t page = 1ull << xmem::page_shift(), pages = (nbr.size() * 4 + page - 1) / page;
-    emu_device d(n1, n2, nq, pages);
+    emu_device d(n1, n2, nq, pages, xmem::page_shift());
     cudaMemcpy(d.disk, nbr.data(), nbr.size() * 4, cudaMemcpyHostToDevice);
     uint64_t* doff;
     uint32_t *level, *fa, *fb, *count, *n_next, *first;

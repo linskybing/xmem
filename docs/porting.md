@@ -21,7 +21,7 @@ and the HIP headers
 | Where | What | HIP / ROCm counterpart | Blocks a port to MI210 |
 |---|---|---|---|
 | `ptx.cuh` `lane_id`, `sm_id` | `%laneid`, `%smid` | `__lane_id()`, `__smid()` | no |
-| `ptx.cuh` `warp_slot` (queue choice in `cache.cuh` `queue`) | `%warpid` | none; hash the block and warp index instead | no |
+| `ptx.cuh` `warp_slot` (queue choice in `nvme_backend.cuh` `queue_index`) | `%warpid` | none; hash the block and warp index instead | no |
 | `ptx.cuh` `now` (command timeouts, emu service times) | `%globaltimer`, nanoseconds | `wall_clock64()` at `hipDeviceAttributeWallClockRate` kHz: scale to ns | no |
 | `ptx.cuh` `add_acquire` (`cache.cuh` `ref`) | `atom.acquire.gpu.add.u64` | `__hip_atomic_fetch_add(p, v, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)` | no |
 | `cache.cuh` `access`, `claim`, `l1_victim`, `l2_victim`, `evict_l1`, `copy_page`, `cursor`, `ahead`; `flush_l1` | 32-lane masks: `unsigned` from `__activemask`, `__ballot_sync`, `__match_any_sync`; `__popc`/`__ffs` on them, `1u << lane_id()`, `~0u` as the whole warp; `access` caps a round's reads at 32 (one mask bit each) and counts warps as threads / 32 | same intrinsic names in ROCm 7.0, masks 64-bit; `__popcll`, `__ffsll`; `warpSize` is 64 on gfx9 | yes: every mask and bit operation widens to 64 bits |
@@ -32,7 +32,7 @@ and the HIP headers
 | `cache.cuh` `copy_page`, `emu.cuh` | `__ldcg`, `__stcg` (L2 only), `__ldcv` (no caching) | none in HIP; `__builtin_nontemporal_load`/`_store`, or system-scope atomic loads for `__ldcv` | no |
 | `nvme.cuh` completion queue, `vload` | `volatile` loads of a ring the SSD writes into VRAM while the kernel runs | coarse-grained device memory (gfx90a's default) is current only after a synchronization; the ring and L1 need fine-grained (`hipDeviceMallocFinegrained`) or uncached (`hipDeviceMallocUncached`) memory | yes: the coherence of P2P writes into VRAM during a kernel is unverified |
 | `nvme.cuh`, `cache.cuh` | `__threadfence`, `__threadfence_system` before doorbells and after copies | same names (device and system scope) | no |
-| `cache.cuh` `log_write_ordering` | `cudaDevAttrGPUDirectRDMAWritesOrdering`: are peer writes seen in order | none; NVMe posts data before the completion, so the order of PCIe writes into VRAM must be checked | yes, until checked |
+| `nvme_backend.cuh` `warn_write_ordering` | `cudaDevAttrGPUDirectRDMAWritesOrdering`: are peer writes seen in order | none; NVMe posts data before the completion, so the order of PCIe writes into VRAM must be checked | yes, until checked |
 
 ## Host code and the kernel module
 

@@ -1,7 +1,7 @@
 // xmem::store: `pages` pages of XMEM_PAGE bytes cached in VRAM (L1) and host RAM (L2) over an SSD, which holds only
-// what L2 cannot. The SSD comes from the environment: XMEM_PART, raw partitions of real SSDs (xmem::device); XMEM_EMU=1,
-// one played by the GPU over a host-RAM image (xmem/emu.cuh; one fixed SSD shape, EMU_*); neither, no SSD (every page
-// must fit in L2). Sizes in pages, AUTO by default: L2 = every page if MemAvailable less HOST_RESERVE allows, else what it
+// what L2 cannot. The SSD comes from the options (by default the environment, options.h): XMEM_PART, raw partitions of
+// real SSDs (xmem::device); XMEM_EMU=1, one played by the GPU over a host-RAM image (xmem/emu.cuh; one fixed SSD shape,
+// EMU_*); neither, no SSD (every page must fit in L2). Sizes in pages, AUTO by default: L2 = every page if MemAvailable less HOST_RESERVE allows, else what it
 // allows (less the emulator's image); L1 = free VRAM at open() less VRAM_RESERVE and the cache's state.
 //
 // Order: store(pages); put()/commit() for data made before the cache (into L2 slots while they last; onto the SSD only if
@@ -15,7 +15,6 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -23,9 +22,9 @@
 #include <string>
 #include <vector>
 
-#include "xmem/cache.cuh"
 #include "xmem/emu.cuh"
 #include "xmem/host.h"
+#include "xmem/options.h"
 
 namespace xmem {
 
@@ -37,22 +36,19 @@ public:
     };
 
     explicit store(uint64_t pages) : store(pages, sizes()) {}
-    store(uint64_t pages, sizes s) : pages_(pages), l1_(s.l1), written_((pages + 7) / 8)
+    store(uint64_t pages, sizes s, const options& o = options::from_env())
+        : pages_(pages), l1_(s.l1), drives_(o.drives), written_((pages + 7) / 8)
     {
-        c_.shift = page_shift();
+        c_.shift = page_shift_of(o.drives.page);
         page_ = page_bytes(c_);
-        const bool part = !env_list("XMEM_PART").empty();
-        const bool emu = env_u64("XMEM_EMU", 0) != 0;
-        if (part && emu)
-            fail("set XMEM_PART (a real SSD) or XMEM_EMU=1 (an emulated one), not both");
-        kind_ = part ? REAL : emu ? EMU : NONE;
+        kind_ = !o.drives.parts.empty() ? REAL : o.emu ? EMU : NONE;
         l2_ = s.l2 == AUTO ? auto_l2() : s.l2;
         fit_ = l2_ >= pages;
         if (kind_ == NONE && !fit_)
             fail("no SSD (set XMEM_PART or XMEM_EMU=1) and L2 holds " + std::to_string(l2_) + " of " +
                  std::to_string(pages) + " pages");
         if (l2_) {  // CUDA packs small pinned allocations 2 KiB apart: one MPS more, the start rounded up
-            if (cudaHostAlloc(&l2_base_, pieces(c_, l2_) * MPS + MPS, cudaHostAllocMapped))
+            if (cudaHostAlloc(&l2_base_, pieces(c_.shift, l2_) * MPS + MPS, cudaHostAllocMapped))
                 fail("L2: cudaHostAlloc");
             l2_host_ = l2_base_ + (-(uintptr_t) l2_base_ & (MPS - 1));
             ck(cudaHostGetDevicePointer(&l2_dev_, l2_host_, 0), "L2 device pointer");
@@ -62,7 +58,7 @@ public:
                 fail("emulator image: cudaHostAlloc");
             ck(cudaHostGetDevicePointer(&image_dev_, image_, 0), "image device pointer");
         }
-        for (const std::string& name : kind_ == REAL && !fit_ ? parts() : std::vector<std::string>()) {
+        for (const std::string& name : kind_ == REAL && !fit_ ? checked_parts(drives_.parts) : std::vector<std::string>()) {
             const std::string dev = "/dev/" + name;
             fds_.push_back(::open(dev.c_str(), O_RDWR | O_DIRECT | O_EXCL));  // refused while mounted
             if (fds_.back() < 0)
@@ -141,21 +137,16 @@ public:
         if (l1_ == AUTO)
             l1_ = auto_l1();
         if (kind_ == REAL) {
-            ssd_ = std::make_unique<device>((uint32_t) l1_, (uint32_t) l2_, pages_, l2_ ? l2_host_ : nullptr);
+            ssd_ = std::make_unique<device>((uint32_t) l1_, (uint32_t) l2_, pages_, l2_ ? l2_host_ : nullptr, drives_);
             c_ = ssd_->get();
         } else {  // with no SSD, every page fits: the controller is never started and its "image" never touched
-            emu_ = std::make_unique<emu_device>((uint32_t) l1_, (uint32_t) l2_, 8, pages_, true,
+            emu_ = std::make_unique<emu_device>((uint32_t) l1_, (uint32_t) l2_, DEFAULT_QUEUES, pages_, c_.shift, true,
                                                 image_ ? image_dev_ : l2_dev_, l2_ ? l2_dev_ : nullptr);
             c_ = emu_->c;
         }
         ck(adopt_l2(c_, slot_page_.data(), (uint32_t) slot_page_.size(), fit_), "adopt L2");
         slot_page_ = std::vector<uint64_t>();
         opened_ = true;
-        std::string ssd = kind_ == EMU ? "emulated SSD" : kind_ == NONE ? "no SSD" : "";
-        for (const std::string& name : kind_ == REAL ? parts() : std::vector<std::string>())
-            ssd += (ssd.empty() ? "" : ",") + name;
-        printf("xmem::store: %s, %llu pages of %zu B: L1 %llu, L2 %llu%s\n", ssd.c_str(), (unsigned long long) pages_,
-               page_, (unsigned long long) l1_, (unsigned long long) l2_, fit_ ? " (every page in L2: no SSD I/O)" : "");
     }
 
     const cache& get() const
@@ -172,8 +163,10 @@ public:
         if (started_)
             fail("start() twice");
         started_ = true;
-        if (kind_ == EMU)
+        if (kind_ == EMU) {
+            require_eager_loading();
             emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
+        }
     }
     void stop()
     {
@@ -236,8 +229,10 @@ private:
     {
         size_t free = 0, total = 0;
         ck(cudaMemGetInfo(&free, &total), "free VRAM");
-        const size_t nd = kind_ == REAL ? parts().size() : 1;
-        const auto room = [&](uint64_t n1) { return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_, nd) <= free; };
+        const size_t nd = kind_ == REAL ? drives_.parts.size() : 1;
+        const auto room = [&](uint64_t n1) {
+            return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_) + slot_table_bytes(nd, n1 + l2_) <= free;
+        };
         uint64_t lo = std::min<uint64_t>(64, pages_), hi = pages_;  // the most L1 slots that fit, beside their state
         if (!room(lo))
             fail("not enough free VRAM for L1");
@@ -278,6 +273,7 @@ private:
     }
 
     uint64_t pages_, l1_, l2_ = 0;
+    drive_options drives_;
     size_t page_ = 0;
     int kind_ = NONE;
     std::vector<int> fds_;              // the partitions, for puts that do not fit in L2
