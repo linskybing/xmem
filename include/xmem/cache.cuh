@@ -887,6 +887,9 @@ inline size_t state_bytes(uint64_t pages, size_t n1, size_t n2, size_t nd)
 
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
+    // owners hold page + 1 below CLAIMED; where[] holds a slot below the tier bits
+    if (pages >= CLAIMED || c.n1 >= L1 || c.n2 >= L1)
+        return cudaErrorInvalidValue;
     c.pages = pages;
     void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
                       (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner,
