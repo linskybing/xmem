@@ -4,6 +4,8 @@
 include/xmem/        the header-only library
   cache.cuh          tiers and device API
   nvme.cuh           GPU NVMe queues
+  cuda_compat.h      what device code spells per GPU vendor (CUDA only; docs/porting.md)
+  ptx.cuh            the inline PTX: lane and SM ids, the global timer, an acquire add
   policy.cuh         the cache's replacement, admission and promotion decisions
   drives.h           XMEM_PART and XMEM_QUEUES: the SSDs named and the queues on each
   host.h             xmem::device: pins, queues and doorbells for a partition

@@ -97,8 +97,8 @@ Every test and benchmark: [tests](docs/tests.md).
 - `kernel/`: the patches and the `xmem` module
 - `tools/`: `rdma_export.cpp`
 - `tests/`, `bench/`: correctness tests and benchmarks
-- `docs/`: design, build, usage, configuration, tests, errors and limits; file-level layout in
-  [layout](docs/layout.md)
+- `docs/`: design, build, usage, configuration, tests, errors and limits, [porting](docs/porting.md) to other GPUs;
+  file-level layout in [layout](docs/layout.md)
 
 Tested on an RTX 4070 SUPER with a WD SN850, including NVMe writes from VRAM. Limits:
 [errors and limits](docs/errors-and-limits.md).

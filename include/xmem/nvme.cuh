@@ -4,6 +4,8 @@
 #pragma once
 #include <cstdint>
 
+#include "xmem/cuda_compat.h"
+
 namespace xmem {
 
 constexpr unsigned QD = 64;        // entries per queue: one 4 KiB SQ page
@@ -36,13 +38,6 @@ struct nvme_queue {                // in VRAM; zero everything but the pointers
 };
 
 template <class T> __device__ inline T vload(const T& x) { return *(const volatile T*) &x; }
-
-__device__ inline uint64_t now()
-{
-    uint64_t t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
 
 // Takes every new completion; caller holds cq_lock.
 __device__ inline void nvme_reap(nvme_queue& q)

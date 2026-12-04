@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "xmem/cuda_compat.h"
 #include "xmem/drives.h"
 #include "xmem/nvme.cuh"
 #include "xmem/policy.cuh"
@@ -62,20 +63,6 @@ struct cache {                 // passed by value to kernels
     unsigned* error;           // the first failed I/O's status (xmem::error)
 };
 
-__device__ inline unsigned lane_id()
-{
-    unsigned l;
-    asm("mov.u32 %0, %%laneid;" : "=r"(l));
-    return l;
-}
-
-__device__ inline unsigned sm_id()
-{
-    unsigned s;
-    asm("mov.u32 %0, %%smid;" : "=r"(s));
-    return s;
-}
-
 __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
 {
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
@@ -85,8 +72,7 @@ __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
 // places on every other SM first) still use every queue.
 __device__ inline nvme_queue& queue(const cache& c, uint32_t d)
 {
-    unsigned w;
-    asm("mov.u32 %0, %%warpid;" : "=r"(w));
+    const unsigned w = warp_slot();
     return c.q[d * c.nq + ((sm_id() * 0x9E3779B1u + w * 0x85EBCA77u) >> 16) % c.nq];
 }
 
@@ -140,8 +126,7 @@ __device__ inline uint32_t ref(const cache& c, uint64_t p, unsigned n = 1, bool 
 {
     unsigned long long w;
     if (acquire)
-        asm volatile("atom.acquire.gpu.global.add.u64 %0, [%1], %2;"
-                     : "=l"(w) : "l"(&c.where[p]), "l"(n * REF) : "memory");
+        w = add_acquire(&c.where[p], n * REF);
     else
         w = atomicAdd(&c.where[p], n * REF);
     return (uint32_t) w;
@@ -729,8 +714,8 @@ private:
 // write failed). One warp per slot.
 __global__ void flush_l1(cache c)
 {
-    const unsigned warps = gridDim.x * blockDim.x / 32;
-    for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < c.n1; i += warps) {
+    const unsigned warps = gridDim.x * blockDim.x / WARP;
+    for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / WARP; i < c.n1; i += warps) {
         const uint32_t o = vload(c.l1_owner[i]);
         uint32_t got = 0;
         if (lane_id() == 0 && o && o != CLAIMED && vload(c.l1_dirty[i]) && lock(c, o - 1, L1 | i))
