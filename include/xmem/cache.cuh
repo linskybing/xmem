@@ -76,6 +76,11 @@ __device__ inline unsigned sm_id()
     return s;
 }
 
+// The lanes of mask where pred holds. Masked here: when another group of the warp runs the same call with a mask of
+// its own at that moment, the intrinsic's result can name that group's lanes, and a caller that then waits for such a
+// lane waits forever.
+__device__ inline unsigned ballot(unsigned mask, bool pred) { return __ballot_sync(mask, pred) & mask; }
+
 __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
 {
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
@@ -471,8 +476,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     }
     i = __shfl_sync(mask, i, head);
     in_l2 = __shfl_sync(mask, in_l2, head);
-    const unsigned hits = __ballot_sync(mask, lane == head && i != CLAIMED && !in_l2),
-                   l2hits = __ballot_sync(mask, lane == head && in_l2);
+    const unsigned hits = ballot(mask, lane == head && i != CLAIMED && !in_l2),
+                   l2hits = ballot(mask, lane == head && in_l2);
     if (lane == __ffs(mask) - 1 && hits)
         count(c, L1_HITS, __popc(hits));
     if (lane == __ffs(mask) - 1 && l2hits)
@@ -485,7 +490,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     if (lane == head && !KEEP && i != CLAIMED)
         unref(c, p);
     uint64_t t0 = 0;  // when the warp began finding no slot (see give_up)
-    for (unsigned miss = __ballot_sync(mask, lane == head && i == CLAIMED); miss;) {
+    for (unsigned miss = ballot(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
         for (unsigned t = miss; t && __popc(reads) < batch; t &= t - 1) {
             const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i, refs, use == WHOLE);
@@ -618,7 +623,7 @@ public:
                 c_.l1_used[s & ~TIER] = 1;
         }
         s = __shfl_sync(mask, s, head);
-        const unsigned hits = __ballot_sync(mask, lane_id() == head && (s & TIER) == L1);
+        const unsigned hits = ballot(mask, lane_id() == head && (s & TIER) == L1);
         if (hits && lane_id() == __ffs(mask) - 1)
             count(c_, L1_HITS, __popc(hits));
         if ((s & TIER) != L1)
@@ -691,7 +696,7 @@ public:
         const uint64_t p = idx * sizeof(T) >> c_.shift;
         const unsigned mask = __activemask(), lane = lane_id(), head = __ffs(__match_any_sync(mask, p)) - 1;
         const bool on_ssd = lane == head && p < c_.pages && (uint32_t) vload(c_.where[p]) == SSD;
-        for (unsigned t = __ballot_sync(mask, on_ssd); t; t &= t - 1) {
+        for (unsigned t = ballot(mask, on_ssd); t; t &= t - 1) {
             const unsigned h = __ffs(t) - 1;
             uint32_t i = CLAIMED;
             const unsigned r = claim(c_, p, mask, h, i, 1, false);

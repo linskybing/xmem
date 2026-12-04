@@ -4,7 +4,8 @@
 // pages through cursor::page), flushed, and checked in the file. Every read is checked on the GPU. Then a warm start
 // (xmem::adopt_l2) on a file of its own: pages written straight into L2 are read with no SSD read; flushed, dirty ones
 // reach the file and clean ones are not written. Then three files as three drives (see striped), read-ahead (see
-// read_ahead), and I/O errors and controller faults, on a file of their own (see faults).
+// read_ahead), groups of one warp in the cache together (see parted), and I/O errors and controller faults, on a file
+// of their own (see faults).
 // Usage: cache_soft [L1_SLOTS=256 L2_SLOTS=1024 PAGES=8192 THREADS=4096 READS=64]  (L2_SLOTS=0: no host tier)
 // Page size: XMEM_PAGE (pages over 8 KiB go through PRP lists).
 #include <fcntl.h>
@@ -78,6 +79,23 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
         const uint64_t first = (x >> 8) % (x % 4 ? c.n1 + c.n2 / 2 : pages) * words(c);
         for (uint64_t k = first + xmem::lane_id(); k < first + 3 * words(c) && k < pages * words(c); k += 32)
             if (cur.read<uint64_t>(k) != expect(c, k / words(c), k % words(c), writers, true))
+                atomicAdd(wrong, 1ull);
+    }
+}
+
+// As a graph traversal reads adjacency lists: each warp walks n runs of words, of lengths and from starts that vary,
+// its lanes reading consecutive words through a cursor. At a page boundary and at the end of a run the lanes part, and
+// each group then calls the cache with its own lanes while the others do the same.
+__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong)
+{
+    uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;  // one per warp
+    for (unsigned r = 0; r < n; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t first = (x >> 8) % (pages * words(c)),
+                       end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
+        xmem::cursor cur(c);
+        for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
+            if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
                 atomicAdd(wrong, 1ull);
     }
 }
@@ -292,6 +310,40 @@ bool read_ahead(size_t page_len)
     ok = ok && !wrong[0] && !wrong[1] && !e && n[2] == lanes + lanes / 2;
     cudaFree(wrong);
     close(wide);
+    return ok;
+}
+
+// Groups of one warp in the cache at the same time (see walks), with L1 a quarter of the pages and L2 holding all, so
+// pages keep moving between the two: true if every word read right. A warp left waiting forever (its kernel never
+// ends) fails the test at once.
+bool parted(size_t page_len)
+{
+    const uint64_t pages = 2048;
+    const int fd = patterned(pages, page_len);
+    unsigned long long *wrong, n[4];
+    CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
+    *wrong = 0;
+    unsigned e;
+    {
+        soft_device d(fd, page_len, pages / 4, pages, pages);
+        const xmem::cache& c = d.get();
+        walks<<<1024, 128>>>(c, pages, 256, wrong);
+        for (const auto t0 = std::chrono::steady_clock::now();
+             cudaStreamQuery(0) == cudaErrorNotReady && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60);)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (cudaStreamQuery(0) != cudaSuccess) {  // its kernel spins: nothing after this can run
+            printf("groups of one warp: HUNG\nCACHE FAILED\n");
+            fflush(stdout);
+            _exit(1);
+        }
+        CK(xmem::counters(c, n) == cudaSuccess);
+        e = xmem::error(c);
+    }
+    printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, NVMe error 0x%x\n", *wrong,
+           n[0], n[1], n[2], e);
+    const bool ok = !*wrong && !e && n[1];
+    cudaFree(wrong);
+    close(fd);
     return ok;
 }
 
@@ -663,7 +715,8 @@ int main(int argc, char** argv)
     printf("wrong reads before/after writes %llu/%llu, wrong words in the file %zu, NVMe error 0x%x\n", wrong[0],
            wrong[1], file_wrong, err);
     const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
-                    (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && read_ahead(page_len) && faults(page_len);
+                    (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && read_ahead(page_len) && parted(page_len) &&
+                    faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }
