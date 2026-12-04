@@ -583,8 +583,8 @@ template <class T> __device__ inline void write(const cache& c, uint64_t idx, T 
 // A lane's hold on the page it last read through it, so reading it again needs no lookup and no atomics
 // (BaM's reference reuse). Each lane holds its own reference, so lanes may diverge between reads; lanes that move
 // together take and give back references in one atomic per page. A page in L2 is held and read there (promoting
-// it first would make every warp on it wait for the copy). A page read from the SSD needs a free L1 slot, so L1 needs
-// more slots than the distinct pages that warps holding cursors keep (a page in L2 is served there when none is free). An element read of a page held in place is served in place even past PROMOTE (the page
+// it first would make every warp on it wait for the copy). L1 and L2 need more slots than the distinct pages that
+// warps holding cursors keep. An element read of a page held in place is served in place even past PROMOTE (the page
 // cannot move while held), but page() and fill() wait until every holder lets go: never call them for a page that
 // another lane or warp holds in place while that holder waits for this one (a warp or block barrier).
 class cursor {
