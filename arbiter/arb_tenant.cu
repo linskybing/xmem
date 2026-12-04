@@ -59,12 +59,12 @@ int main(int argc, char** argv)
     if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) die("map");
     const char* part = getenv("ARB_PART");
     char pci[PATH_MAX];
-    unsigned dom, bus, dv, fn;
+    uint32_t dma;
     if (!part || !realpath((std::string("/sys/class/block/") + part + "/device/device").c_str(), pci) ||
-        sscanf(strrchr(pci, '/') + 1, "%x:%x:%x.%x", &dom, &bus, &dv, &fn) != 4) die("ARB_PART: no PCI address");
+        !xmem::pci_id(strrchr(pci, '/') + 1, dma)) die("ARB_PART: no PCI address");
     const int xfd = open("/dev/xmem", O_RDWR);
     std::vector<uint64_t> vb(ext / GPU_PAGE);
-    xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), dom << 16 | bus << 8 | dv << 3 | fn, 0, (uint64_t) va};
+    xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), dma, 0, (uint64_t) va};
     if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) { fprintf(stderr, "arb_tenant: pin: %s\n", strerror(errno)); exit(1); }
 
     const int s = socket(AF_UNIX, SOCK_STREAM, 0);

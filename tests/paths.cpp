@@ -45,6 +45,14 @@ int main()
     assert(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
     setenv("XMEM_QUEUES", "0x4", 1);
     assert(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
+    for (const char* bad : {"a/b", "..", ".", "../nvme0n1"}) {  // names leave /sys/class/block and /dev
+        setenv("XMEM_PART", bad, 1);
+        assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+    }
+    uint32_t id = 0;
+    assert(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
+    for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", ""})
+        assert(!xmem::pci_id(bad, id));
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
     // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)
     setenv("XMEM_PART", "p1,p2", 1), setenv("XMEM_QUEUES", "0", 1);
