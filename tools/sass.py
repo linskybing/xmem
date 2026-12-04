@@ -14,7 +14,8 @@ import sys
 def plain(name):
     """A kernel's demangled name, the cache's type spelled one way (it was xmem::cache, then basic_cache<...>)."""
     s = subprocess.run(['c++filt', name], capture_output=True, text=True).stdout.strip() or name
-    s = re.sub(r'<[\w:]+, xmem::nvme_backend>(?=\()', '', re.sub(r'^void |\(anonymous namespace\)::', '', s))
+    s = re.sub(r'\(anonymous namespace\)::', '', re.sub(r'^void ', '', s))
+    s = re.sub(r'<[\w:]+, xmem::nvme_backend>(?=\()', '', s)
     return re.sub(r'xmem::basic_cache<[\w:]+, xmem::nvme_backend>|xmem::cache\b', 'cache', s)
 
 
