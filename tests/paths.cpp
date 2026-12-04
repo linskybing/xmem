@@ -41,6 +41,8 @@ int main()
     }
     setenv("XMEM_QUEUES", "8", 1);
     assert(xmem::queues_per_drive(2) == 8);
+    uint64_t x = 0;
+    assert(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
     setenv("XMEM_QUEUES", "0x4", 1);
     assert(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");

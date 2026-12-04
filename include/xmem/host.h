@@ -239,8 +239,9 @@ private:
             first = entries(disk + "/mq") + 1;  // Linux: 1..N
         else if (!to_u64(qid, first))
             fail("XMEM_QID " + qid + " is not an unsigned number");
-        if (first == 0 || first > 0xffff)
-            fail("XMEM_QID out of 1..65535");
+        if (first == 0 || first + c_.nq - 1 > 0xffff)  // the last of the drive's queues too
+            fail("XMEM_QID: queue IDs " + std::to_string(first) + " and the next " + std::to_string(c_.nq - 1) +
+                 " must lie in 1..65535");
         dr.qid0 = first;
         c_.lba0[d] = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid[d] = num(disk + "/nsid");
 

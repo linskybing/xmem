@@ -24,7 +24,7 @@ and the HIP headers
 | `ptx.cuh` `warp_slot` (queue choice in `cache.cuh` `queue`) | `%warpid` | none; hash the block and warp index instead | no |
 | `ptx.cuh` `now` (command timeouts, emu service times) | `%globaltimer`, nanoseconds | `wall_clock64()` at `hipDeviceAttributeWallClockRate` kHz: scale to ns | no |
 | `ptx.cuh` `add_acquire` (`cache.cuh` `ref`) | `atom.acquire.gpu.add.u64` | `__hip_atomic_fetch_add(p, v, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)` | no |
-| `cache.cuh` `access`, `claim`, `l1_victim`, `l2_victim`, `evict_l1`, `copy_page`, `cursor`, `ahead`; `flush_l1` | 32-lane masks: `unsigned` from `__activemask`, `__ballot_sync`, `__match_any_sync`; `__popc`/`__ffs` on them, `1u << lane_id()`, `~0u` as the whole warp; `access` caps a round's reads at 32 (one mask bit each) | same intrinsic names in ROCm 7.0, masks 64-bit; `__popcll`, `__ffsll`; `warpSize` is 64 on gfx9 | yes: every mask and bit operation widens to 64 bits |
+| `cache.cuh` `access`, `claim`, `l1_victim`, `l2_victim`, `evict_l1`, `copy_page`, `cursor`, `ahead`; `flush_l1` | 32-lane masks: `unsigned` from `__activemask`, `__ballot_sync`, `__match_any_sync`; `__popc`/`__ffs` on them, `1u << lane_id()`, `~0u` as the whole warp; `access` caps a round's reads at 32 (one mask bit each) and counts warps as threads / 32 | same intrinsic names in ROCm 7.0, masks 64-bit; `__popcll`, `__ffsll`; `warpSize` is 64 on gfx9 | yes: every mask and bit operation widens to 64 bits |
 | `policy.cuh` `visit`, `cache.cuh` `static_assert` on `PROMOTE` | one access adds at most 32 L2 hits (one per lane); `PROMOTE - 1 + 32` must stay below the `L2_REF` bit | at 64 lanes `PROMOTE` <= 64 | no (the default is 64) |
 | `emu.cuh` (GPU-played SSD) | one warp per queue, 4 lanes per 64-byte entry, 8 entries a round, shuffles over `~0u` | 16 entries a round at 64 lanes | yes, for the emulated benches |
 | `bench/*.cu`, `tests/cache_soft.cu` | warp index `thread / 32`, lane loops `k += 32` (`flush_l1` uses `WARP`) | `WARP` = 64 on gfx9 | yes, for those programs |
@@ -50,8 +50,9 @@ and the HIP headers
 
 ## A dma-buf pin beside `nvidia_p2p`
 
-`XMEM_PIN` takes an fd, a length and the PCI address of the device that will DMA, and returns one bus address per
-64 KiB of VRAM; user space indexes nothing else. A second pin path can sit behind the same ioctl:
+`XMEM_PIN` takes an fd (the stock-driver build, `XMEM_STOCK_P2P`, takes the CUDA virtual address instead), a length
+and the PCI address of the device that will DMA, and returns one bus address per 64 KiB of VRAM; user space indexes
+nothing else. A second pin path can sit behind the same ioctl:
 
 1. User space exports the VRAM range as a dma-buf fd (`hipMemGetHandleForAddressRange` with
    `hipMemRangeHandleTypeDmaBufFd`; CUDA's `cuMemGetHandleForAddressRange` gives the same on NVIDIA's open kernel
