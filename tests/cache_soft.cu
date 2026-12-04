@@ -202,8 +202,11 @@ __global__ void held_across(xmem::cache c, int* held, unsigned long long* wrong)
         if (lane == 16)
             atomicExch(&held[p], 1);
     } else {
-        while (!xmem::vload(held[p])) {
-        }
+        for (const uint64_t t0 = xmem::now(); !xmem::vload(held[p]);)
+            if (xmem::now() - t0 > xmem::TIMEOUT_NS) {  // the holders never got there: an error, not a hang
+                atomicAdd(wrong, 1ull);
+                break;
+            }
         xmem::cursor late(c);
         v = late.read<uint64_t>(p * words(c) + w);  // past PROMOTE while held: served in place
     }
