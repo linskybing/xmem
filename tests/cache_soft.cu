@@ -86,8 +86,7 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
 // As a graph traversal reads adjacency lists: each warp walks n runs of words, of lengths and from starts that vary,
 // its lanes reading consecutive words through a cursor. At a page boundary and at the end of a run the lanes part, and
 // each group then calls the cache with its own lanes while the others do the same.
-// store: every fourth run is written instead (the value already there), so dirty pages move between the tiers too.
-__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong, bool store = false)
+__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong)
 {
     uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;  // one per warp
     for (unsigned r = 0; r < n; r++) {
@@ -96,10 +95,23 @@ __global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long l
                        end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
         xmem::cursor cur(c);
         for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
-            if (store && r % 4 == 0)
-                xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
-            else if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
+            if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
                 atomicAdd(wrong, 1ull);
+    }
+}
+
+// The same runs written (the word already there, no cursor): groups of one warp make pages that move between L1, L2 and
+// the SSD dirty; a copy made with another group's slot numbers would put wrong words in the file.
+// Its own kernel: a write branch inside walks changes walks' code, and that code hangs (docs/errors-and-limits.md).
+__global__ void walk_writes(xmem::cache c, uint64_t pages, unsigned n)
+{
+    uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;
+    for (unsigned r = 0; r < n; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t first = (x >> 8) % (pages * words(c)),
+                       end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
+        for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
+            xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
     }
 }
 
@@ -414,8 +426,8 @@ bool read_ahead(size_t page_len)
 }
 
 // Groups of one warp in the cache at the same time (see walks), with L1 a quarter of the pages and L2 holding all, so
-// pages keep moving between the two, reading and (second pass) writing: true if every word read right and no warp
-// was left waiting.
+// pages keep moving between the two: reading, writing (walk_writes), reading again: true if every word read right, the
+// file holds what was written and no warp was left waiting.
 bool parted(size_t page_len)
 {
     const uint64_t pages = 2048;
@@ -428,15 +440,17 @@ bool parted(size_t page_len)
         soft_device d(fd, page_len, pages / 4, pages, pages);
         const xmem::cache& c = d.get();
         walks<<<1024, 128>>>(c, pages, 256, wrong);
-        walks<<<1024, 128>>>(c, pages, 256, wrong, true);
+        walk_writes<<<1024, 128>>>(c, pages, 256);
+        walks<<<1024, 128>>>(c, pages, 256, wrong);
         xmem::flush(c, 0);
         finishes("groups of one warp");
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
-    printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, NVMe error 0x%x\n", *wrong,
-           n[0], n[1], n[2], e);
-    const bool ok = !*wrong && !e && n[1];
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, false);
+    printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, SSD writes %llu, wrong words "
+           "in the file %zu, NVMe error 0x%x\n", *wrong, n[0], n[1], n[2], n[3], file_wrong, e);
+    const bool ok = !*wrong && !e && n[1] && n[3] && !file_wrong;
     cudaFree(wrong);
     close(fd);
     return ok;

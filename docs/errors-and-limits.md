@@ -23,6 +23,10 @@
   timeout when many waited at once (8 blocks of 63 threads per SSD); the stream-ordered path (`nvme_wait`, then take)
   never did. Cause not found; not re-tested since every waiting thread takes completions.
 - With fewer L1 slots than warps using the cache, warps wait for slots.
+- Open: cursor reads by groups of one warp (tests/cache_soft.cu `walks`, 1024 x 128 threads, L1 a quarter of the
+  pages) hung on a V100 in 3 of 3 runs once a plain-write branch was compiled into the same kernel, with main's cache
+  as well; the cause is not found yet. Until it is, keep cursor reads and plain accesses of parted groups in separate
+  kernels.
 - A read sent ahead keeps its slot, and any warp that needs its page waits, until the sender's `finish()`; a sender
   that uses the cache before then (other than pages its cursor holds) can wait on itself forever. Its command id is
   free once a thread takes its completion: any thread waiting on that queue, or the sender in `finish()`.
