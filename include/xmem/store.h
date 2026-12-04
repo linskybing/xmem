@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -223,7 +224,8 @@ private:
         char line[256];
         while (f && fgets(line, sizeof line, f))
             if (strncmp(line, "MemAvailable:", 13) == 0) {
-                avail = strtoull(line + 13, nullptr, 10);  // kB
+                if (!(std::istringstream(line + 13) >> avail))  // kB
+                    avail = 0;
                 break;
             }
         if (f)
