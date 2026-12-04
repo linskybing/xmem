@@ -77,7 +77,7 @@ public:
 
     // Drive d's controller: PCI address (as XMEM_NVME), the id the pins and queues are mapped for, doorbell stride and
     // first queue id; ids from qid0 + get().nq on are left to the caller (up to nvme.reserved_queues).
-    struct controller { std::string bdf; uint32_t pci, stride; uint16_t qid0; };
+    struct controller { std::string bdf; uint32_t pci = 0, stride = 0; uint16_t qid0 = 0; };
     controller ctrl(uint32_t d) const { const drive& r = drives_.at(d); return {r.bdf, r.pci, r.stride, r.qid0}; }
 
 private:
