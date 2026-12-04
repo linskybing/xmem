@@ -6,6 +6,7 @@
 // from host RAM (an SSD reading VRAM is a peer read that some root complexes do not route); without one, from VRAM.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -868,6 +869,22 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 }
 
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
+// Bytes of each array alloc_state allocates, in its order, for pages pages and n1 / n2 slots.
+inline std::array<size_t, 13> state_arrays(uint64_t pages, size_t n1, size_t n2)
+{
+    return {pages * 8, pages, n1 * 4, n1 * 4, n1, n1, n1 * 4, n2 * 4, n2, n2, 16, SHARDS * 32, 4};
+}
+
+// VRAM the cache state takes: alloc_state's arrays (16 B aligned each) and set_slots' PRP1 and PRP2 of every slot,
+// per drive; for sizing the tiers before the cache exists.
+inline size_t state_bytes(uint64_t pages, size_t n1, size_t n2, size_t nd)
+{
+    size_t total = 16 * nd * (n1 + n2);
+    for (size_t b : state_arrays(pages, n1, n2))
+        total += (b + 15) / 16 * 16;
+    return total;
+}
+
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
     c.pages = pages;
@@ -875,8 +892,7 @@ inline cudaError_t alloc_state(cache& c, uint64_t pages)
                       (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner,
                       (void**) &c.l2_dirty,
                       (void**) &c.l2_hits, (void**) &c.hand, (void**) &c.count, (void**) &c.error};
-    const size_t bytes[] = {pages * 8, pages, c.n1 * 4ull, c.n1 * 4ull, c.n1, c.n1, c.n1 * 4ull,
-                            c.n2 * 4ull, c.n2, c.n2, 16, SHARDS * 32, 4};
+    const std::array<size_t, 13> bytes = state_arrays(pages, c.n1, c.n2);
     size_t total = 0;
     for (size_t b : bytes)
         total += (b + 15) / 16 * 16;
