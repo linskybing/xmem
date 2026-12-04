@@ -235,6 +235,14 @@ int main()
         auto rw = sim::run(bud, dev, {g128, idle4}, Opts{P, 2.05e8, 5e7});
         printf("  greedy 128K beside an idle tenant, 1:1, B0: %.1f in flight shared, %.1f static\n", rw.inflight_mean[0], rs.inflight_mean[0]);
         check(rs.inflight_mean[0] <= want / 2 + 1 && rw.inflight_mean[0] >= want - 1, "static under a budget holds a tenant to its share of B");
+        for (unsigned ch : {32u, 8u}) {  // two greedy tenants of different sizes: a head that does not fit waits its turn
+            auto g = sim::shares(sim::run(bud, dev, {g4, g128}, Opts{ch, 2.05e8, 5e7}));
+            Config rv = bud; rv.reserve = true;
+            auto gr = sim::shares(sim::run(rv, dev, {g4, g128}, Opts{ch, 2.05e8, 5e7}));
+            printf("  greedy 4K beside greedy 128K, 1:1, B0, %u channels: device time %.3f / %.3f; reserve %.3f / %.3f\n", ch,
+                   g[0], g[1], gr[0], gr[1]);
+            check(rel(g[0], 0.5) <= 0.05 && rel(gr[0], 0.5) <= 0.05, "shares follow the weights under a budget, with or without reserve");
+        }
     }
 
     puts("G. reserved floor with lending (reserve 1), B0 = 504 x 321.5 ns, against the full arbiter (b) and static");
@@ -301,8 +309,24 @@ int main()
 
     puts("5. validation");
     bool threw = false;
-    try { Wfq q(c, {1}); q.enqueue({0, 0x02, 0, 1 << 20, 0, 0, 0}); } catch (const std::invalid_argument&) { threw = true; }
-    check(threw, "a command no cost class covers is rejected");
+    {
+        Wfq q(c, {1});
+        check(!q.enqueue({0, 0x02, 0, 1 << 20, 0, 0, 0}) && !q.enqueue({1, 0x02, 0, 4096, 0, 0, 0}) && !q.enqueue({0, 0x09, 0, 4096, 0, 0, 0}) &&
+              q.queued(0) == 0, "a command no cost class covers, an unknown tenant or op is refused, not queued");
+        std::istringstream rd("class read 16384 80000 0.06\n");
+        Wfq r(parse_config(rd), {1});
+        check(!r.enqueue({0, 0x01, 0, 4096, 0, 0, 0}), "a write with read classes only is refused (one tenant cannot end the server)");
+    }
+    for (const char* bad : {"class write 4096 0 0\n", "class read 4096 nan 0\n", "class read 4096 inf 0\n"}) {
+        threw = false;
+        try { std::istringstream in(bad); Wfq q(parse_config(in), {1}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "a class that costs 0, nan or inf is refused");
+    }
+    for (double w : {0.0, -1.0, double(INFINITY), double(NAN)}) {
+        threw = false;
+        try { Wfq q(c, {1, w}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "a weight of 0, < 0, inf or nan is refused");
+    }
     threw = false;
     try { std::istringstream in("class read 4096 -1 0\n"); parse_config(in); } catch (const std::invalid_argument&) { threw = true; }
     check(threw, "a bad config line is rejected");

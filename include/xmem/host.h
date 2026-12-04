@@ -50,9 +50,26 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; };  // another /dev/xmem file's VRAM pins move to this one
+
+// VMM properties for VRAM an SSD reads into by P2P: exportable as a POSIX fd (the pin takes it), and RDMA-capable where
+// the device supports it (stock nvidia_p2p_get_pages_persistent requires the flag; GeForce refuses it).
+inline CUmemAllocationProp p2p_vram(CUdevice d)
+{
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = d;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    int rdma_vmm = 0;
+    if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, d) == CUDA_SUCCESS && rdma_vmm)
+        prop.allocFlags.gpuDirectRDMACapable = 1;
+    return prop;
+}
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
 #define XMEM_HOST _IOW('x', 3, xmem::xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem::xmem_queue)
+#define XMEM_ADOPT _IOW('x', 5, xmem::xmem_adopt)
 
 class device {
 public:
@@ -100,15 +117,8 @@ private:
 
         // VRAM: 64 KiB of completion queues, then L1; pinned through BAR1, once for each drive that will DMA there.
         CUdevice cudev = 0;
-        int rdma_vmm = 0;
         cuck(cuCtxGetDevice(&cudev), "cuCtxGetDevice");
-        CUmemAllocationProp prop{};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = cudev;
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-        if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cudev) == CUDA_SUCCESS && rdma_vmm)
-            prop.allocFlags.gpuDirectRDMACapable = 1;  // required by stock nvidia_p2p_get_pages_persistent; unsupported on GeForce
+        const CUmemAllocationProp prop = p2p_vram(cudev);
         size_t gran;
         cuck(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
         vram_len_ = ((64 << 10) + (size_t) n1 * page + gran - 1) / gran * gran;
@@ -218,49 +228,43 @@ private:
     void find(uint32_t d, const std::string& part, uint64_t pages, const std::string& given, const std::string& qid)
     {
         drive& dr = drives_[d];
-        const std::string sys = "/sys/class/block/" + part;
-        const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;  // XMEM_PART names the namespace itself
-        const std::string disk = whole ? sys : sys + "/..";
-        const uint64_t lba_bytes = num(disk + "/queue/logical_block_size");
+        const namespace_info n = probe("/sys", part, given);  // never sends the partition's LBAs to another controller
         const size_t page = page_bytes(c_);
-        if ((pages + c_.nd - 1) / c_.nd * page > num(sys + "/size") * 512)
+        if ((pages + c_.nd - 1) / c_.nd * page > n.bytes)
             fail(part + " is smaller than its share of the array");
-        if (page < lba_bytes)
+        if (page < n.lba_bytes)
             fail("XMEM_PAGE is smaller than a logical block of " + part);
-        if (d && page / lba_bytes != c_.lbas)
+        if (d && page / n.lba_bytes != c_.lbas)
             fail("the logical block of " + part + " differs from the first drive's");
-        if (page > num(disk + "/queue/max_hw_sectors_kb") * 1024)
+        if (page > n.max_transfer)
             fail("XMEM_PAGE is larger than the largest transfer of " + part);
         if (dr.blk.reset(open(("/dev/" + part).c_str(), O_RDONLY | O_EXCL)) < 0)
             fail("open /dev/" + part + " (O_EXCL): " + strerror(errno));
-        char pci[PATH_MAX];
-        const std::string found = realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "",
-                          bdf = given.empty() ? found : given;
-        if (!found.empty() && bdf != found)  // never send the partition's LBAs to another controller
-            fail("XMEM_NVME " + bdf + " is not the controller of " + part + " (" + found + ")");
-        if (!pci_id(bdf, dr.pci))
-            fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
+        dr.pci = n.pci;
         for (uint32_t o = 0; o < d; o++)
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");
-        dr.bdf = bdf;
+        dr.bdf = n.bdf;
         uint64_t first;
+        if (!qid.empty() ? !to_u64(qid, first) : n.linux_queues < 0)
+            fail(qid.empty() ? "cannot count Linux's queues of " + part + "; set XMEM_QID to Linux's I/O queue count + 1"
+                             : "XMEM_QID " + qid + " is not an unsigned number");
         if (qid.empty())
-            first = entries(disk + "/mq") + 1;  // Linux: 1..N
-        else if (!to_u64(qid, first))
-            fail("XMEM_QID " + qid + " is not an unsigned number");
-        if (first == 0 || first + c_.nq - 1 > 0xffff)  // the last of the drive's queues too
+            first = n.linux_queues + 1;  // Linux: 1..N
+        if (first == 0 || first > 0xffff || first + c_.nq - 1 > 0xffff)  // the last of the drive's queues too; no wrap
             fail("XMEM_QID: queue IDs " + std::to_string(first) + " and the next " + std::to_string(c_.nq - 1) +
                  " must lie in 1..65535");
         dr.qid0 = first;
-        c_.lba0[d] = whole ? 0 : num(sys + "/start") * 512 / lba_bytes, c_.lbas = page / lba_bytes, c_.nsid[d] = num(disk + "/nsid");
+        c_.lba0[d] = n.lba0, c_.lbas = page / n.lba_bytes, c_.nsid[d] = n.nsid;
 
         // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.
         const std::string res = "/sys/bus/pci/devices/" + bdf + "/resource0";
         const int r = open(res.c_str(), O_RDWR | O_SYNC);
         void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
-        if (regs == MAP_FAILED)
+        if (regs == MAP_FAILED) {
+            if (r >= 0) close(r);
             fail("map " + res);
+        }
         dr.stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
         munmap(regs, 4096);
         dr.bar_len = ((2 * (dr.qid0 + c_.nq) + 2) * dr.stride + 4095) / 4096 * 4096;
@@ -273,24 +277,6 @@ private:
         ck(cudaHostGetDevicePointer(&dr.bar_dev, dr.bar, 0), "BAR0 device pointer");
     }
 
-    static uint64_t num(const std::string& path)
-    {
-        uint64_t v;
-        if (!(std::ifstream(path) >> v))
-            fail("read " + path);
-        return v;
-    }
-    static unsigned entries(const std::string& dir)
-    {
-        DIR* d = opendir(dir.c_str());
-        unsigned n = 0;
-        if (!d)
-            fail("read " + dir + "; set XMEM_QID to Linux's I/O queue count + 1");
-        while (dirent* e = readdir(d))
-            n += e->d_name[0] != '.';
-        closedir(d);
-        return n;
-    }
     [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem: " + what); }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }

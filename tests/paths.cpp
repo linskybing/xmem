@@ -1,9 +1,11 @@
 // The path registry and configuration parsing (xmem/registry.h) and the emu path's faults and pacing; no device.
 #include <cassert>
 #include <cstdio>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
+#include "fake_sysfs.h"
 #include "xmem/drives.h"
 #include "xmem/paths/emu.h"
 
@@ -51,8 +53,50 @@ int main()
     }
     uint32_t id = 0;
     assert(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
-    for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", "", " 0:3:0.0", "-1:3:0.0"})
+    for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", "", " 0:3:0.0", "-1:3:0.0",
+                            "0:1:0.0", "0000: 01:00.0", "0000:+1:00.0", "0000:0x1:00.0", "0000:01:00.0 "})
         assert(!xmem::pci_id(bad, id));
+    {  // probe: a namespace, its partition, a multipath head; the controller must be the namespace's
+        namespace fs = std::filesystem;
+        fake_sysfs s;
+        const fs::path r = s.root();
+        const auto put = [&](const fs::path& f, const std::string& v) { fs::create_directories(f.parent_path()); std::ofstream(f) << v << "\n"; };
+        const auto disk = [&](const fs::path& d, const char* nsid) {
+            put(d / "size", "2097152"), put(d / "nsid", nsid), put(d / "queue/logical_block_size", "512");
+            put(d / "queue/max_hw_sectors_kb", "128");
+        };
+        for (const char* c : {"0000:01:00.0", "0000:02:00.0"}) {
+            const fs::path ctl = r / "devices/pci0000:00" / c / "nvme" / (c[6] == '1' ? "nvme0" : "nvme1");
+            s.device(std::string("pci0000:00/") + c);
+            put(ctl / "subsysnqn", c[6] == '1' ? "nqn.a" : "nqn.b");
+            fs::create_directory_symlink("../..", ctl / "device");
+        }
+        const fs::path ns = r / "devices/pci0000:00/0000:01:00.0/nvme/nvme0/nvme0n1";
+        disk(ns, "1"), put(ns / "mq/0/x", ""), put(ns / "mq/1/x", ""), fs::create_directory_symlink("..", ns / "device");
+        put(ns / "nvme0n1p3/partition", "3"), put(ns / "nvme0n1p3/start", "4096"), put(ns / "nvme0n1p3/size", "1024");
+        const fs::path head = r / "devices/virtual/nvme-subsystem/nvme-subsys0";
+        put(head / "subsysnqn", "nqn.a"), disk(head / "nvme1n2", "2"), fs::create_directory_symlink("..", head / "nvme1n2/device");
+        fs::create_directories(r / "class/block");
+        fs::create_directory_symlink(ns, r / "class/block/nvme0n1");
+        fs::create_directory_symlink(ns / "nvme0n1p3", r / "class/block/nvme0n1p3");
+        fs::create_directory_symlink(head / "nvme1n2", r / "class/block/nvme1n2");
+        const std::string sys = r.string();
+        auto n = xmem::probe(sys, "nvme0n1", "");
+        assert(n.bdf == "0000:01:00.0" && n.pci == 1u << 8 && n.nsid == 1 && n.lba0 == 0 && n.bytes == 2097152ull * 512 &&
+               n.lba_bytes == 512 && n.max_transfer == 131072 && n.linux_queues == 2);
+        n = xmem::probe(sys, "nvme0n1p3", "0000:01:00.0");
+        assert(n.lba0 == 4096 && n.bytes == 1024 * 512 && n.linux_queues == 2);
+        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme0n1p3", "0000:02:00.0"); }, "not its controller"));
+        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", ""); }, "names no controller"));
+        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", "0000:02:00.0"); }, "names no controller"));  // other subsystem
+        n = xmem::probe(sys, "nvme1n2", "0000:01:00.0");
+        assert(n.bdf == "0000:01:00.0" && n.nsid == 2 && n.linux_queues == -1);
+        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme9n9", ""); }, "cannot read"));
+    }
+    double f = 0;
+    assert(xmem::to_f64("2.5", f) && f == 2.5 && xmem::to_f64("1e3", f) && f == 1000);
+    for (const char* bad : {"", " 1", "1 ", "1x", "inf", "nan", "1e999"})
+        assert(!xmem::to_f64(bad, f));
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
     // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)
     setenv("XMEM_PART", "p1,p2", 1), setenv("XMEM_QUEUES", "0", 1);

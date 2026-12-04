@@ -1,12 +1,19 @@
 // The SSDs the environment names: XMEM_PART, the partitions that hold the array, and XMEM_QUEUES, GPU queues on each.
 #pragma once
+#include <dirent.h>
+#include <unistd.h>
+#include <limits.h>
+#include <stdlib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -25,6 +32,14 @@ inline bool to_u64(const std::string& v, uint64_t& x)
     const int base = v.rfind("0x", 0) == 0 || v.rfind("0X", 0) == 0 ? 16 : 10;  // base 0 would read 0100 as octal
     x = v.empty() || v[0] < '0' || v[0] > '9' ? 0 : strtoull(v.c_str(), &end, base);
     return end && !*end && errno != ERANGE;
+}
+
+// v as a finite decimal number in x; false if v is empty, spaced, not a number, inf or nan.
+inline bool to_f64(const std::string& v, double& x)
+{
+    char* end = nullptr;
+    x = v.empty() || isspace((unsigned char) v[0]) ? NAN : strtod(v.c_str(), &end);
+    return end && !*end && std::isfinite(x);
 }
 
 // Environment variable name as such a number; def when unset.
@@ -60,18 +75,79 @@ inline std::vector<std::string> checked_parts(std::vector<std::string> v)
     return v;
 }
 
-// PCI address bdf (domain:bus:device.function in hex, nothing after it) as the device id /dev/xmem maps addresses
-// for; false if bdf is not one (it also names a /sys/bus/pci/devices entry, so nothing else may pass).
+// PCI address bdf as sysfs writes it (dddd:bb:dd.f, hex) as the device id /dev/xmem maps addresses for; false if bdf
+// is not one (it also names a /sys/bus/pci/devices entry, so nothing else may pass).
 inline bool pci_id(const std::string& bdf, uint32_t& id)
 {
     unsigned dom, bus, dev, fn;
-    int end = 0;
-    if (bdf.empty() || !isxdigit((unsigned char) bdf[0]) ||  // %x would take blanks, a sign and 0x first
-        sscanf(bdf.c_str(), "%x:%x:%x.%x%n", &dom, &bus, &dev, &fn, &end) != 4 || end != (int) bdf.size() || dom > 0xffff ||
-        bus > 0xff || dev > 0x1f || fn > 7)
+    for (size_t i = 0; i < bdf.size(); i++)  // %x alone would take blanks, a sign, 0x and short fields
+        if (i == 4 || i == 7 ? bdf[i] != ':' : i == 10 ? bdf[i] != '.' : !isxdigit((unsigned char) bdf[i]))
+            return false;
+    if (bdf.size() != 12 || sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4 || dev > 0x1f || fn > 7)
         return false;
     id = dom << 16 | bus << 8 | dev << 3 | fn;
     return true;
+}
+
+// A partition or whole namespace as an issuer needs it, from the sysfs tree at `sys` ("/sys", or a test's tree). given:
+// its controller's PCI address from the caller (XMEM_NVME), "" = from sysfs. The LBAs go to the namespace's own
+// controller only: device/device names it; a multipath head names none, so given must be a controller of the head's
+// subsystem (same subsysnqn), else it is refused.
+struct namespace_info {
+    std::string bdf;             // the controller
+    uint32_t pci = 0;            // its id for /dev/xmem
+    uint32_t nsid = 0, lba_bytes = 0;
+    uint64_t lba0 = 0;           // first LBA (a partition's start; 0 for the whole namespace)
+    uint64_t bytes = 0;          // size
+    uint64_t max_transfer = 0;   // bytes per command
+    int linux_queues = -1;       // Linux's I/O queues on the controller; -1: sysfs does not say (a multipath head)
+};
+inline namespace_info probe(const std::string& sys, const std::string& part, const std::string& given)
+{
+    const auto fail = [&](const std::string& why) { throw std::runtime_error("xmem: " + part + ": " + why); };
+    const auto num = [&](const std::string& p) {
+        uint64_t v;
+        if (!(std::ifstream(p) >> v)) fail("cannot read " + p);
+        return v;
+    };
+    const auto word = [](const std::string& p) { std::string s; std::ifstream(p) >> s; return s; };
+    checked_parts({part});
+    const std::string at = sys + "/class/block/" + part;
+    const bool whole = ::access((at + "/partition").c_str(), F_OK) != 0;
+    const std::string disk = whole ? at : at + "/..";
+    namespace_info n;
+    n.lba_bytes = num(disk + "/queue/logical_block_size");
+    n.max_transfer = num(disk + "/queue/max_hw_sectors_kb") * 1024;
+    n.nsid = num(disk + "/nsid");
+    n.bytes = num(at + "/size") * 512;
+    n.lba0 = whole ? 0 : num(at + "/start") * 512 / n.lba_bytes;
+    if (!n.lba_bytes)
+        fail("logical block size 0");
+    char real[PATH_MAX];
+    const std::string found = realpath((disk + "/device/device").c_str(), real) ? strrchr(real, '/') + 1 : "";
+    n.bdf = given.empty() ? found : given;
+    if (!found.empty() && n.bdf != found)
+        fail("XMEM_NVME " + n.bdf + " is not its controller (" + found + ")");
+    if (found.empty()) {  // multipath head: given must be one of the subsystem's controllers
+        const std::string nqn = word(disk + "/device/subsysnqn");
+        bool ours = false;
+        if (DIR* d = nqn.empty() || n.bdf.empty() ? nullptr : opendir((sys + "/bus/pci/devices/" + n.bdf + "/nvme").c_str())) {
+            while (dirent* e = readdir(d))
+                ours = ours || (e->d_name[0] != '.' && word(sys + "/bus/pci/devices/" + n.bdf + "/nvme/" + e->d_name + "/subsysnqn") == nqn);
+            closedir(d);
+        }
+        if (!ours)
+            fail("sysfs names no controller; set XMEM_NVME to a controller of its subsystem, e.g. 0000:01:00.0");
+    }
+    if (!pci_id(n.bdf, n.pci))
+        fail("no PCI address; set XMEM_NVME, e.g. 0000:01:00.0");
+    if (DIR* d = opendir((disk + "/mq").c_str())) {
+        n.linux_queues = 0;
+        while (dirent* e = readdir(d))
+            n.linux_queues += e->d_name[0] != '.';
+        closedir(d);
+    }
+    return n;
 }
 
 // The partitions XMEM_PART names.

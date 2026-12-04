@@ -6,10 +6,13 @@
 // measured latency), so a tenant's share is of device time, not of bytes or commands. Start-time fair queuing (SFQ): a backlogged tenant's next command gets start
 // tag max(V, its last finish tag); finish = start + cost / weight; the command with the smallest start tag goes next; V is
 // the start tag of the command last dispatched. Work-conserving by construction: an idle tenant's share goes to the others.
+// Under a budget the next command in tag order waits for room rather than letting smaller commands of others take it
+// (they would refill every freed bit, and a large command's start tag would stop mattering).
 // Ablation switches (Config): bytes instead of device time; no lending (a tenant may not use more than its weight's share
 // of a window even when the others are idle); a static queue partition (tenant t only on its own slice of the depth).
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <stdexcept>
@@ -43,7 +46,8 @@ struct Config {
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more, and with a
                                    //   budget B, B x w_t / sum(w) of in-flight cost (one command always goes when it has none)
     bool reserve = false;          // with a budget B: tenant t owns a slice R_t = B x w_t / sum(w) of in-flight cost and may
-                                   //   always fill it (even past B: the owner reclaims at dispatch); it may borrow beyond
+                                   //   fill it while it is not ahead in virtual time (even past B: the owner reclaims at
+                                   //   dispatch; a tenant ahead of its share waits its turn as without reserve); it may borrow beyond
                                    //   R_t only while every other tenant with commands queued keeps its unused slice free
                                    //   (reservation + share, as mClock, in work units)
     bool reserve_inflight = false; //   variant: a tenant with commands in flight (not only queued) also keeps its slice
@@ -60,10 +64,13 @@ public:
     {
         if (weights.empty() || c.depth == 0)
             throw std::invalid_argument("arbiter: no tenants or depth 0");
+        for (const Class& k : c.classes)  // a command that costs nothing never advances its tenant's tag
+            if (!(k.c0_ns >= 0 && k.ns_per_byte >= 0 && k.c0_ns + k.ns_per_byte > 0) || !std::isfinite(k.c0_ns + k.ns_per_byte))
+                throw std::invalid_argument("arbiter: a class must cost more than 0 and a finite amount");
         double sum = 0;
         for (double w : weights) {
-            if (!(w > 0))
-                throw std::invalid_argument("arbiter: weights must be > 0");
+            if (!(w > 0) || !std::isfinite(w))
+                throw std::invalid_argument("arbiter: weights must be finite and > 0");
             sum += w;
         }
         ratio_.assign(c.classes.size(), 1.0);
@@ -74,44 +81,53 @@ public:
         }
     }
 
-    // A tenant's command, validated at this boundary (the tenant is not trusted).
-    void enqueue(const Cmd& x)
+    // A tenant's command, validated at this boundary (the tenant is not trusted): false, and nothing queued, for an unknown
+    // tenant, no bytes, an op other than read or write, or no cost class.
+    bool enqueue(const Cmd& x)
     {
         if (x.tenant >= t_.size() || x.bytes == 0 || (x.op != 0x01 && x.op != 0x02) || !find(x))
-            throw std::invalid_argument("arbiter: bad command");
+            return false;
         T& t = t_[x.tenant];
         // shortcut: std::deque allocates a block every few hundred commands; a fixed ring per tenant once the issuer exists
         if (t.q.empty())
             t.start = std::max(v_, t.finish);  // a tenant that was idle starts at the current virtual time
         t.q.push_back(x);
         if (c_.fifo) order_.push_back(x.tenant);
+        return true;
     }
+    size_t queued(uint32_t tenant) const { return t_.at(tenant).q.size(); }
 
     // The next command to send, or false when none may go now (drive full, all empty, or every backlogged tenant capped).
     bool pick(double now_ns, Cmd& out)
     {
-        if (inflight_ >= c_.depth)
-            return false;
         if (!c_.lending && now_ns - win0_ >= c_.window_ns) {
             win0_ = now_ns;
             for (T& t : t_)
                 t.used = 0;
         }
+        if (inflight_ >= c_.depth)
+            return false;
         T* best = nullptr;
         if (c_.fifo) {  // arrival order: the oldest command goes or nothing does
             if (order_.empty() || !fits(t_[order_.front()].q.front())) return false;
             best = &t_[order_.front()];
             order_.pop_front();
         }
-        for (T& t : t_) {
+        const bool reserve = c_.reserve && c_.inflight_budget_ns > 0;
+        for (T& t : t_) {  // the next in tag order among the tenants their own caps let go
             if (c_.fifo) break;
             if (t.q.empty() || (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
                  t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
-                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate) ||
-                !(c_.reserve && c_.inflight_budget_ns > 0 ? may_go(t) : fits(t.q.front())))
+                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate))
                 continue;
             if (!best || t.start < best->start)
                 best = &t;
+        }
+        if (best && !c_.fifo && !(reserve ? may_go(*best) : fits(best->q.front()))) {
+            best = nullptr;  // it waits for room; with reserve, a tenant not ahead of its share may still fill its slice
+            for (T& t : t_)
+                if (reserve && !t.q.empty() && t.start <= v_ && own_slice(t) && (!best || t.start < best->start))
+                    best = &t;
         }
         if (!best)
             return false;
@@ -214,10 +230,11 @@ private:
         std::deque<Cmd> q;
     };
     // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
+    bool own_slice(const T& t) const { return !t.inflight || t.cost_in + service(t.q.front()) <= c_.inflight_budget_ns * t.share; }
     bool may_go(const T& t) const
     {
         const double c = service(t.q.front()), b = c_.inflight_budget_ns;
-        if (!t.inflight || t.cost_in + c <= b * t.share)
+        if (own_slice(t))
             return true;
         double held = 0;  // the unused slices of the other tenants that have commands queued
         for (const T& u : t_)

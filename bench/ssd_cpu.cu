@@ -5,7 +5,8 @@
 //   ssd_cpu BYTES DEPTH SECONDS FIRST LEN    random BYTES-sized reads (4 KiB..64 KiB, a power of two) at DEPTH in
 //                                           flight (<= 63) from [FIRST, FIRST + LEN) bytes of the device; prints CSV:
 //                                           bytes,depth,seconds,reads,iops,gbps,errors,check
-// "check" compares 8 reads landed in VRAM with pread(O_DIRECT) of the same bytes (mismatching reads; 0 = all equal).
+// "check" compares 8 reads landed in VRAM with pread(O_DIRECT) of the same bytes (mismatching reads; 0 = all equal); the
+// buffers start as a pattern, so a read that never landed is caught even where the device holds zeros.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -28,36 +29,35 @@
 
 using namespace xmem;
 [[noreturn]] static void die(const std::string& s) { fprintf(stderr, "ssd_cpu: %s\n", s.c_str()); exit(1); }
-static uint64_t num(const std::string& p) { uint64_t v; if (!(std::ifstream(p) >> v)) die("read " + p); return v; }
 
 int main(int argc, char** argv)
 {
     if (argc != 6)
         die("usage: ssd_cpu BYTES DEPTH SECONDS FIRST LEN");
-    const uint64_t bytes = strtoull(argv[1], 0, 0), first = strtoull(argv[4], 0, 0), len = strtoull(argv[5], 0, 0);
-    const unsigned depth = atoi(argv[2]);
-    const double seconds = atof(argv[3]);
-    if (bytes < 4096 || bytes > 65536 || (bytes & (bytes - 1)) || depth < 1 || depth > IDS || len < bytes || first % bytes)
-        die("BYTES 4096..65536 (power of two), DEPTH 1..63, FIRST a multiple of BYTES, LEN >= BYTES");
+    uint64_t bytes, d64, first, len;
+    double seconds;
+    if (!to_u64(argv[1], bytes) || !to_u64(argv[2], d64) || !to_f64(argv[3], seconds) || !to_u64(argv[4], first) ||
+        !to_u64(argv[5], len) || bytes < 4096 || bytes > 65536 || (bytes & (bytes - 1)) || d64 < 1 || d64 > IDS ||
+        !(seconds > 0) || len < bytes || first % bytes || first + len < first)
+        die("BYTES 4096..65536 (power of two), DEPTH 1..63, SECONDS > 0, FIRST a multiple of BYTES, LEN >= BYTES");
+    const unsigned depth = d64;
     const std::vector<std::string> parts = xmem::parts();
+    const std::vector<std::string> nvme = env_list("XMEM_NVME", 1);
+    uint64_t qid = 0;
     if (parts.size() != 1)
         die("set XMEM_PART to one partition or namespace");
-    const std::string sys = "/sys/class/block/" + parts[0];
-    const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;
-    const std::string disk = whole ? sys : sys + "/..";
-    const uint64_t lba = num(disk + "/queue/logical_block_size"), lba0 = whole ? 0 : num(sys + "/start") * 512 / lba;
-    if (first + len > num(sys + "/size") * 512 || bytes % lba)
+    namespace_info ns;
+    try { ns = probe("/sys", parts[0], nvme.empty() ? "" : nvme[0]); } catch (const std::exception& e) { die(e.what()); }
+    const uint64_t lba = ns.lba_bytes, lba0 = ns.lba0;
+    const uint32_t dma_dev = ns.pci;
+    const std::string bdf = ns.bdf;
+    if (first + len > ns.bytes || bytes % lba)
         die("range past the end of the device, or BYTES not a multiple of its LBA size");
-    char pci[PATH_MAX];
-    const std::string bdf = getenv("XMEM_NVME") ? getenv("XMEM_NVME")
-                          : realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "";
-    uint32_t dma_dev;
-    if (!xmem::pci_id(bdf, dma_dev))
-        die("no PCI address for " + disk + "; set XMEM_NVME");
-    const uint16_t qid = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : 0;
-    if (!qid)
-        die("set XMEM_QID to a reserved queue id (above Linux's own)");
-    const uint32_t nsid = num(disk + "/nsid");
+    if (open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
+        die("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
+    if (!getenv("XMEM_QID") || !to_u64(getenv("XMEM_QID"), qid) || !qid || qid > 0xffff)
+        die("set XMEM_QID to a reserved queue id (above Linux's own), at most 65535");
+    const uint32_t nsid = ns.nsid;
     const int xm = open("/dev/xmem", O_RDWR);
     if (xm < 0)
         die("open /dev/xmem");
@@ -66,13 +66,7 @@ int main(int argc, char** argv)
     cuInit(0);
     CUdevice cd; CUcontext ctx;
     cuDeviceGet(&cd, 0); cuDevicePrimaryCtxRetain(&ctx, cd); cuCtxSetCurrent(ctx);  // cuCtxCreate changed its arguments in CUDA 13
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-    int rdma_vmm = 0;  // as host.h: the stock pin refuses VMM memory without the flag (EINVAL); GeForce refuses the flag
-    if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cd) == CUDA_SUCCESS && rdma_vmm)
-        prop.allocFlags.gpuDirectRDMACapable = 1;
+    const CUmemAllocationProp prop = p2p_vram(cd);
     size_t gran;
     cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
     const size_t vlen = (depth * bytes + gran - 1) / gran * gran;
@@ -86,6 +80,8 @@ int main(int argc, char** argv)
     xmem_pin pin{vfd, 0, vlen, (uint64_t) vbus.data(), dma_dev, 0, (uint64_t) vram};
     if (ioctl(xm, XMEM_PIN, &pin))
         die("pin VRAM");
+    if (cuMemsetD8(vram, 0xa5, vlen))  // a read that never lands keeps the pattern
+        die("fill VRAM");
     auto vaddr = [&](uint64_t off) { return vbus[off >> 16] + (off & 0xffff); };
 
     // Host RAM: SQ page, CQ page, one PRP list page per buffer.
@@ -125,7 +121,7 @@ int main(int argc, char** argv)
         die("map doorbells");
     volatile uint32_t* sq_db = (uint32_t*) (db + 2 * qid * stride);
     volatile uint32_t* cq_db = (uint32_t*) (db + (2 * qid + 1) * stride);
-    xmem_queue x{dma_dev, qid, (uint16_t) QD, hbus[0], hbus[1]};
+    xmem_queue x{dma_dev, (uint16_t) qid, (uint16_t) QD, hbus[0], hbus[1]};
     if (ioctl(xm, XMEM_QUEUE, &x))
         die("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
 
