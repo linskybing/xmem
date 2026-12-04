@@ -30,7 +30,7 @@ public:
         caps_.dest = dest::host;
         caps_.uses = parse_uses(take_str(c, "uses", "ssd:emu"));
         lat_ns_ = take_u64(c, "lat_ns", 0);
-        bytes_per_s_ = take_u64(c, "mbps", 0) * 1e6;
+        bytes_per_s_ = static_cast<double>(take_u64(c, "mbps", 0)) * 1e6;
         fail_every_ = take_u64(c, "fail_every", 0);
         if (!caps_.pages || !caps_.page_bytes || !caps_.slots || !caps_.batch)
             throw std::invalid_argument("xmem: emu: pages, page, slots and batch must be > 0");
@@ -83,10 +83,11 @@ private:
             }
             uint8_t *disk = image_.data() + moves_[i].page * page, *slot = slots_.data() + size_t(moves_[i].slot) * page;
             std::memcpy(write ? disk : slot, write ? slot : disk, page);
-            if (bytes_per_s_)  // the round's bytes so far at the configured rate
-                std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::duration_cast<
-                    std::chrono::steady_clock::duration>(std::chrono::duration<double>(
-                        start + lat_ns_ * 1e-9 + (i + 1) * page / bytes_per_s_))));
+            if (bytes_per_s_ != 0) {  // the round's bytes so far at the configured rate
+                const double due = start + static_cast<double>(lat_ns_) * 1e-9 + static_cast<double>((i + 1) * page) / bytes_per_s_;
+                std::this_thread::sleep_until(std::chrono::steady_clock::time_point(
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(due))));
+            }
         }
         done_ = steady_seconds();
     }

@@ -11,7 +11,7 @@ __global__ void sum_k(const float* x, long lo, long hi, float* out) {
     atomicAdd(out, s);
 }
 
-int main() {
+static int run() {
     const long n = 1 << 24;
     float *x, *gpu_sum;
     cudaHostAlloc(&x, n * sizeof(float), cudaHostAllocMapped);  // pinned host RAM: the GPU reads it in place over PCIe
@@ -29,4 +29,14 @@ int main() {
     }
     auto& tuned = static_cast<const xmem::split::finish_order&>(r.tuned());
     std::printf("split_run ok: GPU share %.2f of %ld units\n", double(tuned.at().at(1)) / n, n);
+    return 0;
+}
+
+int main() {
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "split_run: %s\n", e.what());
+        return 1;
+    }
 }

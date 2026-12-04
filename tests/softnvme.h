@@ -26,11 +26,11 @@
 
 #include "xmem/cache.cuh"
 
-struct soft_region { uint64_t bus, len; uint8_t* host; CUdeviceptr dev; };  // host == nullptr: VRAM at dev
+struct soft_region { uint64_t bus = 0, len = 0; uint8_t* host = nullptr; CUdeviceptr dev = 0; };  // host == nullptr: VRAM at dev
 
 class soft_nvme {
 public:
-    struct queue { const uint32_t* sq; CUdeviceptr cq; const volatile uint32_t* sq_db; unsigned head = 0, cq_tail = 0; };
+    struct queue { const uint32_t* sq = nullptr; CUdeviceptr cq = 0; const volatile uint32_t* sq_db = nullptr; unsigned head = 0, cq_tail = 0; };
 
     soft_nvme(std::vector<int> fds, unsigned blk, std::vector<soft_region> regions, std::vector<queue> queues)
         : fds_(std::move(fds)), blk_(blk), regions_(std::move(regions)), queues_(std::move(queues))
@@ -101,12 +101,13 @@ private:
             return DATA_ERROR;
         prp_.assign(1 + more, prp2);
         prp_[0] = prp1;
-        if (more > 1 && !copy(prp2, (uint8_t*) &prp_[1], more * 8, false))
+        if (more > 1 && !copy(prp2, reinterpret_cast<uint8_t*>(&prp_[1]), more * 8, false))
             return DATA_ERROR;
         buf_.resize(len);
         if (op == xmem::NVME_WRITE && !move(prp_, len, first, false))
             return DATA_ERROR;
-        if ((op == xmem::NVME_READ ? pread(fd, buf_.data(), len, lba * blk_) : pwrite(fd, buf_.data(), len, lba * blk_)) != (ssize_t) len)
+        const auto at = static_cast<off_t>(lba * blk_);
+        if ((op == xmem::NVME_READ ? pread(fd, buf_.data(), len, at) : pwrite(fd, buf_.data(), len, at)) != (ssize_t) len)
             return DATA_ERROR;
         if (op == xmem::NVME_READ && !move(prp_, len, first, true))
             return DATA_ERROR;
@@ -121,15 +122,15 @@ private:
             id = wrong;
         const unsigned phase = (q.cq_tail / xmem::QD & 1) ^ 1;
         const uint32_t c[4] = {0, 0, q.head | (qid + 1) << 16, id | phase << 16 | status << 17};
-        cuMemcpyHtoDAsync(q.cq + q.cq_tail++ % xmem::QD * 16, c, sizeof(c), stream_);
+        cuMemcpyHtoDAsync(q.cq + static_cast<CUdeviceptr>(q.cq_tail++ % xmem::QD) * 16, c, sizeof(c), stream_);
     }
 
     void run()
     {
         cuCtxSetCurrent(ctx_);
-        std::mt19937 rng(1);
+        std::mt19937 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, reproducible completion order
         std::vector<std::pair<unsigned, unsigned>> batch;  // id, status
-        struct held { unsigned qid; uint32_t e[16]; std::chrono::steady_clock::time_point due; };
+        struct held { unsigned qid = 0; uint32_t e[16] = {}; std::chrono::steady_clock::time_point due{}; };
         std::vector<held> holding;
         while (!stop_)
             for (size_t qid = 0; qid < queues_.size(); qid++) {
@@ -148,7 +149,7 @@ private:
                 const unsigned tail = *q.sq_db % xmem::QD;
                 std::atomic_thread_fence(std::memory_order_acquire);  // entries are read after the doorbell
                 for (; q.head != tail; q.head = (q.head + 1) % xmem::QD) {
-                    const uint32_t* e = q.sq + q.head * 16;
+                    const uint32_t* e = q.sq + static_cast<size_t>(q.head) * 16;
                     if ((e[0] & 0xff) == xmem::NVME_WRITE && late) {
                         late--;
                         holding.push_back({(unsigned) qid, {}, std::chrono::steady_clock::now() + std::chrono::nanoseconds(late_ns)});
@@ -181,22 +182,24 @@ inline xmem::nvme_queue* soft_queues(unsigned nq, std::vector<int> fds, unsigned
 {
     uint8_t *sq, *db, *cq, *dsq, *ddb;
     xmem::nvme_queue* dq;
-    if (cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) || cudaHostAlloc(&db, nq * 8, cudaHostAllocMapped) ||
-        cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-        cudaHostGetDevicePointer(&dsq, sq, 0) || cudaHostGetDevicePointer(&ddb, db, 0) || cudaMalloc(&dq, nq * sizeof(*dq)))
+    const size_t n = nq;
+    if (cudaHostAlloc(&sq, n * 4096, cudaHostAllocMapped) || cudaHostAlloc(&db, n * 8, cudaHostAllocMapped) ||
+        cudaMalloc(&cq, n * xmem::QD * 16) || cudaMemset(cq, 0, n * xmem::QD * 16) ||
+        cudaHostGetDevicePointer(&dsq, sq, 0) || cudaHostGetDevicePointer(&ddb, db, 0) || cudaMalloc(&dq, n * sizeof(*dq)))
         return nullptr;
-    memset(db, 0, nq * 8);
-    std::vector<xmem::nvme_queue> hq(nq);
+    memset(db, 0, n * 8);
+    std::vector<xmem::nvme_queue> hq(n);
     std::vector<soft_nvme::queue> sqs;
-    for (unsigned i = 0; i < nq; i++) {
+    for (size_t i = 0; i < n; i++) {
         memset(&hq[i], 0, sizeof(hq[i]));
-        hq[i].sq = (uint4*) (dsq + i * 4096);
-        hq[i].cq = (const uint32_t*) (cq + i * xmem::QD * 16);
-        hq[i].sq_db = (uint32_t*) (ddb + i * 8);
-        hq[i].cq_db = (uint32_t*) (ddb + i * 8 + 4);
-        sqs.push_back({(const uint32_t*) (sq + i * 4096), (CUdeviceptr) (cq + i * xmem::QD * 16), (const uint32_t*) (db + i * 8)});
+        hq[i].sq = reinterpret_cast<uint4*>(dsq + i * 4096);
+        hq[i].cq = reinterpret_cast<const uint32_t*>(cq + i * xmem::QD * 16);
+        hq[i].sq_db = reinterpret_cast<uint32_t*>(ddb + i * 8);
+        hq[i].cq_db = reinterpret_cast<uint32_t*>(ddb + i * 8 + 4);
+        sqs.push_back({reinterpret_cast<const uint32_t*>(sq + i * 4096), reinterpret_cast<CUdeviceptr>(cq + i * xmem::QD * 16),
+                       reinterpret_cast<const uint32_t*>(db + i * 8)});
     }
-    if (cudaMemcpy(dq, hq.data(), nq * sizeof(*dq), cudaMemcpyHostToDevice))
+    if (cudaMemcpy(dq, hq.data(), n * sizeof(*dq), cudaMemcpyHostToDevice))
         return nullptr;
     ctrl = std::make_unique<soft_nvme>(std::move(fds), blk, std::move(regions), std::move(sqs));
     return dq;
@@ -232,9 +235,9 @@ public:
             xmem::set_slots(c_, piece, lists_.data(), lists_bus.data()))
             throw std::runtime_error("soft_device: CUDA allocation failed");
         c_.q = soft_queues(c_.nd * c_.nq, std::move(fds), blk,
-                           {{BUS1, n1 * page, nullptr, (CUdeviceptr) c_.l1},
+                           {{BUS1, n1 * page, nullptr, reinterpret_cast<CUdeviceptr>(c_.l1)},
                             {BUS2, n2 * page, l2, 0},
-                            {BUS3, lists_.size() * 8, (uint8_t*) lists_.data(), 0}}, ctrl_);
+                            {BUS3, lists_.size() * 8, reinterpret_cast<uint8_t*>(lists_.data()), 0}}, ctrl_);
         if (!c_.q || cudaHostGetDevicePointer(&c_.l2, l2, 0) || xmem::alloc_state(c_, pages))
             throw std::runtime_error("soft_device: queues or cache state failed");
     }

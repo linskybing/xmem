@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -41,10 +42,10 @@ public:
         c_.shift = page_shift();
         page_ = page_bytes(c_);
         const bool part = !env_list("XMEM_PART").empty();
-        const char* emu = getenv("XMEM_EMU");
-        if (part && emu && atoi(emu))
+        const bool emu = env_u64("XMEM_EMU", 0) != 0;
+        if (part && emu)
             fail("set XMEM_PART (a real SSD) or XMEM_EMU=1 (an emulated one), not both");
-        kind_ = part ? REAL : emu && atoi(emu) ? EMU : NONE;
+        kind_ = part ? REAL : emu ? EMU : NONE;
         l2_ = s.l2 == AUTO ? auto_l2() : s.l2;
         fit_ = l2_ >= pages;
         if (kind_ == NONE && !fit_)
@@ -90,7 +91,7 @@ public:
         put_first_ = first, put_n_ = n, put_slot_ = slot_page_.size();
         if (kind_ == REAL && !fit_ && stage_n_ < n) {  // staging, then the SSD's copy: sized by the largest put
             cudaFreeHost(stage_);
-            if (cudaHostAlloc(&stage_, 2 * n * page_, cudaHostAllocMapped))
+            if (cudaHostAlloc(&stage_, 2 * static_cast<size_t>(n) * page_, cudaHostAllocMapped))
                 fail("staging: cudaHostAlloc");
             ck(cudaHostGetDevicePointer(&stage_dev_, stage_, 0), "staging device pointer");
             stage_n_ = n;
@@ -222,8 +223,11 @@ private:
         FILE* f = fopen("/proc/meminfo", "r");
         char line[256];
         while (f && fgets(line, sizeof line, f))
-            if (sscanf(line, "MemAvailable: %llu kB", (unsigned long long*) &avail) == 1)
+            if (strncmp(line, "MemAvailable:", 13) == 0) {
+                if (!(std::istringstream(line + 13) >> avail))  // kB
+                    avail = 0;
                 break;
+            }
         if (f)
             fclose(f);
         avail *= 1024;
@@ -267,7 +271,7 @@ private:
         for (uint64_t p = first, run; p < first + n; p += run, buf += run * page_) {
             run = nd == 1 ? first + n - p : 1;
             for (size_t done = 0; done < run * page_;) {
-                const off_t off = p / nd * page_ + done;
+                const auto off = static_cast<off_t>(p / nd * page_ + done);
                 const ssize_t r = write ? pwrite(fds_[p % nd], buf + done, run * page_ - done, off)
                                         : pread(fds_[p % nd], buf + done, run * page_ - done, off);
                 if (r < 0 && errno == EINTR)

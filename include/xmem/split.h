@@ -25,9 +25,7 @@ public:
     virtual void observe(const step& s) = 0;
 };
 
-inline long grains(double units, long total, long grain) {
-    return std::clamp(static_cast<long>(units), 0L, total) / grain * grain;
-}
+inline long grains(long units, long total, long grain) { return std::clamp(units, 0L, total) / grain * grain; }
 
 inline std::vector<long> two(long first, long total) { return {first, total - first}; }
 
@@ -58,8 +56,9 @@ public:
             std::vector<int> near = order_;
             std::stable_sort(near.begin(), near.end(), [&](int a, int b) { return std::abs(a - key) < std::abs(b - key); });
             int a = near[0], b = near.size() > 1 ? near[1] : near[0];
-            double guess = a == b ? at_[a] : at_[a] + double(at_[b] - at_[a]) * (key - a) / (b - a);
-            at_[key] = grains(guess, total, grain_);
+            const double base = static_cast<double>(at_[a]), span = static_cast<double>(at_[b] - at_[a]);
+            const double guess = a == b ? base : base + span * (key - a) / (b - a);
+            at_[key] = grains(static_cast<long>(guess), total, grain_);
             moves_[key] = {std::max(grain_, grains(total / 32, total, grain_)), -1};
             order_.push_back(key);
         }
