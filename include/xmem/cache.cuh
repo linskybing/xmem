@@ -518,7 +518,8 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             unsigned s = 0;
             if (use != OVERWRITE) {
                 s = io(c, NVME_READ, p, i);
-                count(c, SSD_READS);
+                if (s != NOT_SENT)
+                    count(c, SSD_READS);
             }
             filled(c, p, i, s, refs);
         }
@@ -693,6 +694,7 @@ private:
 // is free. The reads hold no command id or queue entry past their completion (whoever reaps it frees them), so any
 // number may be outstanding. Until finish() the pages' slots stay claimed and a warp that needs one of the pages waits
 // for this one, so between start() and finish() the warp must not use the cache, except pages its cursor holds.
+// start() itself may wait: making room can move a page to L2 or write a dirty one back first.
 class ahead {
 public:
     __device__ explicit ahead(const cache& c) : c_(c) {}
@@ -726,7 +728,8 @@ public:
         const unsigned mask = __activemask();
         if (page_ != NONE) {
             const unsigned s = taken(c_, sent_, &c_.l1_ahead[slot_]);
-            count(c_, SSD_READS);
+            if (s != NOT_SENT)
+                count(c_, SSD_READS);
             filled(c_, page_, slot_, s, 0);
             page_ = NONE;
         }
