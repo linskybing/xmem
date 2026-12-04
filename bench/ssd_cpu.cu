@@ -91,6 +91,8 @@ int main(int argc, char** argv)
     // Host RAM: SQ page, CQ page, one PRP list page per buffer.
     const size_t hpages = 2 + depth, hlen = hpages * 4096;
     uint8_t* host = (uint8_t*) aligned_alloc(4096, hlen);
+    if (!host)
+        die("host RAM");
     memset(host, 0, hlen);
     std::vector<uint64_t> hbus(hpages);
     xmem_host hp{(uint64_t) host, hlen, (uint64_t) hbus.data(), dma_dev, 0};
@@ -188,7 +190,7 @@ int main(int argc, char** argv)
     void* al = aligned_alloc(4096, bytes);
     for (unsigned b = 0; b < std::min(depth, 8u); b++) {
         cuMemcpyDtoH(a.data(), vram + (uint64_t) b * bytes, bytes);
-        check += dfd < 0 || pread(dfd, al, bytes, at[b]) != (ssize_t) bytes || memcmp(al, a.data(), bytes) != 0;
+        check += dfd < 0 || !al || pread(dfd, al, bytes, at[b]) != (ssize_t) bytes || memcmp(al, a.data(), bytes) != 0;
     }
     printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, reads / t,
            reads * bytes / t / 1e9, errors, check);
