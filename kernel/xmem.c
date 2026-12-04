@@ -290,18 +290,20 @@ static long xmem_queue(struct file_state *s, struct xmem_queue __user *arg)
 	q->pdev = peer_of(x.pci);
 	q->qid = x.qid;
 	q->depth = x.depth;
-	mutex_lock(&s->lock);
+	mutex_lock(&s->lock);  // held until the queue is on the list: XMEM_ADOPT cannot move its pins away meanwhile
 	ok = q->pdev && pinned(s, x.sq, (u64)x.depth * 64, q->pdev) && pinned(s, x.cq, (u64)x.depth * 16, q->pdev);
-	mutex_unlock(&s->lock);
 	rc = !q->pdev ? -ENODEV : !ok ? -EINVAL : q->pdev->class != PCI_CLASS_STORAGE_EXPRESS ? -ENODEV
 	     : nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
+	if (!rc) {
+		q->r.release = queue_release;
+		list_add(&q->r.link, &s->res);
+	}
+	mutex_unlock(&s->lock);
 	if (rc) {
 		pci_dev_put(q->pdev);
 		kfree(q);
-		return rc;
 	}
-	track(s, &q->r, queue_release);
-	return 0;
+	return rc;
 }
 
 static long xmem_rw(struct file_state *s, struct xmem_rw __user *arg)
