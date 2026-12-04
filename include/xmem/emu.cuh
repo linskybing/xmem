@@ -110,7 +110,7 @@ struct emu_device {
     void start(uint64_t lat_ns, uint64_t iops, uint64_t bytes_per_s = 0)
     {
         running_ = true;
-        cudaMemset(stop, 0, 4), cudaMemset(clock, 0, 8);
+        cudaMemsetAsync(stop, 0, 4, stream), cudaMemsetAsync(clock, 0, 8, stream);  // ordered before the controller's first read
         emu_nvme<<<c.nq, 32, 0, stream>>>(eq, disk, xmem::page_bytes(c), lat_ns, iops ? 1000000000ull / iops : 0,
                                           bytes_per_s ? 1000000000000ull / bytes_per_s : 0, clock, stop);
     }

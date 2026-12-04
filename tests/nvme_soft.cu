@@ -61,10 +61,15 @@ __global__ void submits(xmem::nvme_queue* q, unsigned n, unsigned long long* pos
                                    0);
 }
 
-// Threads t < n take the command submits left at pos[t] and check its block.
-__global__ void takes(xmem::nvme_queue* q, unsigned n, const unsigned long long* pos, const uint64_t* buf, unsigned long long* err)
+// Threads t < n take the command submits left at pos[t] and check its block. First, before anything is reaped, the entry
+// of the last command (position last) must hold its new phase: the stream wait (nvme_wait) let this kernel start.
+__global__ void takes(xmem::nvme_queue* q, unsigned n, unsigned long long last, const unsigned long long* pos, const uint64_t* buf,
+                      unsigned long long* err)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t == 0 && (q->cq[last % xmem::QD * 4 + 3] >> 16 & 1) != !(last / xmem::QD & 1))
+        atomicAdd(err, 1ull);
+    __syncthreads();
     if (t >= n)
         return;
     const uint64_t* b = buf + (size_t) t * 2 * WORDS;
@@ -140,15 +145,19 @@ int main(int argc, char** argv)
     printf("%u threads, %u queues: %llu commands, %llu wrong, %.0f ms (soft controller)\n", threads, nq, cmds, h_err, ms);
     CK(cmds == (unsigned long long) threads * (reqs + 2));
 
+    // three rounds of 32: the last command of the first and the third lie 64 apart, on passes of the ring of opposite
+    // phase, so both kinds of stream wait (AND for a new phase of 1, NOR for 0) are checked before anything is reaped
     const unsigned n = std::min(threads, 32u);  // fewer than a queue's ids: all in flight at once
-    unsigned long long *pos, h_split = 0;
+    unsigned long long *pos, h_split = 0, done = hq[0].ticket;  // queue 0 completed its ticket so far
     CK(cudaMalloc(&pos, n * sizeof(*pos)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess);
-    submits<<<1, 32, 0, s>>>(dq, n, pos);
-    CK(xmem::nvme_wait(s, (CUdeviceptr) hq[0].cq, hq[0].ticket, n) == CUDA_SUCCESS);  // queue 0 completed its ticket so far
-    takes<<<1, 32, 0, s>>>(dq, n, pos, buf, err);
-    CK(cudaStreamSynchronize(s) == cudaSuccess);
+    for (int round = 0; round < 3; round++, done += n) {
+        submits<<<1, 32, 0, s>>>(dq, n, pos);
+        CK(xmem::nvme_wait(s, (CUdeviceptr) hq[0].cq, done, n) == CUDA_SUCCESS);
+        takes<<<1, 32, 0, s>>>(dq, n, done + n - 1, pos, buf, err);
+        CK(cudaStreamSynchronize(s) == cudaSuccess);
+    }
     CK(cudaMemcpy(&h_split, err, sizeof(h_split), cudaMemcpyDeviceToHost) == cudaSuccess);
-    printf("submit, stream wait, take: %u commands, %llu wrong\n", n, h_split);
+    printf("submit, stream wait, take, 3 rounds (both phases): %u commands each, %llu wrong\n", n, h_split);
 
     unsigned* result;  // per sender, then how many have sent
     unsigned long long h_behind = 0;

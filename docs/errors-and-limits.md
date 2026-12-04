@@ -6,7 +6,9 @@
 - A read that fails after two retries leaves its page bad: served until it leaves L1, then dropped.
 - A write that fails leaves its page dirty, and `xmem::flush` tries it again.
 - A command with no completion within `XMEM_TIMEOUT_NS`, or a completion for an unknown command, marks its queue dead:
-  later commands on it fail at once, slots the SSD may still access are never reused, and the controller needs a reset.
+  new commands on it fail at once, slots the SSD may still access are never reused, and the controller needs a reset.
+  Commands already sent still wait for their completions, each up to `XMEM_TIMEOUT_NS`; after a completion for an
+  unknown command the reaper stops at that entry, so those behind it return `TIMEOUT` only after that wait.
 - After an error, eviction may drop dirty pages unwritten, and a warp that finds no free slot for `XMEM_TIMEOUT_NS`
   gives up: its access changes nothing and `cursor::page` returns `nullptr`.
 - An index past the array changes nothing and reports `OUT_OF_RANGE`.
