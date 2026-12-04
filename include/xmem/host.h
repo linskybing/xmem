@@ -50,7 +50,6 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; };  // another /dev/xmem file's VRAM pins move to this one
 
 // VMM properties for VRAM an SSD reads into by P2P: exportable as a POSIX fd (the pin takes it), and RDMA-capable where
 // the device supports it (stock nvidia_p2p_get_pages_persistent requires the flag; GeForce refuses it).
@@ -69,7 +68,6 @@ inline CUmemAllocationProp p2p_vram(CUdevice d)
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
 #define XMEM_HOST _IOW('x', 3, xmem::xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem::xmem_queue)
-#define XMEM_ADOPT _IOW('x', 5, xmem::xmem_adopt)
 
 class device {
 public:

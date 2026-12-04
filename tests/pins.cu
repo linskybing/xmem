@@ -2,8 +2,7 @@
 // to them (standing in for an NVMe DMA) must appear in CUDA's view and CUDA's writes must be
 // readable there. Host pages pinned the same way report their physical addresses. Refused:
 // fds that are not exported VRAM, ranges past the allocation, queue rings outside pinned memory,
-// queues on a device that is not an NVMe controller. Adopting moves one file's pins to another (addresses from the
-// kernel); refused: a file that is not /dev/xmem, the wrong size or device. Run as root. Usage: pins [MiB]
+// queues on a device that is not an NVMe controller. Run as root. Usage: pins [MiB]
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <dirent.h>
@@ -12,7 +11,6 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,12 +20,10 @@ struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci,
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
 #define XMEM_RW _IOWR('x', 2, xmem_rw)
 #define XMEM_HOST _IOW('x', 3, xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem_queue)
-#define XMEM_ADOPT _IOW('x', 5, xmem_adopt)
 #define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 static const uint64_t PAGE = 64 << 10, WORDS = PAGE / 8;  // one probed word per 64 KiB P2P page
@@ -163,33 +159,7 @@ int main(int argc, char** argv)
     printf("mapped for %s: %s (%s), %zu of %zu checks wrong; absent device refused: %s\n", id, mapped ? "yes" : "NO",
            iommu ? "IOMMU: IOVAs, not checked by MMIO" : "no IOMMU", mwrong, iommu ? 0 : parts + 4,
            absent_refused ? "yes" : "NO");
-    // 6. adopt: a pin made in file a moves to file b with its addresses; refused for a non-xmem fd, another size or
-    //    device; after a closes, the pin works through b (an MMIO write through it reaches CUDA)
-    const int a = open("/dev/xmem", O_RDWR), b = open("/dev/xmem", O_RDWR);
-    std::vector<uint64_t> apa(parts + 16), bpa(parts + 16);
-    xmem_pin apin{fd, 0, part, (uint64_t) apa.data(), 0, 0, (uint64_t) va};
-    CK(a >= 0 && b >= 0 && ioctl(a, XMEM_PIN, &apin) == 0);
-    xmem_adopt null_fd{open("/dev/null", O_RDONLY), 0, part, (uint64_t) bpa.data()}, longer{a, 0, part + PAGE, (uint64_t) bpa.data()},
-        other_dev{a, gpu, part, (uint64_t) bpa.data()}, self{b, 0, part, (uint64_t) bpa.data()}, good{a, 0, part, (uint64_t) bpa.data()};
-    const bool adopt_refused = ioctl(b, XMEM_ADOPT, &null_fd) != 0 && errno == EINVAL && ioctl(b, XMEM_ADOPT, &longer) != 0 &&
-                               errno == EINVAL && ioctl(b, XMEM_ADOPT, &other_dev) != 0 && ioctl(b, XMEM_ADOPT, &self) != 0;
-    const bool adopted = ioctl(b, XMEM_ADOPT, &good) == 0 && std::equal(apa.begin(), apa.begin() + parts, bpa.begin()) &&
-                         ioctl(b, XMEM_ADOPT, &good) != 0;  // nothing left in a
-    close(a);
-    size_t awrong = !adopted;
-    for (size_t i = 0; adopted && i < parts; i++) {
-        xmem_rw w{bpa[i] + 8 * ((i + 5) % WORDS), 0xADD0000000000000ULL | i, 1};
-        awrong += ioctl(b, XMEM_RW, &w) != 0;
-    }
-    if (adopted) {
-        CK(cuMemcpyDtoH(back.data(), va, part) == CUDA_SUCCESS);
-        for (size_t i = 0; i < parts; i++)
-            awrong += back[i * WORDS + (i + 5) % WORDS] != (0xADD0000000000000ULL | i);
-    }
-    close(b);
-    printf("adopt: refused for a non-xmem fd, another size, device or itself: %s; moved with its addresses, %zu of %zu "
-           "writes through it wrong after the first file closed\n", adopt_refused ? "yes" : "NO", awrong, parts);
-    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused && adopt_refused && !awrong;
+    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused;
     printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
 }

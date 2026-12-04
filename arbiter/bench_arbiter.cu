@@ -86,21 +86,26 @@ static int run(int argc, char** argv)
     const unsigned nq = cli::env_in("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = cli::env_in("ARB_QDEPTH", 63, 1, xmem::IDS);
     const std::vector<unsigned> cores = cli::cpus("ARB_CORES", 2);  // the arbiter's, then at least one for the tenants
 
-    // VRAM extents: one per tenant, pinned for this controller under the issuer's own /dev/xmem file
+    // VRAM extents: one per tenant, pinned through xmem.ko for this controller
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) die("CUDA context");
+    const int pin_fd = open("/dev/xmem", O_RDWR);
+    if (pin_fd < 0) die("open /dev/xmem");
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
-    CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
     const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     for (uint32_t t = 0; t < sp.size(); t++) {
         CUmemGenericAllocationHandle h; CUdeviceptr va; int vfd;
         if (cuMemCreate(&h, EXTENT, &prop, 0) || cuMemAddressReserve(&va, EXTENT, 0, 0, 0) || cuMemMap(va, EXTENT, 0, h, 0)) die("VRAM");
         CUmemAccessDesc a{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         if (cuMemSetAccess(va, EXTENT, &a, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) die("VRAM access");
-        ex.add({t, EXTENT, is.pin(vfd, va, EXTENT)});
+        std::vector<uint64_t> vb(EXTENT / GPU_PAGE);
+        xmem::xmem_pin p{vfd, 0, EXTENT, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
+        if (ioctl(pin_fd, XMEM_PIN, &p)) die("pin VRAM");
         close(vfd);
+        ex.add({t, EXTENT, vb});
         ex.drive(t, {ns.lba0, ns.bytes / ns.lba_bytes});  // the whole of ARB_PART; each tenant's range is kept by its generator below
     }
+    CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
     cfg.depth = std::min(cfg.depth, nq * qd);
     std::vector<double> w;
     for (const Spec& x : sp) w.push_back(x.w);

@@ -1,7 +1,6 @@
 // Cross-process hand-over between tenant processes and the arbiter server: a unix socket carries a tenant's hello (id,
-// extent bytes), its VRAM export fd and the /dev/xmem fd holding its pin of that memory (SCM_RIGHTS); the server moves
-// the pin into its own file (XMEM_ADOPT, which also gives the bus addresses) and answers with the name of the tenant's
-// shared-memory ring.
+// extent bytes), its VRAM export fd and the /dev/xmem fd holding its pin of that memory (SCM_RIGHTS), then the pin's bus
+// addresses; the server answers with the name of the tenant's shared-memory ring.
 #pragma once
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -22,8 +21,8 @@ namespace xmem::arbiter {
 constexpr unsigned XRING = 4096;
 using XRings = TenantRings<XRING>;
 
-// Hello comes with two fds: the VRAM export (the server maps it, so the memory outlives the tenant) and the tenant's
-// /dev/xmem file holding the pin (the server adopts the pin, so it outlives the tenant too).
+// Hello comes with two fds (the VRAM export, the tenant's /dev/xmem file holding the pin), then bytes / 64 KiB bus
+// addresses. The server holds the xmem fd, so the pin outlives the tenant.
 struct Hello { uint32_t tenant; uint64_t bytes; };
 struct Reply { int32_t ok; uint32_t lba; char shm[64]; };  // ok: extent id + 1, or 0 refused; lba: the drive's LBA bytes
 

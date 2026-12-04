@@ -1,8 +1,8 @@
 // CPU-issued P2P issuer: one host thread drives `nq` NVMe queue pairs on reserved queue ids of one drive bound to
 // xmem_nvme. SQ and CQ live in pinned host RAM; the data moves SSD <-> VRAM by P2P, into the tenants' extents (extent.h);
 // per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
-// (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
-// adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
+// (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). Closing the issuer closes its /dev/xmem file, which deletes the queues before
+// its host pages are unpinned; the extents' VRAM is pinned under the callers' files (see README, Pins and addresses).
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -28,7 +28,7 @@ public:
     // (Linux's I/O queue count + 1); nq queues of `depth` (<= IDS) commands each; nsid of the namespace.
     CpuP2P(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth, uint32_t nsid,
            uint32_t lba_bytes, const Extents& ex)
-        : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
+        : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth)
     {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
@@ -88,26 +88,6 @@ public:
     }
     CpuP2P(const CpuP2P&) = delete;
     CpuP2P& operator=(const CpuP2P&) = delete;
-
-    // Bus addresses (per 64 KiB) of len bytes of VRAM, pinned for the drive under the issuer's file: pin, memory this
-    // process exported as vfd (mapped at va); adopt, the pins of another /dev/xmem file (a tenant's), which move here.
-    // Either way the addresses come from the kernel, never from a tenant.
-    std::vector<uint64_t> pin(int vfd, uint64_t va, uint64_t len) const
-    {
-        std::vector<uint64_t> bus(len / GPU_PAGE);
-        xmem_pin p{vfd, 0, len, (uint64_t) bus.data(), dma_, 0, va};
-        if (len % GPU_PAGE || ioctl(xm_, XMEM_PIN, &p))
-            throw std::runtime_error("cpu issuer: pin VRAM: " + std::string(strerror(errno)));
-        return bus;
-    }
-    std::vector<uint64_t> adopt(int xfd, uint64_t len) const
-    {
-        std::vector<uint64_t> bus(len / GPU_PAGE);
-        xmem_adopt a{xfd, dma_, len, (uint64_t) bus.data()};
-        if (len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
-            throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
-        return bus;
-    }
 
     bool submit(const Cmd& c, double now_ns) override
     {
@@ -192,7 +172,6 @@ private:
     const Extents& ex_;
     uint32_t nsid_, lba_bytes_;
     unsigned depth_, next_ = 0, errors_ = 0;
-    uint32_t dma_;
     int xm_ = -1;
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
