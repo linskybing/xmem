@@ -46,6 +46,14 @@ int main()
     setenv("XMEM_QUEUES", "0x4", 1);
     assert(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
+    // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)
+    setenv("XMEM_PART", "p1,p2", 1), setenv("XMEM_QUEUES", "0", 1);
+    const xmem::drive_options o = xmem::drive_options::from_env();
+    assert(o.parts.size() == 2 && o.queues == 0u && !o.page && o.nvme.empty());
+    assert(throws<std::runtime_error>([&] { xmem::checked_queues(o.queues, 2); }, "XMEM_QUEUES"));  // 0 set is refused
+    assert(xmem::checked_queues(std::nullopt, 2) == 8);
+    assert(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
+    unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
 
     auto p = xmem::parse_paths("emu:page=8192,slots=16;;other");
     assert(p.size() == 2 && p[0].first == "emu" && p[0].second.at("page") == "8192" && p[0].second.size() == 2);

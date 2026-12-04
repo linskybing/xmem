@@ -814,15 +814,17 @@ inline void log_write_ordering()
                                                        : "none: peer writes may be seen out of order");
 }
 
-// Page size from XMEM_PAGE (bytes; a power of two from 512 B to 64 KiB, default 4 KiB; not below the drive's block),
-// as a shift.
-inline uint32_t page_shift()
+// Page bytes (a power of two from 512 B to 64 KiB, unset: 4 KiB; not below the drive's block) as a shift.
+inline uint32_t page_shift_of(std::optional<uint64_t> bytes)
 {
-    const uint64_t b = env_u64("XMEM_PAGE", MPS);
+    const uint64_t b = bytes.value_or(MPS);
     if (b < 512 || b > PRP_LIST / 8 * MPS || (b & (b - 1)))
         throw std::runtime_error("xmem: XMEM_PAGE must be a power of two from 512 to 65536");
     return __builtin_ctzl(b);
 }
+
+// Page size from XMEM_PAGE, as a shift.
+inline uint32_t page_shift() { return page_shift_of(env_opt("XMEM_PAGE")); }
 
 // 4 KiB pieces of memory that n slots take (pages under 4 KiB share them).
 inline size_t pieces(const cache& c, size_t n)

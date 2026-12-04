@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,24 +47,50 @@ inline std::vector<std::string> env_list(const char* name, size_t most = SIZE_MA
     return v;
 }
 
-// The partitions XMEM_PART names: 1 to DRIVES, none empty.
-inline std::vector<std::string> parts()
+// Partitions that hold the array: 1 to DRIVES, none empty.
+inline std::vector<std::string> checked_parts(std::vector<std::string> v)
 {
-    const std::vector<std::string> v = env_list("XMEM_PART");
     if (v.empty() || v.size() > DRIVES || std::count(v.begin(), v.end(), ""))
         throw std::runtime_error("xmem: set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3, or to at most " +
                                  std::to_string(DRIVES) + " partitions on different SSDs, comma-separated, to stripe it");
     return v;
 }
 
-// GPU queues on each of nd SSDs, from XMEM_QUEUES: 1 to QUEUES / nd; default 8, or QUEUES / nd if that is fewer.
-inline uint32_t queues_per_drive(size_t nd)
+// The partitions XMEM_PART names.
+inline std::vector<std::string> parts() { return checked_parts(env_list("XMEM_PART")); }
+
+// GPU queues on each of nd SSDs: 1 to QUEUES / nd; unset: 8, or QUEUES / nd if that is fewer.
+inline uint32_t checked_queues(std::optional<uint64_t> n, size_t nd)
 {
-    const uint64_t most = QUEUES / nd, n = env_u64("XMEM_QUEUES", std::min<uint64_t>(8, most));
-    if (!n || n > most)  // none: the device side would divide by zero choosing a queue
+    const uint64_t most = QUEUES / nd;
+    if (!n)
+        return std::min<uint64_t>(8, most);
+    if (!*n || *n > most)  // none: the device side would divide by zero choosing a queue
         throw std::runtime_error("xmem: XMEM_QUEUES must be 1 to " + std::to_string(most) + " with " + std::to_string(nd) +
                                  " SSDs (" + std::to_string(QUEUES) + " queues over all)");
-    return n;
+    return *n;
 }
+
+// Environment variable name as a number; none when unset.
+inline std::optional<uint64_t> env_opt(const char* name)
+{
+    return getenv(name) ? std::optional<uint64_t>(env_u64(name, 0)) : std::nullopt;
+}
+
+// GPU queues on each of nd SSDs, from XMEM_QUEUES.
+inline uint32_t queues_per_drive(size_t nd) { return checked_queues(env_opt("XMEM_QUEUES"), nd); }
+
+// What xmem::device takes from the environment, for callers that name their drives themselves instead of setting
+// variables: parts as XMEM_PART; nvme and qid as XMEM_NVME / XMEM_QID (an empty or missing item: from sysfs); queues
+// per drive as XMEM_QUEUES and page bytes as XMEM_PAGE (unset: the defaults). The device checks every field.
+struct drive_options {
+    std::vector<std::string> parts, nvme, qid;
+    std::optional<uint64_t> queues, page;
+    static drive_options from_env()
+    {
+        return {env_list("XMEM_PART"), env_list("XMEM_NVME"), env_list("XMEM_QID"), env_opt("XMEM_QUEUES"),
+                env_opt("XMEM_PAGE")};
+    }
+};
 
 }  // namespace xmem
