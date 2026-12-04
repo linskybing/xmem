@@ -240,13 +240,13 @@ private:
         size_t free = 0, total = 0;
         ck(cudaMemGetInfo(&free, &total), "free VRAM");
         const size_t nd = kind_ == REAL ? parts().size() : 1;
-        const auto fits = [&](uint64_t n1) { return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_, nd) <= free; };
+        const auto room = [&](uint64_t n1) { return VRAM_RESERVE + n1 * page_ + state_bytes(pages_, n1, l2_, nd) <= free; };
         uint64_t lo = std::min<uint64_t>(64, pages_), hi = pages_;  // the most L1 slots that fit, beside their state
-        if (!fits(lo))
+        if (!room(lo))
             fail("not enough free VRAM for L1");
         while (lo < hi) {
             const uint64_t mid = lo + (hi - lo + 1) / 2;
-            fits(mid) ? lo = mid : hi = mid - 1;
+            room(mid) ? lo = mid : hi = mid - 1;
         }
         return lo;
     }
