@@ -146,14 +146,18 @@ int main(int argc, char** argv)
     CK(cmds == (unsigned long long) threads * (reqs + 2));
 
     // three rounds of 32: the last command of the first and the third lie 64 apart, on passes of the ring of opposite
-    // phase, so both kinds of stream wait (AND for a new phase of 1, NOR for 0) are checked before anything is reaped
-    const unsigned n = std::min(threads, 32u);  // fewer than a queue's ids: all in flight at once
+    // phase, so both kinds of stream wait (AND for a new phase of 1, NOR for 0) are checked before anything is reaped.
+    // The controller holds the completions until 50 ms after the launches, so a wait that does not wait fails every time.
+    const unsigned n = 32;  // fewer than a queue's ids: all in flight at once
     unsigned long long *pos, h_split = 0, done = hq[0].ticket;  // queue 0 completed its ticket so far
     CK(cudaMalloc(&pos, n * sizeof(*pos)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess);
     for (int round = 0; round < 3; round++, done += n) {
+        ctrl->stalled = true;
         submits<<<1, 32, 0, s>>>(dq, n, pos);
         CK(xmem::nvme_wait(s, (CUdeviceptr) hq[0].cq, done, n) == CUDA_SUCCESS);
         takes<<<1, 32, 0, s>>>(dq, n, done + n - 1, pos, buf, err);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ctrl->stalled = false;
         CK(cudaStreamSynchronize(s) == cudaSuccess);
     }
     CK(cudaMemcpy(&h_split, err, sizeof(h_split), cudaMemcpyDeviceToHost) == cudaSuccess);

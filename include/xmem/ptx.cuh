@@ -34,6 +34,14 @@ __device__ inline uint64_t now()
     return t;
 }
 
+// atomicCAS that acquires at GPU scope (taking a lock: what the previous holder wrote before releasing it is seen).
+__device__ inline int cas_acquire(int* p, int cmp, int val)
+{
+    int w;
+    asm volatile("atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;" : "=r"(w) : "l"(p), "r"(cmp), "r"(val) : "memory");
+    return w;
+}
+
 // atomicAdd that acquires at GPU scope: later loads, plain ones too, see what was written before the matching release.
 __device__ inline unsigned long long add_acquire(unsigned long long* p, unsigned long long v)
 {

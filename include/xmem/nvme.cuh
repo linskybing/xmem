@@ -43,7 +43,6 @@ template <class T> __device__ inline T vload(const T& x) { return *(const volati
 // even with a controller that ignores the doorbell); caller holds cq_lock.
 __device__ inline void nvme_reap(nvme_queue& q)
 {
-    __threadfence();  // after the lock: cq_head and the entries are read after the previous holder's writes
     unsigned h = vload(q.cq_head), n = 0;
     for (; n < QD - 1; h++, n++) {
         const uint32_t dw3 = q.cq[h % QD * 4 + 3];
@@ -74,10 +73,11 @@ __device__ inline void nvme_reap(nvme_queue& q)
     __threadfence();
 }
 
-// Takes the new completions unless another thread is doing so; false then.
+// Takes the new completions unless another thread is doing so; false then. The lock is taken with acquire: cq_head
+// and the entries are read after the previous holder's writes.
 __device__ inline bool nvme_try_reap(nvme_queue& q)
 {
-    if (vload(q.cq_lock) || atomicCAS(&q.cq_lock, 0, 1))  // test, then test-and-set
+    if (vload(q.cq_lock) || cas_acquire(&q.cq_lock, 0, 1))  // test, then test-and-set
         return false;
     nvme_reap(q);
     atomicExch(&q.cq_lock, 0);
@@ -122,12 +122,12 @@ __device__ inline unsigned long long nvme_claim(nvme_queue& q)
     const unsigned long long pos = atomicAdd(&q.ticket, 1ull);
     const unsigned id = pos % IDS, gen = pos / IDS;
     const uint64_t t0 = now();
-    while (vload(q.free[id]) != gen) {
-        nvme_try_reap(q);
+    while (vload(q.free[id]) != gen) {  // checked again after every reap, before the deadline
         if (now() - t0 > TIMEOUT_NS || vload(q.dead)) {
             timed_out(q);  // its ring entry is never written: nothing after it is published
             return NO_POS;
         }
+        nvme_try_reap(q);
     }
     return pos;
 }
@@ -154,7 +154,10 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell
+    // The publisher's system fence is cumulative: it covers this entry before the doorbell for PTX observers. Whether the
+    // SSD's fetch obeys it is a hardware question (accepted: nvme_soft and the real-SSD runs never saw a stale entry; a
+    // system fence here would cost every command).
+    __threadfence();
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;
