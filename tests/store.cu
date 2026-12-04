@@ -1,10 +1,11 @@
 // xmem::store end to end on the SSD the environment names (none, XMEM_EMU=1 or XMEM_PART): pages written before the
 // cache through put/commit (a kernel fills each put) are read back through the cache, every word checked on the GPU;
-// with every page in L2 there must be no SSD read or write.
+// with every page in L2 there must be no SSD read or write; once the store is gone, its VRAM is free again.
 // Usage: store PAGES [L2_PAGES|auto] [PUT_PAGES=4096]   (page size: XMEM_PAGE)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #include "xmem/store.h"
 
@@ -34,7 +35,10 @@ int main(int argc, char** argv)
     if (argc > 2 && strcmp(argv[2], "auto"))
         s.l2 = atoll(argv[2]);
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
-    xmem::store st(pages, s);
+    size_t free0, free1, total;
+    CK(cudaMemGetInfo(&free0, &total) == cudaSuccess);
+    auto keep = std::make_unique<xmem::store>(pages, s);
+    xmem::store& st = *keep;
     const uint64_t words = (uint64_t) 1 << xmem::page_shift() >> 3;
     cudaStream_t q;
     CK(cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking) == cudaSuccess);
@@ -53,10 +57,15 @@ int main(int argc, char** argv)
     unsigned long long n[4];
     st.counters(n);
     st.stop();
-    const bool ok = !*wrong && (!st.fits() || (!n[2] && !n[3]));
+    const bool right = !*wrong && (!st.fits() || (!n[2] && !n[3]));
     printf("store %llu pages, L1 %llu, L2 %llu%s: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, "
-           "SSD writes %llu\n%s\n", (unsigned long long) pages, (unsigned long long) st.l1(),
-           (unsigned long long) st.l2(), st.fits() ? " (all in L2)" : "", *wrong, n[0], n[1], n[2], n[3],
-           ok ? "STORE OK" : "STORE FAILED");
-    return !ok;
+           "SSD writes %llu\n", (unsigned long long) pages, (unsigned long long) st.l1(), (unsigned long long) st.l2(),
+           st.fits() ? " (all in L2)" : "", *wrong, n[0], n[1], n[2], n[3]);
+    keep.reset();
+    cudaFree(wrong), cudaStreamDestroy(q);
+    CK(cudaMemGetInfo(&free1, &total) == cudaSuccess);
+    const bool freed = free1 + (16 << 20) >= free0;  // slack: the context's own growth
+    printf("VRAM after the store: %lld MiB below the start\n%s\n", ((long long) free0 - (long long) free1) >> 20,
+           right && freed ? "STORE OK" : "STORE FAILED");
+    return !(right && freed);
 }

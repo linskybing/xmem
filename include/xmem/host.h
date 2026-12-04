@@ -61,6 +61,28 @@ public:
     // adopt_l2), used instead of new memory. o: the drives (drive_options), by default from the environment.
     device(uint32_t n1, uint32_t n2, uint64_t pages, uint8_t* l2 = nullptr, const drive_options& o = drive_options::from_env())
     {
+        try {
+            setup(n1, n2, pages, l2, o);
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~device() { release(); }
+    device(const device&) = delete;
+    device& operator=(const device&) = delete;
+
+    const cache& get() const { return c_; }
+
+    // Drive d's controller: PCI address (as XMEM_NVME), the id the pins and queues are mapped for, doorbell stride and
+    // first queue id; ids from qid0 + get().nq on are left to the caller (up to nvme.reserved_queues).
+    struct controller { std::string bdf; uint32_t pci, stride; uint16_t qid0; };
+    controller ctrl(uint32_t d) const { const drive& r = drives_.at(d); return {r.bdf, r.pci, r.stride, r.qid0}; }
+
+private:
+    void setup(uint32_t n1, uint32_t n2, uint64_t pages, uint8_t* l2, const drive_options& o)
+    {
         const std::vector<std::string> part = checked_parts(o.parts);
         c_.nd = part.size();
         c_.shift = page_shift_of(o.page);
@@ -90,21 +112,22 @@ public:
         size_t gran;
         cuck(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
         vram_len_ = ((64 << 10) + (size_t) n1 * page + gran - 1) / gran * gran;
-        CUmemGenericAllocationHandle h;
         int vfd;
-        cuck(cuMemCreate(&h, vram_len_, &prop, 0), "cuMemCreate");
+        cuck(cuMemCreate(&vram_h_, vram_len_, &prop, 0), "cuMemCreate");
         cuck(cuMemAddressReserve(&vram_, vram_len_, 0, 0, 0), "reserve VA");
-        cuck(cuMemMap(vram_, vram_len_, 0, h, 0), "map VRAM");
+        cuck(cuMemMap(vram_, vram_len_, 0, vram_h_, 0), "map VRAM");
         CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, cudev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         cuck(cuMemSetAccess(vram_, vram_len_, &access, 1), "VRAM access");
-        cuck(cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0), "export VRAM");
+        cuck(cuMemExportToShareableHandle(&vfd, vram_h_, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0), "export VRAM");
+        unique_fd vfd_owner;
+        vfd_owner.reset(vfd);
         std::vector<std::vector<uint64_t>> vbus(c_.nd, std::vector<uint64_t>(vram_len_ >> 16)), hbus(c_.nd), l2bus(c_.nd);
         for (uint32_t d = 0; d < c_.nd; d++) {
             xmem_pin pin{vfd, 0, vram_len_, (uint64_t) vbus[d].data(), drives_[d].pci, 0, (uint64_t) vram_};
             if (ioctl(fd_, XMEM_PIN, &pin))
                 fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
         }
-        close(vfd);
+        vfd_owner.reset(-1);
         cuck(cuMemsetD8(vram_, 0, 64 << 10), "clear completion queues");
 
         // Host RAM: one submission queue page per queue, then L2 (unless the caller gave it), then the PRP lists.
@@ -119,6 +142,7 @@ public:
         const size_t l2_len = pieces(c_, n2) * MPS, l2_at = (size_t) queues * MPS, lists_at = l2_at + (l2 ? 0 : l2_len),
                      host_len = lists_at + prp_list_bytes(c_), list_pieces = prp_list_bytes(c_) / MPS;
         ck(cudaHostAlloc(&host, host_len + MPS, cudaHostAllocMapped), "host RAM");
+        host_ = host;
         ck(cudaHostGetDevicePointer(&host_dev, host, 0), "host device pointer");
         const size_t skew = -(uintptr_t) host & (MPS - 1);  // CUDA packs small pinned allocations 2 KiB apart
         host += skew, host_dev += skew;
@@ -169,30 +193,6 @@ public:
         log_write_ordering();
     }
 
-    // Closing /dev/xmem deletes the queues before the memory they use is unpinned; kernels still using them end first.
-    ~device()
-    {
-        cudaDeviceSynchronize();
-        fd_.reset(-1);   // delete queues and unpin before releasing O_EXCL on the block devices
-        for (drive& dr : drives_) {
-            dr.blk.reset(-1);
-            if (dr.bar) {
-                cudaHostUnregister(dr.bar);
-                munmap(dr.bar, dr.bar_len);
-            }
-        }
-    }
-    device(const device&) = delete;
-    device& operator=(const device&) = delete;
-
-    const cache& get() const { return c_; }
-
-    // Drive d's controller: PCI address (as XMEM_NVME), the id the pins and queues are mapped for, doorbell stride and
-    // first queue id; ids from qid0 + get().nq on are left to the caller (up to nvme.reserved_queues).
-    struct controller { std::string bdf; uint32_t pci, stride; uint16_t qid0; };
-    controller ctrl(uint32_t d) const { const drive& r = drives_.at(d); return {r.bdf, r.pci, r.stride, r.qid0}; }
-
-private:
     struct unique_fd {
         int fd = -1;
         unique_fd() = default;
@@ -295,11 +295,37 @@ private:
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }
 
+    // Kernels still using the cache end; closing /dev/xmem deletes the queues before the memory they use is unpinned
+    // (and before O_EXCL on the block devices goes); then the memory is freed. Also after a constructor that failed.
+    void release()
+    {
+        cudaDeviceSynchronize();
+        fd_.reset(-1);
+        for (drive& dr : drives_) {
+            dr.blk.reset(-1);
+            if (dr.bar) {
+                cudaHostUnregister(dr.bar);
+                munmap(dr.bar, dr.bar_len);
+                dr.bar = nullptr;
+            }
+        }
+        free_state(c_);
+        cudaFree(c_.q);
+        cudaFreeHost(host_);
+        if (vram_)
+            cuMemUnmap(vram_, vram_len_), cuMemAddressFree(vram_, vram_len_);
+        if (vram_h_)
+            cuMemRelease(vram_h_);
+        c_.q = nullptr, host_ = nullptr, vram_ = 0, vram_h_ = 0;
+    }
+
     cache c_{};
     std::vector<drive> drives_;
     unique_fd fd_;  // /dev/xmem; declared after the drives, so it closes before their O_EXCL block fds
     size_t vram_len_ = 0;
     CUdeviceptr vram_ = 0;
+    CUmemGenericAllocationHandle vram_h_ = 0;
+    uint8_t* host_ = nullptr;  // queues, PRP lists and (unless given) L2, as allocated
 };
 
 }  // namespace xmem
