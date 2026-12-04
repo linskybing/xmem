@@ -870,6 +870,9 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 // Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
+    // owners hold page + 1 below CLAIMED; where[] holds a slot below the tier bits
+    if (pages >= CLAIMED || c.n1 >= L1 || c.n2 >= L1)
+        return cudaErrorInvalidValue;
     c.pages = pages;
     void** field[] = {(void**) &c.where, (void**) &c.freq, (void**) &c.l1_owner, (void**) &c.l1_shadow,
                       (void**) &c.l1_used, (void**) &c.l1_dirty, (void**) &c.l1_ahead, (void**) &c.l2_owner,
