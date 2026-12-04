@@ -71,7 +71,9 @@ int main(int argc, char** argv)
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
-    prop.allocFlags.gpuDirectRDMACapable = 1;  // stock nvidia_p2p_get_pages_persistent refuses VMM memory without it (EINVAL)
+    int rdma_vmm = 0;  // as host.h: the stock pin refuses VMM memory without the flag (EINVAL); GeForce refuses the flag
+    if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cd) == CUDA_SUCCESS && rdma_vmm)
+        prop.allocFlags.gpuDirectRDMACapable = 1;
     size_t gran;
     cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
     const size_t vlen = (depth * bytes + gran - 1) / gran * gran;
