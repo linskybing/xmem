@@ -258,7 +258,7 @@ private:
         c_.lba0[d] = n.lba0, c_.lbas = page / n.lba_bytes, c_.nsid[d] = n.nsid;
 
         // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.
-        const std::string res = "/sys/bus/pci/devices/" + bdf + "/resource0";
+        const std::string res = "/sys/bus/pci/devices/" + n.bdf + "/resource0";
         const int r = open(res.c_str(), O_RDWR | O_SYNC);
         void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
         if (regs == MAP_FAILED) {

@@ -8,6 +8,7 @@
 // /dev/xmem is root-only;
 // XMEM_RW is a single MMIO access used by tests to stand in for a peer device.
 #include <linux/dma-mapping.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
