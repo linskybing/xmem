@@ -3,37 +3,32 @@
 // -> completion rings). Data SSD <-> VRAM by P2P only. Run as root.
 //   bench_arbiter CONFIG SECONDS TENANT [TENANT ...]
 //   TENANT = kind:op:bytes:weight:n:lba_lo_GiB:lba_hi_GiB   kind greedy (n requests kept outstanding) | qd (n outstanding,
-//            latency recorded) | idle (a weight that submits nothing) ; op r | w ; LBAs are random, bytes-aligned, inside [lo, hi) GiB of the namespace
-// env: ARB_PART (block device, e.g. nvme1n1, whole namespace), ARB_QUEUES (6), ARB_QDEPTH (63), ARB_CORES (45,46,47:
-//      arbiter, then tenants round robin)
+//            latency recorded) | idle (a weight that submits nothing) ; op r | w ; LBAs are random, bytes-aligned, inside
+//            [lo, hi) GiB of ARB_PART
+// env: ARB_PART (partition or namespace, not mounted), ARB_QUEUES (6), ARB_QDEPTH (63), ARB_CORES (the arbiter's CPU,
+//      then the tenants' round robin; default the last two CPUs this process may use)
 // prints per tenant: tenant,kind,op,bytes,weight,commands,iops,gbps,p50_us,p99_us,charged_share,rejected
 //        then: total,iops,gbps,inflight_cap,depth_used,issuer_errors; then per class: class,op,bytes,n,mean_dispatch_to_completion_us
 #include <cuda.h>
 #include <cuda_runtime.h>
-#include <pthread.h>
-#include <sched.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <random>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "cli.h"
 #include "config.h"
 #include "cpu_issuer.h"
 
 using namespace xmem::arbiter;
-static double now_ns() { return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-[[noreturn]] static void die(const std::string& s) { fprintf(stderr, "bench_arbiter: %s\n", s.c_str()); exit(1); }
-static uint64_t num(const std::string& p) { uint64_t v; std::ifstream f(p); if (!(f >> v)) die("read " + p); return v; }
-static void pin_to(int cpu) { cpu_set_t m; CPU_ZERO(&m); CPU_SET(cpu, &m); pthread_setaffinity_np(pthread_self(), sizeof m, &m); }
+using cli::now_ns;
 
 struct Spec { bool qd, idle; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
 
@@ -54,66 +49,62 @@ struct Recording : Issuer {
 constexpr unsigned RING = 4096;
 constexpr uint64_t EXTENT = 64ull << 20;
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
-    if (argc < 4) die("usage: bench_arbiter CONFIG SECONDS TENANT [TENANT ...]");
+    if (argc < 4) throw std::runtime_error("usage: bench_arbiter CONFIG SECONDS kind:op:bytes:weight:n:lo_GiB:hi_GiB [...]");
     std::ifstream cf(argv[1]);
-    if (!cf) die(std::string("open ") + argv[1]);
+    if (!cf) throw std::runtime_error(std::string("open ") + argv[1]);
     Config cfg = parse_config(cf);
-    const double secs = atof(argv[2]);
+    const double secs = xmem::f64_in(argv[2], "SECONDS", 1e-9);
     std::vector<Spec> sp;
     for (int i = 3; i < argc; i++) {
-        std::string s = argv[i];
-        for (char& ch : s) if (ch == ':') ch = ' ';
-        std::istringstream in(s);
-        std::string kind, op; Spec x{};
-        double lo, hi;
-        if (!(in >> kind >> op >> x.bytes >> x.w >> x.n >> lo >> hi) || (kind != "greedy" && kind != "qd" && kind != "idle") ||
-            (op != "r" && op != "w") || !x.n || x.n > RING / 2 || x.bytes % 4096 || !(x.w > 0) || !(lo < hi))
-            die("bad tenant " + std::string(argv[i]));
-        x.qd = kind == "qd", x.idle = kind == "idle", x.op = op == "w" ? 0x01 : 0x02, x.lo = uint64_t(lo * (1ull << 30)), x.hi = uint64_t(hi * (1ull << 30));
+        std::vector<std::string> f;
+        for (const char* s = argv[i]; s; s = strchr(s, ':') ? strchr(s, ':') + 1 : nullptr)
+            f.emplace_back(s, strcspn(s, ":"));
+        if (f.size() != 7 || (f[0] != "greedy" && f[0] != "qd" && f[0] != "idle") || (f[1] != "r" && f[1] != "w"))
+            throw std::runtime_error("bad tenant " + std::string(argv[i]));
+        Spec x{};
+        x.qd = f[0] == "qd", x.idle = f[0] == "idle", x.op = f[1] == "w" ? 0x01 : 0x02;
+        x.bytes = xmem::u64_in(f[2], "bytes", 4096, EXTENT);  // > 0: the generators divide by it
+        x.w = xmem::f64_in(f[3], "weight", 0);
+        x.n = xmem::u64_in(f[4], "n", 1, RING / 2);
+        const double lo = xmem::f64_in(f[5], "lba_lo_GiB", 0), hi = xmem::f64_in(f[6], "lba_hi_GiB", 0);
+        x.lo = uint64_t(lo * (1ull << 30)), x.hi = uint64_t(hi * (1ull << 30));
+        if (x.bytes % 4096 || EXTENT % x.bytes || x.hi <= x.lo || x.hi - x.lo < x.bytes)
+            throw std::runtime_error("bad tenant " + std::string(argv[i]) + ": bytes a multiple of 4096 dividing 64 MiB, at least bytes between lo and hi");
         sp.push_back(x);
     }
     const char* part = getenv("ARB_PART");
-    if (!part) die("set ARB_PART");
-    const std::string sys = std::string("/sys/class/block/") + part;
-    if (::access((sys + "/partition").c_str(), F_OK) == 0) die("give the whole namespace");
-    const uint32_t nsid = num(sys + "/nsid"), lba = num(sys + "/queue/logical_block_size");
-    const uint64_t size = num(sys + "/size") * 512;
-    for (const Spec& x : sp) if (x.hi > size) die("an LBA range is past the end of the drive");
-    unsigned linux_q = 0;
-    if (DIR* m = opendir((sys + "/mq").c_str())) { while (dirent* e = readdir(m)) linux_q += e->d_name[0] != '.'; closedir(m); }
-    char pci[PATH_MAX];
-    const std::string bdf = realpath((sys + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "";
-    uint32_t dma;
-    if (!xmem::pci_id(bdf, dma)) die("no PCI address");
-    const unsigned nq = getenv("ARB_QUEUES") ? atoi(getenv("ARB_QUEUES")) : 6, qd = getenv("ARB_QDEPTH") ? atoi(getenv("ARB_QDEPTH")) : 63;
-    std::vector<int> cores{45, 46, 47};
-    if (const char* c = getenv("ARB_CORES")) { cores.clear(); for (const char* p = c; *p;) { cores.push_back(atoi(p)); p = strchr(p, ','); p = p ? p + 1 : c + strlen(c); } }
+    if (!part) throw std::runtime_error("set ARB_PART");
+    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
+    if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
+        throw std::runtime_error(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
+    if (ns.linux_queues < 0) throw std::runtime_error(std::string("cannot count Linux's queues of ") + part);
+    for (const Spec& x : sp) if (x.hi > ns.bytes) throw std::runtime_error(std::string("an LBA range is past the end of ") + part);
+    const unsigned qid0 = ns.linux_queues + 1;
+    const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
+    const std::vector<unsigned> cores = cli::cpus("ARB_CORES", 2);  // the arbiter's, then at least one for the tenants
 
-    // VRAM extents: one per tenant, RDMA-capable VMM memory pinned through xmem.ko for this controller
-    cuInit(0);
+    // VRAM extents: one per tenant, pinned through xmem.ko for this controller
     CUdevice cd; CUcontext ctx;
-    cuDeviceGet(&cd, 0); cuDevicePrimaryCtxRetain(&ctx, cd); cuCtxSetCurrent(ctx);
+    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
     const int pin_fd = open("/dev/xmem", O_RDWR);
-    if (pin_fd < 0) die("open /dev/xmem");
-    const uint32_t max_bytes = std::min<uint64_t>(num(sys + "/queue/max_hw_sectors_kb") * 1024, 131072);
-    Extents ex(lba, max_bytes);
+    if (pin_fd < 0) throw std::runtime_error("open /dev/xmem");
+    Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
+    const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     for (uint32_t t = 0; t < sp.size(); t++) {
-        CUmemAllocationProp prop{};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED; prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR; prop.allocFlags.gpuDirectRDMACapable = 1;
         CUmemGenericAllocationHandle h; CUdeviceptr va; int vfd;
-        if (cuMemCreate(&h, EXTENT, &prop, 0) || cuMemAddressReserve(&va, EXTENT, 0, 0, 0) || cuMemMap(va, EXTENT, 0, h, 0)) die("VRAM");
+        if (cuMemCreate(&h, EXTENT, &prop, 0) || cuMemAddressReserve(&va, EXTENT, 0, 0, 0) || cuMemMap(va, EXTENT, 0, h, 0)) throw std::runtime_error("VRAM");
         CUmemAccessDesc a{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-        if (cuMemSetAccess(va, EXTENT, &a, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) die("VRAM access");
+        if (cuMemSetAccess(va, EXTENT, &a, 1) || cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("VRAM access");
         std::vector<uint64_t> vb(EXTENT / GPU_PAGE);
-        xmem::xmem_pin p{vfd, 0, EXTENT, (uint64_t) vb.data(), dma, 0, (uint64_t) va};
-        if (ioctl(pin_fd, XMEM_PIN, &p)) die("pin VRAM");
+        xmem::xmem_pin p{vfd, 0, EXTENT, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
+        if (ioctl(pin_fd, XMEM_PIN, &p)) throw std::runtime_error("pin VRAM");
+        close(vfd);
         ex.add({t, EXTENT, vb});
-        ex.drive(t, {0, size / lba});  // LBAs are absolute here; each tenant's range is enforced by its generator below
+        ex.drive(t, {ns.lba0, ns.bytes / ns.lba_bytes});  // the whole of ARB_PART; each tenant's range is kept by its generator below
     }
-    CpuP2P is(bdf, dma, uint16_t(linux_q + 1), nq, qd, nsid, lba, ex);
+    CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
     cfg.depth = std::min(cfg.depth, nq * qd);
     std::vector<double> w;
     for (const Spec& x : sp) w.push_back(x.w);
@@ -126,9 +117,8 @@ int main(int argc, char** argv)
     std::vector<std::vector<double>> lat(sp.size());
     std::vector<std::atomic<unsigned long long>> done(sp.size()), rejected(sp.size());
     std::vector<std::thread> th;
-    const double t_start = now_ns();
     for (uint32_t t = 0; t < sp.size(); t++) th.emplace_back([&, t]() {
-        pin_to(cores[1 + t % (cores.size() - 1)]);
+        cli::pin_to(cores[1 + t % (cores.size() - 1)]);
         const Spec& x = sp[t];
         std::mt19937_64 rng(t + 1);
         std::vector<double> sent(RING);
@@ -137,7 +127,7 @@ int main(int argc, char** argv)
         while (!stop && x.idle) std::this_thread::sleep_for(std::chrono::milliseconds(10));  // idle: holds a weight, submits nothing
         while (!stop) {
             while (out < x.n) {
-                Req r{tag, (x.lo + rng() % slots * x.bytes) / lba, rng() % offs * x.bytes, t, x.bytes, x.op};
+                Req r{tag, (x.lo + rng() % slots * x.bytes) / ns.lba_bytes, rng() % offs * x.bytes, t, x.bytes, x.op};
                 sent[tag % RING] = now_ns();
                 if (!rp[t]->req.push(r)) break;
                 tag++, out++;
@@ -150,7 +140,16 @@ int main(int argc, char** argv)
         }
     });
     Recording rec(is, measuring);
-    std::thread arb([&]() { pin_to(cores[0]); while (!stop) serve(rp, ex, q, rec, now_ns()); });
+    std::vector<TenantStats> st(sp.size());
+    std::thread arb([&]() {
+        cli::pin_to(cores[0]);
+        try {
+            while (!stop) serve(rp, ex, q, rec, now_ns(), st);
+        } catch (const std::exception& e) {  // no way back to main from this thread: report and end the process
+            fprintf(stderr, "bench_arbiter: %s\n", e.what());
+            std::_Exit(1);  // closing /dev/xmem deletes the queues
+        }
+    });
     std::this_thread::sleep_for(std::chrono::seconds(1));  // warm-up: calibration settles, queues fill
     std::vector<double> served0(sp.size());
     for (uint32_t t = 0; t < sp.size(); t++) served0[t] = q.served(t);
@@ -178,6 +177,15 @@ int main(int argc, char** argv)
     printf("total,%.0f,%.3f,%u,%u,%u\n", tot_ops, tot_bytes, nq * qd, cfg.depth, is.errors());
     for (auto& [k, v] : rec.obs)  // per class: mean dispatch -> completion while measuring
         printf("class,%s,%u,%llu,%.1f\n", k.first == 0x01 ? "w" : "r", k.second, v.second, v.first / v.second / 1e3);
-    (void) t_start;
     return is.errors() ? 3 : 0;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "bench_arbiter: %s\n", e.what());
+        return 1;
+    }
 }

@@ -9,6 +9,9 @@
 // Slack rule: CpuP2P while the node has an idle core per ~3 M commands/s; Resident when cores are the bottleneck.
 #pragma once
 #include <cstdint>
+#include <stdexcept>
+#include <vector>
+#include "extent.h"
 #include "wfq.h"
 
 namespace xmem::arbiter {
@@ -44,6 +47,30 @@ template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& no
     for (Cmd c; q.pick(now_ns, c);)
         if (!is.submit(c, now_ns))
             throw std::runtime_error("arbiter: issuer full below the arbiter's depth");  // depth must fit the queues
+}
+
+struct TenantStats { unsigned long long rejected = 0, lost = 0; };  // requests refused; completions a full ring lost
+
+// One poll of the arbiter: tenants' requests become commands (or REJECTED completions), the arbiter schedules them, the
+// issuer sends them, completions go back to the tenants' rings. t[i] null: tenant i is gone. Each tenant gets at most N
+// requests read per poll and at most N queued, so one that floods its ring (or writes a bogus tail) cannot hold the loop
+// or grow the server's memory; a completion its full ring cannot take is lost and counted, never waited for.
+template <unsigned N>
+void serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
+{
+    for (uint32_t i = 0; i < t.size(); i++) {
+        Req r;
+        for (unsigned k = 0; t[i] && k < N && q.queued(i) < N && t[i]->req.pop(r); k++) {
+            Cmd c;
+            if (!ex.command(i, r, c) || !q.enqueue(c)) {
+                st[i].rejected++;
+                st[i].lost += !t[i]->cpl.push({r.tag, REJECTED});
+            }
+        }
+    }
+    step(q, is, now_ns, [&](const Done& d) {
+        if (TenantRings<N>* r = t[d.c.tenant]) st[d.c.tenant].lost += !r->cpl.push({d.c.tag, d.status});
+    });
 }
 
 }  // namespace xmem::arbiter

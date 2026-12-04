@@ -34,6 +34,13 @@ int main()
     unsigned popped = 0;
     while (ring->pop(r)) popped++;
     check(popped == 4 && !ring->pop(r), "and gives back 4, then none");
+    bool order = true;
+    for (uint64_t i = 0; i < 4 * 10; i++) {  // indices run past N many times; FIFO order holds
+        Req x{};
+        x.tag = i;
+        order = order && ring->push(x) && ring->pop(x) && x.tag == i;
+    }
+    check(order, "indices past N several times keep the order");
 
     puts("extents");
     Extents ex(4096, 65536);
@@ -66,6 +73,46 @@ int main()
     for (int round = 0; round < 10; round++)
         step(q, is, round * 1e5, [&](const Done&) { done++; });
     check(done == 20 && q.inflight() == 0, "every command is sent and completed, the arbiter's in-flight count returns to 0");
+    check(!q.enqueue({0, 0x01, 0, 4096, a, 0, 0}), "a write with read classes only is refused by the arbiter (extent checks passed it)");
+
+    puts("serve: tenants are not trusted");
+    {
+        constexpr unsigned N = 8;
+        std::vector<std::unique_ptr<TenantRings<N>>> own;
+        std::vector<TenantRings<N>*> t;
+        for (int i = 0; i < 2; i++) own.emplace_back(new TenantRings<N>()), t.push_back(own.back().get());
+        std::vector<TenantStats> st(2);
+        Wfq w(cf, {1, 1});
+        FakeIssuer fi;
+        t[0]->req.tail = t[0]->req.head.load() + (1ull << 62);  // a bogus tail: the ring reads as full of garbage forever
+        for (unsigned i = 0; i < N; i++) t[1]->req.push({i, 0, 0, b, 4096, 0x02});
+        serve(t, ex, w, fi, 0, st);
+        check(st[0].rejected == N && st[1].rejected == 0, "a bogus tail costs one poll N rejections, then the loop goes on to the others");
+        check(st[0].lost == 0 && t[0]->cpl.tail - t[0]->cpl.head == N, "the rejections fill the flooder's own completion ring");
+        unsigned got = 0;
+        for (Cpl x; t[1]->cpl.pop(x);) got += x.status == 0;
+        serve(t, ex, w, fi, 1, st);
+        for (Cpl x; t[1]->cpl.pop(x);) got += x.status == 0;
+        check(got == N, "the other tenant's commands all complete meanwhile");
+        check(st[0].lost == N, "a full completion ring loses (and counts) completions, never stalls the server");
+
+        std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
+        Wfq w1(parse_config(one_deep), {1, 1});
+        struct Stuck : Issuer {  // never completes: the tenant's commands pile up at the arbiter
+            bool submit(const Cmd&, double) override { return true; }
+            unsigned reap(Done*, unsigned, double) override { return 0; }
+            unsigned errors() const override { return 0; }
+        } stuck;
+        TenantRings<N> r0{};
+        std::vector<TenantRings<N>*> gone{&r0, nullptr};  // tenant 1 is gone: never read, never answered
+        for (int k = 0; k < 4; k++) {
+            for (unsigned i = 0; i < N; i++) r0.req.push({i, 0, 0, a, 4096, 0x02});
+            serve(gone, ex, w1, stuck, k, st);
+        }
+        check(w1.queued(0) == N, "at most N queued per tenant however fast it pushes (the rest waits in its ring)");
+        check(w1.drop(0) == N && w1.queued(0) == 0, "drop() discards a gone tenant's queued commands");
+        check(w1.drop(9) == 0, "drop() of an unknown tenant is a no-op");
+    }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;
 }

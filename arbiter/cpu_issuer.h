@@ -1,8 +1,8 @@
-// UNTESTED (written while the box was on hold; not compiled against xmem, not run). CPU-issued P2P issuer: one host
-// thread drives `nq` NVMe queue pairs on reserved queue ids of one drive bound to xmem_nvme. SQ and CQ live in pinned
-// host RAM; the data moves SSD <-> VRAM by P2P, into the tenants' extents (extent.h); per command slot one PRP-list page
-// in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells).
-// Closing the issuer closes /dev/xmem, which deletes the queues before anything is unpinned (kernel/xmem.c release).
+// CPU-issued P2P issuer: one host thread drives `nq` NVMe queue pairs on reserved queue ids of one drive bound to
+// xmem_nvme. SQ and CQ live in pinned host RAM; the data moves SSD <-> VRAM by P2P, into the tenants' extents (extent.h);
+// per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
+// (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). Closing the issuer closes its /dev/xmem file, which deletes the queues before
+// its host pages are unpinned; the extents' VRAM is pinned under the callers' files (see README, Pins and addresses).
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -29,61 +30,14 @@ public:
            uint32_t lba_bytes, const Extents& ex)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth)
     {
-        if (!nq || !depth || depth > IDS)
-            throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
-        if ((xm_ = open("/dev/xmem", O_RDWR)) < 0)
-            throw std::runtime_error("cpu issuer: open /dev/xmem");
-        const int r = open(("/sys/bus/pci/devices/" + bdf + "/resource0").c_str(), O_RDWR | O_SYNC);
-        if (r < 0)
-            throw std::runtime_error("cpu issuer: open BAR0");
-        void* regs = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
-        if (regs == MAP_FAILED)
-            throw std::runtime_error("cpu issuer: map BAR0");
-        const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
-        munmap(regs, 4096);
-        db_len_ = ((2 * (qid0 + nq) + 2) * stride + 4095) / 4096 * 4096;
-        db_ = (uint8_t*) mmap(nullptr, db_len_, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
-        close(r);
-        if (db_ == MAP_FAILED)
-            throw std::runtime_error("cpu issuer: map doorbells");
-        // per queue: SQ page, CQ page, then one PRP-list page per command slot
-        const size_t per = (2 + depth) * 4096;
-        host_len_ = nq * per;
-        host_ = (uint8_t*) aligned_alloc(4096, host_len_);
-        if (!host_)
-            throw std::runtime_error("cpu issuer: host memory");
-        memset(host_, 0, host_len_);
-        std::vector<uint64_t> bus(host_len_ / 4096);
-        xmem_host hp{(uint64_t) host_, host_len_, (uint64_t) bus.data(), dma, 0};
-        if (ioctl(xm_, XMEM_HOST, &hp))
-            throw std::runtime_error("cpu issuer: pin host memory");
-        for (unsigned k = 0; k < nq; k++) {
-            Q q{};
-            q.qid = uint16_t(qid0 + k);
-            q.sq = (uint32_t*) (host_ + k * per);
-            q.cq = (const volatile uint32_t*) (host_ + k * per + 4096);
-            q.sq_db = (volatile uint32_t*) (db_ + 2 * q.qid * stride);
-            q.cq_db = (volatile uint32_t*) (db_ + (2 * q.qid + 1) * stride);
-            for (unsigned b = 0; b < depth; b++) {
-                q.list.push_back((uint64_t*) (host_ + k * per + (2 + b) * 4096));
-                q.list_bus.push_back(bus[(k * per) / 4096 + 2 + b]);
-                q.free.push_back(b);
-            }
-            q.cmd.resize(depth);
-            q.sent.resize(depth);
-            xmem_queue x{dma, q.qid, (uint16_t) QD, bus[(k * per) / 4096], bus[(k * per) / 4096 + 1]};
-            if (ioctl(xm_, XMEM_QUEUE, &x))
-                throw std::runtime_error("cpu issuer: create queue " + std::to_string(q.qid));
-            q_.push_back(std::move(q));
+        try {
+            setup(bdf, dma, qid0, nq, depth);
+        } catch (...) {  // the destructor does not run for a constructor that throws
+            release();
+            throw;
         }
     }
-    ~CpuP2P() override
-    {
-        if (xm_ >= 0) close(xm_);  // deletes the queues first, then unpins (kernel/xmem.c)
-        if (db_ && db_ != MAP_FAILED) munmap(db_, db_len_);
-        // host_ is never freed: if a queue could not be deleted, xmem keeps its pages pinned and the drive may still
-        // write there, so they must not go back to this process's allocator (released at process exit)
-    }
+    ~CpuP2P() override { release(); }
     CpuP2P(const CpuP2P&) = delete;
     CpuP2P& operator=(const CpuP2P&) = delete;
 
@@ -102,6 +56,7 @@ public:
             throw std::logic_error("cpu issuer: command pieces do not match its size");
         const unsigned id = q->free.back();
         q->free.pop_back();
+        q->busy[id] = 1;
         uint64_t prp2 = 0;
         if (n == 2)
             prp2 = piece[1];
@@ -138,10 +93,9 @@ public:
                 const uint16_t status = uint16_t(dw3 >> 17);
                 if (++q.head == QD) q.head = 0, q.phase ^= 1;
                 got++;
-                if (id >= depth_) {  // a completion for no command of ours: the controller is not trusted any more
-                    errors_++;
-                    continue;
-                }
+                if (id >= depth_ || !q.busy[id])  // the real command is unknown: its count and budget would leak for good
+                    throw std::runtime_error("cpu issuer: a completion for no command in flight; the controller is not trusted");
+                q.busy[id] = 0;
                 errors_ += status != 0;
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
@@ -154,6 +108,68 @@ public:
     unsigned errors() const override { return errors_; }
 
 private:
+    void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth)
+    {
+        if (!nq || !depth || depth > IDS)
+            throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
+        if ((xm_ = open("/dev/xmem", O_RDWR)) < 0)
+            throw std::runtime_error("cpu issuer: open /dev/xmem");
+        const int r = open(("/sys/bus/pci/devices/" + bdf + "/resource0").c_str(), O_RDWR | O_SYNC);
+        if (r < 0)
+            throw std::runtime_error("cpu issuer: open BAR0");
+        void* regs = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
+        if (regs == MAP_FAILED) {
+            close(r);
+            throw std::runtime_error("cpu issuer: map BAR0");
+        }
+        const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
+        munmap(regs, 4096);
+        db_len_ = ((2 * (qid0 + nq) + 2) * stride + 4095) / 4096 * 4096;
+        db_ = (uint8_t*) mmap(nullptr, db_len_, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
+        close(r);
+        if (db_ == MAP_FAILED)
+            throw std::runtime_error("cpu issuer: map doorbells");
+        // per queue: SQ page, CQ page, then one PRP-list page per command slot
+        const size_t per = (2 + depth) * 4096;
+        host_len_ = nq * per;
+        host_ = (uint8_t*) aligned_alloc(4096, host_len_);
+        if (!host_)
+            throw std::runtime_error("cpu issuer: host memory");
+        memset(host_, 0, host_len_);
+        std::vector<uint64_t> bus(host_len_ / 4096);
+        xmem_host hp{(uint64_t) host_, host_len_, (uint64_t) bus.data(), dma, 0};
+        if (ioctl(xm_, XMEM_HOST, &hp))
+            throw std::runtime_error("cpu issuer: pin host memory");
+        for (unsigned k = 0; k < nq; k++) {
+            Q q{};
+            q.qid = uint16_t(qid0 + k);
+            q.sq = (uint32_t*) (host_ + k * per);
+            q.cq = (const volatile uint32_t*) (host_ + k * per + 4096);
+            q.sq_db = (volatile uint32_t*) (db_ + 2 * q.qid * stride);
+            q.cq_db = (volatile uint32_t*) (db_ + (2 * q.qid + 1) * stride);
+            for (unsigned b = 0; b < depth; b++) {
+                q.list.push_back((uint64_t*) (host_ + k * per + (2 + b) * 4096));
+                q.list_bus.push_back(bus[(k * per) / 4096 + 2 + b]);
+                q.free.push_back(b);
+            }
+            q.cmd.resize(depth);
+            q.sent.resize(depth);
+            q.busy.resize(depth);
+            xmem_queue x{dma, q.qid, (uint16_t) QD, bus[(k * per) / 4096], bus[(k * per) / 4096 + 1]};
+            if (ioctl(xm_, XMEM_QUEUE, &x))
+                throw std::runtime_error("cpu issuer: create queue " + std::to_string(q.qid));
+            q_.push_back(std::move(q));
+        }
+    }
+    void release()
+    {
+        if (xm_ >= 0) close(xm_), xm_ = -1;  // deletes the queues first, then unpins (kernel/xmem.c)
+        if (db_ && db_ != MAP_FAILED) munmap(db_, db_len_);
+        db_ = nullptr;
+        // host_ is never freed: if a queue could not be deleted, xmem keeps its pages pinned and the drive may still
+        // write there, so they must not go back to this process's allocator (released at process exit)
+    }
+
     struct Q {
         uint16_t qid;
         uint32_t* sq;
@@ -165,6 +181,7 @@ private:
         std::vector<unsigned> free;
         std::vector<Cmd> cmd;
         std::vector<double> sent;
+        std::vector<uint8_t> busy;  // per id: a command is in flight
     };
     const Extents& ex_;
     uint32_t nsid_, lba_bytes_;
@@ -175,18 +192,5 @@ private:
     uint8_t* host_ = nullptr;
     std::vector<Q> q_;
 };
-
-// One poll of the arbiter: tenants' requests become commands (or REJECTED completions), the arbiter schedules them, the
-// issuer sends them, completions go back to the tenants' rings.
-template <unsigned N> void serve(std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns)
-{
-    for (uint32_t i = 0; i < t.size(); i++)
-        for (Req r; t[i]->req.pop(r);) {
-            Cmd c;
-            if (ex.command(i, r, c)) q.enqueue(c);
-            else while (!t[i]->cpl.push({r.tag, REJECTED})) {}  // shortcut: spins on a full completion ring
-        }
-    step(q, is, now_ns, [&](const Done& d) { while (!t[d.c.tenant]->cpl.push({d.c.tag, d.status})) {} });
-}
 
 }  // namespace xmem::arbiter

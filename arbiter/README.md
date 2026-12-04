@@ -9,13 +9,14 @@ touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this 
 | `wfq.h` | Per-drive weighted fair queuing in device time (start-time fair queuing; cost = c0 + slope x bytes per class, a class being an op and a size bucket), a cap on commands in flight on the drive (`depth`), optional online calibration (EWMA of observed / predicted time per class, valid while the cap keeps the drive from queueing behind its channels), an in-flight budget in device time (`inflight_budget_us`), a FIFO baseline, and three switches for ablation: byte accounting, no lending (window cap), static partition (of the count slots and of the budget). |
 | `config.h` | The configuration file format and parser (settings and cost classes; parameters are inputs, not code). |
 | `placeholder.conf` | A configuration with placeholder values, not fitted on any drive. |
-| `issuer.h` | The issuer interface (`submit` / `reap`), the slack rule that picks one, and the loop step between arbiter and issuer. |
+| `issuer.h` | The issuer interface (`submit` / `reap`), the slack rule that picks one, the loop step between arbiter and issuer, and `serve()`, the loop from tenant rings through the arbiter to the issuer and back (at most N requests read and N queued per tenant per poll; a full completion ring loses the completion, counted, and never stalls the loop). |
+| `cli.h` | What the programs share: checked numbers from the environment and arguments, CPU pinning (default: the last CPUs the process may use). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them, service time from its own cost classes; greedy, closed-loop QD-n and on / off tenants). |
 | `ring.h` | Per-tenant request / completion rings (single producer, single consumer) for shared memory; requests name a registered extent and an offset, never a bus address. |
 | `extent.h` | Tenants' registered VRAM extents (bus address per 64 KiB GPU page) and drive extents; every request is checked (owner, range, alignment, LBA range, size) before it becomes a command; PRP pieces from (extent, offset). |
-| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot) and `serve()`, the loop from tenant rings through the arbiter to the issuer and back. Run on the H100 box (drive 15 under xmem_nvme, 32 queues), see below. |
+| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot). A completion for no command in flight stops it (the controller is not trusted any more). |
 | `bench_arbiter.cu` | One process: the issuer, the arbiter and tenants as threads (greedy, QD-n, idle); prints per-tenant IOPS, GB/s, p50 / p99, charged share, and per class dispatch -> completion. |
-| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates an RDMA-capable VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd and the bus addresses over a unix socket; requests and completions go through a shared-memory ring. Trusted tenants only: the bus addresses come from the tenant (see Open fix). A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
+| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates a VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd (checked to be `/dev/xmem`) and the bus addresses over a unix socket (0600, or open to all users when tenants name their uid, checked with SO_PEERCRED). Requests and completions go through a shared-memory ring named per server. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
 | `test_extent.cpp` | Tests of the rings, the extent checks and the arbiter <-> issuer loop with a fake issuer. |
 | `test_wfq.cpp` | Tests against the simulated drive: weighted shares (read / read, read / write, 4 KiB / 128 KiB), the byte-accounting ablation, lending and a returning tenant, a depth-cap sweep (throughput and a QD1 tenant's p99 beside a greedy one), model mismatch with and without online calibration, read-under-write interference, the static-partition ablation, input validation. |
 
@@ -51,15 +52,17 @@ Run on one Gen4 drive of the H100 box with the CPU-issued issuer: the knee (504 
 budget (B = 324 us of work in flight keeps 0.999 of fifo throughput with a light QD1 4 KiB tenant at ~9x its solo p99
 beside a greedy 128 KiB one; 2x solo was not reachable at full throughput), ablations at that B, and the cross-process
 server under MPS beside a GEMM tenant. Cost classes are work units fitted on that drive (1 / solo command rate).
-Known limits: the server takes tenants' bus addresses from root tenants (`nvidia_p2p_get_pages_persistent` refuses imported
-VMM memory, so the tenant pins); a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix;
-calibration from completion times did not hold on read / write mixes.
+Known limits: a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix; calibration from
+completion times did not hold on read / write mixes. Those runs took the tenants' bus addresses on trust and let a
+command that did not fit the budget be passed over by smaller ones (the second changed since, see below).
 
 ## Reserved floor with lending (`reserve`, `reserve_inflight`)
 
-`reserve 1` gives each tenant a reserved slice B x w_t / sum(w) of in-flight cost that it may always fill, lends unused
-slices of tenants with nothing queued, and keeps WFQ order within each allowance: close to mClock's reservation + share, in
-work units. The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
+`reserve 1` gives each tenant a reserved slice B x w_t / sum(w) of in-flight cost that it may fill while it is not ahead
+in virtual time, lends unused slices of tenants with nothing queued, and keeps WFQ order within each allowance: close to
+mClock's reservation + share, in work units. A tenant ahead of its share waits its turn as without `reserve`; otherwise a
+greedy small-command tenant would hold its slice beside a greedy large-command one and, since its commands finish sooner,
+take more device time (sim, B0, 4 KiB vs 128 KiB greedy 1:1: 0.81 / 0.19 before, 0.50 / 0.50 now). The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
 tenant process goes through). On a drive that queues behind its channels the sim shows `reserve` matching the plain budget
 on a QD1 tenant's p99 (its slice is lent whenever its one command is in flight) and `reserve_inflight` matching the static
 partition. On the box (EXP-H2 change d, 91 W1 reps): `reserve` equals the plain budget (620 vs 623 us), `reserve_inflight`
@@ -67,15 +70,25 @@ gives 422 us at 0.944 throughput, and the static partition lands on the budget's
 above the plain budget's frontier (light p99 against throughput): on this drive no issue-point policy gets below it; policies
 only choose the operating point. B ~200-240 us is a better point than 324 (0.982 at 320 us, 0.997 at 384 us).
 
-## Open fix: a kernel-side pin query (needed before tenants are untrusted)
+## Budget: no passing over
 
-In-process, requests name (extent, offset) and the arbiter builds every PRP from addresses it pinned itself, so a tenant
-never names a bus address. Cross-process this does NOT hold yet: the server cannot pin imported VMM memory, so each tenant
-pins its own extent and sends the bus addresses with its `/dev/xmem` fd, and the server takes them on trust. A malicious
-tenant could pass any address and aim the drive's DMA at another tenant's or the host's memory. Every cross-process row so
-far is labelled "trusted tenants (addresses from tenant)". The fix: an xmem.ko ioctl on the handed-over fd that returns the
-bus addresses of the pins held under that file, so the server reads them from the kernel and ignores the tenant's list.
-The SIGKILL fault cell tests that the server and the other tenants survive a tenant's death, not forged addresses.
+Under `inflight_budget_us` the next command in tag order waits for room; smaller commands of other tenants may not take
+the room it waits for (they would refill every freed bit and a large command's start tag would stop mattering). Sim, B0,
+greedy 4 KiB beside greedy 128 KiB, 1:1: device time 0.72 / 0.28 (32 channels) and 0.58 / 0.42 (8) when passing over was
+allowed, 0.50 / 0.50 now; every other test row is unchanged.
+
+## Pins and addresses (limits)
+
+Requests name (extent, offset), never a bus address, and in-process (bench) the PRPs come from addresses the bench
+pinned itself. Cross-process two limits remain, both needing a kernel change:
+- The bus addresses come from the tenant (stock `nvidia_p2p_get_pages_persistent` refuses imported VMM memory, so only
+  the allocating process can pin): trusted tenants only. A tenant could aim the drive's DMA at other memory.
+- The pins live in the tenants' `/dev/xmem` files (and the bench's own), the queues in the issuer's: the kernel deletes
+  a file's queues before its pins, but nothing orders two files, so a server that dies without closing the issuer first
+  may unpin memory a command in flight still reaches.
+The fix (an ioctl that moves a tenant's pins into the issuer's file and returns their addresses from the kernel, plus a
+release that deletes queues first whatever the creation order) is written and waits for a hardware run before it is
+merged.
 
 Not written yet: the `Resident` issuer (a persistent block in a green context of reserved SMs) and `Stream` (wraps
-`host.h`'s `nvme_wait` path); the pin query above.
+`host.h`'s `nvme_wait` path).
