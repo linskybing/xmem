@@ -163,19 +163,19 @@ __global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long l
         atomicAdd(wrong, 1ull);
 }
 
-// Thread t writes ~word into the words idx = t (mod threads) of the first `pages` pages, in a scattered order, reading a
-// random word between writes so pages keep moving through L1 and L2 (a clean L2 page is written in place while the L2
-// hand evicts it): every write must reach the file.
-__global__ void rewrites(xmem::cache c, uint64_t pages, unsigned long long* wrong)
+// Thread t writes ~word into the first `per` words of each of the first `pages` pages (the same work at any page size),
+// in a scattered order, reading a random word between writes so pages keep moving through L1 and L2 (a clean L2 page is
+// written in place while the L2 hand evicts it): every write must reach the file.
+__global__ void rewrites(xmem::cache c, uint64_t pages, unsigned per, unsigned long long* wrong)
 {
-    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x, all = pages * words(c);
+    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x, all = pages * per;
     const uint64_t mine = (all - t + threads - 1) / threads;
     uint64_t x = t * 0x9E3779B97F4A7C15ull + 5;
     for (uint64_t r = 0; r < mine; r++) {
-        const uint64_t k = t + (r * 167 % mine) * threads;  // 167 is prime to any count here: each word once
+        const uint64_t n = t + (r * 167 % mine) * threads, k = n / per * words(c) + n % per;  // 167: prime to the counts here
         xmem::write<uint64_t>(c, k, ~word(k / words(c), k % words(c)));
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
-        const uint64_t j = (x >> 8) % all;
+        const uint64_t j = (x >> 8) % (pages * words(c));
         const uint64_t v = xmem::read<uint64_t>(c, j);
         if (v != word(j / words(c), j % words(c)) && v != ~word(j / words(c), j % words(c)))
             atomicAdd(wrong, 1ull);
@@ -511,6 +511,7 @@ bool races(size_t page_len)
 {
     const uint32_t n1 = 64, n2 = 256;
     const uint64_t pages = 4 * n2;
+    const unsigned per = std::min<size_t>(page_len / 8, 512);
     const int fd = patterned(pages, page_len);
     unsigned long long* wrong;
     int* held;
@@ -522,12 +523,18 @@ bool races(size_t page_len)
         soft_device d(fd, page_len, n1, n2, pages);
         const xmem::cache& c = d.get();
         adopt_clean(c, n2);
-        rewrites<<<16, 128>>>(c, pages, wrong);
+        rewrites<<<16, 128>>>(c, pages, per, wrong);
         xmem::flush(c, 0);
         finishes("in-place writes beside the L2 hand");
         e = xmem::error(c);
     }
-    const size_t lost = wrong_in_file(fd, page_len, 0, pages, true);
+    size_t lost = 0;  // words of the file not as written: the first `per` of a page flipped, the rest as made
+    std::vector<uint64_t> page(page_len / 8);
+    for (uint64_t p = 0; p < pages; p++) {
+        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+        for (unsigned w = 0; w < page.size(); w++)
+            lost += page[w] != (w < per ? ~word(p, w) : word(p, w));
+    }
     printf("in-place writes beside the L2 hand: wrong reads %llu, writes lost %zu, NVMe error 0x%x\n", *wrong, lost, e);
     bool ok = !*wrong && !lost && !e;
     close(fd);
