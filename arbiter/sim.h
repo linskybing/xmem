@@ -54,8 +54,8 @@ inline Result run(const Config& arb, const std::vector<Class>& dev, const std::v
     std::vector<double> w;
     for (const Tenant& t : ts) w.push_back(t.weight);
     Wfq q(arb, w);
-    struct Job { Cmd c; double enq, sent; };
-    struct Run { double end; Job j; };
+    struct Job { Cmd c; double enq = 0, sent = 0; };
+    struct Run { double end = 0; Job j; };
     struct Later { bool operator()(const Run& a, const Run& b) const { return a.end > b.end; } };
     std::priority_queue<Run, std::vector<Run>, Later> busy;
     std::deque<Job> fifo;

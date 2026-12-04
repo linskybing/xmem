@@ -61,10 +61,10 @@ public:
         if (n == 2)
             prp2 = piece[1];
         else if (n > 2) {
-            memcpy(q->list[id], piece + 1, (n - 1) * 8);
+            memcpy(q->list[id], piece + 1, (n - 1) * sizeof(uint64_t));
             prp2 = q->list_bus[id];
         }
-        uint32_t* e = q->sq + q->tail * 16;
+        uint32_t* e = q->sq + 16ul * q->tail;
         memset(e, 0, 64);
         e[0] = uint32_t(c.op) | id << 16;
         e[1] = nsid_;
@@ -112,7 +112,8 @@ private:
     {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
-        if ((xm_ = open("/dev/xmem", O_RDWR)) < 0)
+        xm_ = open("/dev/xmem", O_RDWR);
+        if (xm_ < 0)
             throw std::runtime_error("cpu issuer: open /dev/xmem");
         const int r = open(("/sys/bus/pci/devices/" + bdf + "/resource0").c_str(), O_RDWR | O_SYNC);
         if (r < 0)
@@ -122,7 +123,7 @@ private:
             close(r);
             throw std::runtime_error("cpu issuer: map BAR0");
         }
-        const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
+        const size_t stride = size_t{4} << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
         munmap(regs, 4096);
         db_len_ = ((2 * (qid0 + nq) + 2) * stride + 4095) / 4096 * 4096;
         db_ = (uint8_t*) mmap(nullptr, db_len_, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
@@ -130,7 +131,7 @@ private:
         if (db_ == MAP_FAILED)
             throw std::runtime_error("cpu issuer: map doorbells");
         // per queue: SQ page, CQ page, then one PRP-list page per command slot
-        const size_t per = (2 + depth) * 4096;
+        const size_t per = 4096ul * (2 + depth);
         host_len_ = nq * per;
         host_ = (uint8_t*) aligned_alloc(4096, host_len_);
         if (!host_)
@@ -143,12 +144,12 @@ private:
         for (unsigned k = 0; k < nq; k++) {
             Q q{};
             q.qid = uint16_t(qid0 + k);
-            q.sq = (uint32_t*) (host_ + k * per);
-            q.cq = (const volatile uint32_t*) (host_ + k * per + 4096);
-            q.sq_db = (volatile uint32_t*) (db_ + 2 * q.qid * stride);
-            q.cq_db = (volatile uint32_t*) (db_ + (2 * q.qid + 1) * stride);
+            q.sq = reinterpret_cast<uint32_t*>(host_ + k * per);
+            q.cq = reinterpret_cast<const volatile uint32_t*>(host_ + k * per + 4096);
+            q.sq_db = reinterpret_cast<volatile uint32_t*>(db_ + 2ul * q.qid * stride);
+            q.cq_db = reinterpret_cast<volatile uint32_t*>(db_ + (2 * q.qid + 1) * stride);
             for (unsigned b = 0; b < depth; b++) {
-                q.list.push_back((uint64_t*) (host_ + k * per + (2 + b) * 4096));
+                q.list.push_back(reinterpret_cast<uint64_t*>(host_ + k * per + 4096ul * (2 + b)));
                 q.list_bus.push_back(bus[(k * per) / 4096 + 2 + b]);
                 q.free.push_back(b);
             }
@@ -171,10 +172,10 @@ private:
     }
 
     struct Q {
-        uint16_t qid;
-        uint32_t* sq;
-        const volatile uint32_t* cq;
-        volatile uint32_t *sq_db, *cq_db;
+        uint16_t qid = 0;
+        uint32_t* sq = nullptr;
+        const volatile uint32_t* cq = nullptr;
+        volatile uint32_t *sq_db = nullptr, *cq_db = nullptr;
         unsigned tail = 0, head = 0, phase = 1;
         std::vector<uint64_t*> list;
         std::vector<uint64_t> list_bus;

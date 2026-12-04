@@ -70,6 +70,10 @@ struct cache {                 // passed by value to kernels
 // lane waits forever.
 __device__ inline unsigned ballot(unsigned mask, bool pred) { return __ballot_sync(mask, pred) & mask; }
 
+// The intrinsics take lane numbers as int; ours are unsigned.
+__device__ inline unsigned first_lane(unsigned mask) { return __ffs(static_cast<int>(mask)) - 1; }
+template <class T> __device__ inline T shfl(unsigned mask, T v, unsigned lane) { return __shfl_sync(mask, v, static_cast<int>(lane)); }
+
 __device__ inline void count(const cache& c, int k, unsigned long long n = 1)
 {
     atomicAdd(&c.count[sm_id() % SHARDS * 4 + k], n);
@@ -150,9 +154,12 @@ __device__ inline bool lock(const cache& c, uint64_t p, uint32_t s)
 __device__ inline void publish(const cache& c, uint64_t p, uint32_t to, unsigned refs = 0)
 {
     __threadfence();
-    for (unsigned long long w = vload(c.where[p]), seen;; w = seen)
-        if ((seen = atomicCAS(&c.where[p], w, ((w & ~LOC) + refs * REF) | to)) == w)
+    for (unsigned long long w = vload(c.where[p]);;) {
+        const unsigned long long seen = atomicCAS(&c.where[p], w, ((w & ~LOC) + refs * REF) | to);
+        if (seen == w)
             return;
+        w = seen;
+    }
 }
 
 // Makes claimed slot i hold page p with n references for the caller; used: the clock's second chance.
@@ -170,19 +177,23 @@ __device__ inline void install(const cache& c, uint32_t i, uint64_t p, unsigned 
 __device__ inline void copy_page(uint8_t* dst, const uint8_t* src, size_t bytes, unsigned mask, bool sys)
 {
     const unsigned n = __popc(mask), r = __popc(mask & ((1u << lane_id()) - 1));
-    const uint4* s = (const uint4*) src;
-    uint4* d = (uint4*) dst;
+    const uint4* s = reinterpret_cast<const uint4*>(src);
+    uint4* d = reinterpret_cast<uint4*>(dst);
     const size_t chunks = bytes / 16;
-    for (size_t k = r; k < chunks; k += n * 8) {
+    for (size_t k = r; k < chunks; k += static_cast<size_t>(n * 8)) {
         uint4 v[8];
 #pragma unroll
-        for (int u = 0; u < 8; u++)
-            if (k + u * n < chunks)
-                v[u] = __ldcg(s + k + u * n);
+        for (int u = 0; u < 8; u++) {
+            const size_t at = k + static_cast<size_t>(u * n);  // u * n <= 7 * 32
+            if (at < chunks)
+                v[u] = __ldcg(s + at);
+        }
 #pragma unroll
-        for (int u = 0; u < 8; u++)
-            if (k + u * n < chunks)
-                __stcg(d + k + u * n, v[u]);
+        for (int u = 0; u < 8; u++) {
+            const size_t at = k + static_cast<size_t>(u * n);
+            if (at < chunks)
+                __stcg(d + at, v[u]);
+        }
     }
     sys ? __threadfence_system() : __threadfence();
     __syncwarp(mask);
@@ -242,7 +253,8 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
                     s = 1;
                 else if (dirty && !failed) {
                     __threadfence_system();  // in-place writes, fenced at GPU scope, before the SSD reads the page
-                    if (!(s = io(c, NVME_WRITE, o - 1, c.n1 + j)))
+                    s = io(c, NVME_WRITE, o - 1, c.n1 + j);
+                    if (!s)
                         count(c, SSD_WRITES);
                 }
                 if (s && s != TIMEOUT)
@@ -258,8 +270,9 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
             else if (!got && step >= 2 * c.n2 + 64 && !vload(*c.error))
                 got = 3;  // two turns found none to take (shadows, promotions, readers): none now
         }
-        if ((got = __shfl_sync(mask, got, leader)))
-            return got == 2 ? CLAIMED : got == 3 ? NO_ROOM : __shfl_sync(mask, j, leader);
+        got = shfl(mask, got, leader);
+        if (got)
+            return got == 2 ? CLAIMED : got == 3 ? NO_ROOM : shfl(mask, j, leader);
     }
 }
 
@@ -295,8 +308,11 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
             }
         }
     }
-    if (from_vram && lane_id() == leader && dirty && !(s = io(c, NVME_WRITE, q, i)))
-        count(c, SSD_WRITES);
+    if (from_vram && lane_id() == leader && dirty) {
+        s = io(c, NVME_WRITE, q, i);
+        if (!s)
+            count(c, SSD_WRITES);
+    }
     if (lane_id() == leader && s == TIMEOUT) {
         c.l1_owner[i] = q + 1;
         publish(c, q, L1 | i, 1);
@@ -305,7 +321,7 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
         publish(c, q, to);
     }
     __syncwarp(mask);
-    return __shfl_sync(mask, s, leader) != TIMEOUT;
+    return shfl(mask, s, leader) != TIMEOUT;
 }
 
 // Claims an L1 slot by clock (the policy says which pages the hand passes: l1_spare), within 2 * n1 steps of the
@@ -329,9 +345,9 @@ __device__ inline uint32_t l1_victim(const cache& c, unsigned mask, unsigned lea
                 got = 1, q = o - 1;
             }
         }
-        q = __shfl_sync(mask, q, leader);
-        if (__shfl_sync(mask, got, leader))
-            return __shfl_sync(mask, i, leader);
+        q = shfl(mask, q, leader);
+        if (shfl(mask, got, leader))
+            return shfl(mask, i, leader);
     }
     return CLAIMED;
 }
@@ -381,8 +397,8 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
             count(c, act == 1 ? L1_HITS : L2_HITS);
         }
     }
-    act = __shfl_sync(mask, act, h);
-    s = __shfl_sync(mask, s, h);
+    act = shfl(mask, act, h);
+    s = shfl(mask, s, h);
     if (act != 2)
         return act == 1 ? IN_L1 : act == 3 ? IN_L2 : BUSY_NOW;
     uint32_t q, slot = l1_victim(c, mask, h, q);
@@ -418,7 +434,7 @@ template <class T> __device__ inline T landed(T v)
     static_assert(sizeof(T) <= 8, "scalar T");
     unsigned long long b = 0;
     memcpy(&b, &v, sizeof(T));
-    b = __shfl_sync(__activemask(), b, lane_id());
+    b = shfl(__activemask(), b, lane_id());
     memcpy(&v, &b, sizeof(T));
     return v;
 }
@@ -427,7 +443,7 @@ template <class T> __device__ inline T landed(T v)
 template <class T>
 __device__ inline void touch(const cache& c, uint32_t i, uint64_t byte, T& v, bool store, bool l2 = false)
 {
-    volatile T* x = (volatile T*) ((l2 ? c.l2 : c.l1) + ((size_t) i << c.shift) + (byte & (page_bytes(c) - 1)));
+    volatile T* x = reinterpret_cast<volatile T*>((l2 ? c.l2 : c.l1) + (static_cast<size_t>(i) << c.shift) + (byte & (page_bytes(c) - 1)));
     if (store) {
         *x = v;
         if (l2 || vload(c.l1_dirty[i]) != BAD)  // the rest of a page that was not read is not data to write back
@@ -459,7 +475,7 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
         return;
     }
     const unsigned mask = __activemask(), lane = lane_id();
-    const unsigned group = __match_any_sync(mask, p), head = __ffs(group) - 1;  // lanes on the same page
+    const unsigned group = __match_any_sync(mask, p), head = first_lane(group);  // lanes on the same page
     // SSD reads a warp keeps in flight: its share of L1 (each holds a claimed slot), between 4 and 32
     const unsigned batch = max(4u, min(32u, c.n1 / (8 * (gridDim.x * blockDim.x / 32 + 1))));
     const unsigned refs = KEEP ? __popc(group) : 1;
@@ -472,21 +488,25 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
             i = s & ~TIER;
             if (!c.l1_used[i])
                 c.l1_used[i] = 1;
-        } else if ((s & TIER) == L2 && use == ELEMENT &&
-                   (h = vload(c.l2_hits[s & ~TIER])) % L2_REF < policy::PROMOTE) {
-            i = s & ~TIER, in_l2 = true;
-            c.l2_hits[i] = (h + min(32u, (unsigned) policy::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
-            f = vload(c.freq[p]);
-        } else
-            unref(c, p, refs);
+        } else {
+            const bool l2_element = (s & TIER) == L2 && use == ELEMENT;
+            if (l2_element)
+                h = vload(c.l2_hits[s & ~TIER]);
+            if (l2_element && h % L2_REF < policy::PROMOTE) {
+                i = s & ~TIER, in_l2 = true;
+                c.l2_hits[i] = (h + min(32u, (unsigned) policy::visit(KEEP, refs))) | L2_REF;  // a lost update only delays the promotion
+                f = vload(c.freq[p]);
+            } else
+                unref(c, p, refs);
+        }
     }
-    i = __shfl_sync(mask, i, head);
-    in_l2 = __shfl_sync(mask, in_l2, head);
+    i = shfl(mask, i, head);
+    in_l2 = shfl(mask, in_l2, head);
     const unsigned hits = ballot(mask, lane == head && i != CLAIMED && !in_l2),
                    l2hits = ballot(mask, lane == head && in_l2);
-    if (lane == __ffs(mask) - 1 && hits)
+    if (lane == first_lane(mask) && hits)
         count(c, L1_HITS, __popc(hits));
-    if (lane == __ffs(mask) - 1 && l2hits)
+    if (lane == first_lane(mask) && l2hits)
         count(c, L2_HITS, __popc(l2hits));
     if (i != CLAIMED)
         touch(c, i, byte, v, store, in_l2);
@@ -499,11 +519,11 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
     for (unsigned miss = ballot(mask, lane == head && i == CLAIMED); miss;) {
         unsigned got = 0, reads = 0;
         for (unsigned t = miss; t && __popc(reads) < batch; t &= t - 1) {
-            const unsigned h = __ffs(t) - 1, r = claim(c, p, mask, h, i, refs, use == WHOLE, use == ELEMENT);
+            const unsigned h = first_lane(t), r = claim(c, p, mask, h, i, refs, use == WHOLE, use == ELEMENT);
             if (r == NO_SLOT)
                 break;
             if (r == IN_L1 || r == IN_L2) {  // use it and let it go at once, so the warp never pins many slots
-                const uint32_t s = __shfl_sync(mask, i, h);
+                const uint32_t s = shfl(mask, i, h);
                 if (head == h)
                     touch(c, s, byte, v, store, r == IN_L2);
                 if (lane == h)
@@ -539,9 +559,9 @@ __device__ inline void access(const cache& c, uint64_t idx, T& v, bool store, ui
                 i = CLAIMED;
             }
             bool stop = false;
-            if (lane == __ffs(mask) - 1)
+            if (lane == first_lane(mask))
                 stop = give_up(c, t0);
-            if (__shfl_sync(mask, stop, __ffs(mask) - 1)) {
+            if (shfl(mask, stop, first_lane(mask))) {
                 if (miss >> lane & 1)
                     i = BUSY;  // nothing done for its group
                 break;
@@ -592,7 +612,7 @@ public:
     {
         const uint64_t byte = idx * sizeof(T);
         if (byte >> c_.shift == page_)
-            return *(volatile T*) (data_ + (byte & (page_bytes(c_) - 1)));
+            return *reinterpret_cast<volatile T*>(data_ + (byte & (page_bytes(c_) - 1)));
         T v{};
         if (in_range(c_, byte >> c_.shift))
             take(idx, v, ELEMENT);
@@ -611,7 +631,7 @@ public:
         while (byte >> c_.shift != page_ || in_l2_)  // a page held in place in L2 is taken again, into L1
             if (!take(byte, v, WHOLE))  // retried while L1 has no slot to give
                 return nullptr;
-        return (const T*) data_;
+        return reinterpret_cast<const T*>(data_);
     }
 
     // The page holding element idx if it is in L1 now, held as by page; nullptr (holding nothing) otherwise, for a
@@ -620,11 +640,11 @@ public:
     {
         const uint64_t p = idx * sizeof(T) >> c_.shift;
         if (p == page_ && !in_l2_)
-            return (const T*) data_;
+            return reinterpret_cast<const T*>(data_);
         release();
         if (!in_range(c_, p))
             return nullptr;
-        const unsigned mask = __activemask(), g = __match_any_sync(mask, p), head = __ffs(g) - 1;
+        const unsigned mask = __activemask(), g = __match_any_sync(mask, p), head = first_lane(g);
         uint32_t s = 0;
         if (lane_id() == head) {
             s = ref(c_, p, __popc(g), true);
@@ -633,14 +653,14 @@ public:
             else if (!c_.l1_used[s & ~TIER])
                 c_.l1_used[s & ~TIER] = 1;
         }
-        s = __shfl_sync(mask, s, head);
+        s = shfl(mask, s, head);
         const unsigned hits = ballot(mask, lane_id() == head && (s & TIER) == L1);
-        if (hits && lane_id() == __ffs(mask) - 1)
+        if (hits && lane_id() == first_lane(mask))
             count(c_, L1_HITS, __popc(hits));
         if ((s & TIER) != L1)
             return nullptr;
         page_ = p, data_ = c_.l1 + ((size_t) (s & ~TIER) << c_.shift), in_l2_ = false;
-        return (const T*) data_;
+        return reinterpret_cast<const T*>(data_);
     }
 
     // The page holding element idx, held as by page and marked dirty, for the caller to overwrite whole with its own
@@ -656,7 +676,7 @@ public:
             if (!take(byte, v, OVERWRITE))
                 return nullptr;
         while (byte >> c_.shift != page_);
-        return (T*) data_;
+        return reinterpret_cast<T*>(data_);
     }
 
 private:
@@ -678,7 +698,7 @@ private:
     {
         __threadfence();  // this lane's reads of the page have returned (see landed)
         const unsigned g = __match_any_sync(__activemask(), page_);
-        if (page_ != NONE && lane_id() == __ffs(g) - 1)
+        if (page_ != NONE && lane_id() == first_lane(g))
             unref(c_, page_, __popc(g));
         page_ = NONE;
     }
@@ -708,10 +728,10 @@ public:
     {
         finish();
         const uint64_t p = idx * sizeof(T) >> c_.shift;
-        const unsigned mask = __activemask(), lane = lane_id(), head = __ffs(__match_any_sync(mask, p)) - 1;
+        const unsigned mask = __activemask(), lane = lane_id(), head = first_lane(__match_any_sync(mask, p));
         const bool on_ssd = lane == head && p < c_.pages && (uint32_t) vload(c_.where[p]) == SSD;
         for (unsigned t = ballot(mask, on_ssd); t; t &= t - 1) {
-            const unsigned h = __ffs(t) - 1;
+            const unsigned h = first_lane(t);
             uint32_t i = CLAIMED;
             const unsigned r = claim(c_, p, mask, h, i, 1, false);
             if (lane == h && r == IN_L1)  // cached meanwhile: claim took a reference
@@ -796,7 +816,7 @@ __global__ void flush_l2(cache c)
 // Commits each drive's volatile write cache, after the writes before it completed. One thread per drive.
 __global__ void flush_ssd(cache c)
 {
-    if (const unsigned s = nvme_io(c.q[threadIdx.x * c.nq], c.nsid[threadIdx.x], NVME_FLUSH, 0, 1, 0, 0))
+    if (const unsigned s = nvme_io(c.q[static_cast<size_t>(threadIdx.x * c.nq)], c.nsid[threadIdx.x], NVME_FLUSH, 0, 1, 0, 0))
         atomicCAS(c.error, 0, s);
 }
 
@@ -847,7 +867,7 @@ inline void log_write_ordering()
 inline uint32_t page_shift_of(std::optional<uint64_t> bytes)
 {
     const uint64_t b = bytes.value_or(MPS);
-    if (b < 512 || b > PRP_LIST / 8 * MPS || (b & (b - 1)))
+    if (b < 512 || b > uint64_t{PRP_LIST} / 8 * MPS || (b & (b - 1)))
         throw std::runtime_error("xmem: XMEM_PAGE must be a power of two from 512 to 65536");
     return __builtin_ctzl(b);
 }
@@ -864,7 +884,7 @@ inline size_t pieces(const cache& c, size_t n)
 // Host RAM the PRP lists need: none up to 8 KiB pages (PRP1 and PRP2 cover them), else PRP_LIST per slot and drive.
 inline size_t prp_list_bytes(const cache& c)
 {
-    return c.shift > 13 ? (c.nd * (c.n1 + c.n2) * (size_t) PRP_LIST + MPS - 1) / MPS * MPS : 0;
+    return c.shift > 13 ? (size_t{PRP_LIST} * c.nd * (c.n1 + c.n2) + MPS - 1) / MPS * MPS : 0;
 }
 
 // Uploads each slot's PRP1 and PRP2 for every drive (nd, n1, n2, shift set). piece: per drive, as it addresses them,
@@ -875,7 +895,7 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 {
     const size_t page = page_bytes(c), n = page / MPS, slots = c.n1 + c.n2, per = piece.size() / c.nd;
     const size_t list_pieces = prp_list_bytes(c) / MPS;
-    std::vector<uint64_t> v(c.nd * 2 * slots);
+    std::vector<uint64_t> v(2 * slots * c.nd);
     for (size_t d = 0; d < c.nd; d++)
         for (size_t s = 0; s < slots; s++) {
             const size_t at = (s < c.n1 ? s : s - c.n1) * page, k = d * per + (s < c.n1 ? 0 : pieces(c, c.n1)) + at / MPS;
@@ -899,7 +919,7 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
 // Bytes of each array alloc_state allocates, in its order, for pages pages and n1 / n2 slots.
 inline std::array<size_t, 13> state_arrays(uint64_t pages, size_t n1, size_t n2)
 {
-    return {pages * 8, pages, n1 * 4, n1 * 4, n1, n1, n1 * 4, n2 * 4, n2, n2, 16, SHARDS * 32, 4};
+    return {pages * 8, pages, n1 * 4, n1 * 4, n1, n1, n1 * 4, n2 * 4, n2, n2, 16, 32ul * SHARDS, 4};
 }
 
 // VRAM the cache state takes: alloc_state's arrays (16 B aligned each) and set_slots' PRP1 and PRP2 of every slot,

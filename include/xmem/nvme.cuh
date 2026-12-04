@@ -37,7 +37,7 @@ struct nvme_queue {                // in VRAM; zero everything but the pointers
     int dead;                      // set by a timeout: later commands fail at once (see timed_out)
 };
 
-template <class T> __device__ inline T vload(const T& x) { return *(const volatile T*) &x; }
+template <class T> __device__ inline T vload(const T& x) { return *static_cast<const volatile T*>(&x); }
 
 // Takes the new completions, at most QD - 1 (as many as a controller may post past the head doorbell, so one call ends
 // even with a controller that ignores the doorbell); caller holds cq_lock.

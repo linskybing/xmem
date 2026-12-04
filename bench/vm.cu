@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "../tests/check.h"
+#include "xmem/drives.h"
 #include "xmem/emu.cuh"
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
@@ -115,14 +115,14 @@ static int run(int argc, char** argv)
         return 2;
     }
     const bool io = mode == 4;
-    const uint64_t iops = arg_u64(argc, argv, 10, 0), mbps = arg_u64(argc, argv, 11, 0);
-    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
-               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
-               nq = static_cast<uint32_t>(arg_u64(argc, argv, 7, 0, 1, UINT32_MAX)),
-               reps = static_cast<uint32_t>(arg_u64(argc, argv, 9, 0, 1, UINT32_MAX));
-    const uint64_t ws = arg_u64(argc, argv, 4, 0, 1), lat = arg_u64(argc, argv, 8, 0);
-    const auto threads = static_cast<unsigned>(arg_u64(argc, argv, 5, 0, 1, UINT32_MAX)),
-               reads = static_cast<unsigned>(arg_u64(argc, argv, 6, 0, 0, UINT32_MAX));
+    const uint64_t iops = xmem::arg_u64(argc, argv, 10, 0), mbps = xmem::arg_u64(argc, argv, 11, 0);
+    const auto n1 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
+               nq = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 7, 0, 1, UINT32_MAX)),
+               reps = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 9, 0, 1, UINT32_MAX));
+    const uint64_t ws = xmem::arg_u64(argc, argv, 4, 0, 1), lat = xmem::arg_u64(argc, argv, 8, 0);
+    const auto threads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 5, 0, 1, UINT32_MAX)),
+               reads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 6, 0, 0, UINT32_MAX));
     try {
         emu_device d(n1, n2, nq, ws);
         pattern<<<1024, 256>>>(d.c, d.disk, ws);

@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include "check.h"
+
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci 0: physical; va: STOCK=1
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
@@ -24,26 +26,26 @@ struct xmem_rw { uint64_t pa, val; uint32_t write; };
 #define XMEM_RW _IOWR('x', 2, xmem_rw)
 #define XMEM_HOST _IOW('x', 3, xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem_queue)
-#define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
+static constexpr uint64_t HOST_BYTES = 4ull * 4096;
 static const uint64_t PAGE = 64 << 10, WORDS = PAGE / 8;  // one probed word per 64 KiB P2P page
 
 __global__ void check(const uint64_t* d, uint64_t pages, unsigned long long* bad)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages; i += gridDim.x * blockDim.x)
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages; i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
         if (d[i * WORDS + i % WORDS] != (0xC0DE000000000000ULL | i))
             atomicAdd(bad, 1ULL);
 }
 
 __global__ void fill(uint64_t* d, uint64_t pages)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages; i += gridDim.x * blockDim.x)
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages; i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
         d[i * WORDS + (i + 1) % WORDS] = 0xF00D000000000000ULL | i;
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
-    const size_t size = (size_t) (argc > 1 ? atoi(argv[1]) : 64) << 20, pages = size / PAGE;
+    const size_t size = static_cast<size_t>(xmem::arg_u64(argc, argv, 1, 64, 1)) << 20, pages = size / PAGE;
 
     CUdevice dev;
     CUcontext ctx;
@@ -105,8 +107,8 @@ int main(int argc, char** argv)
 
     // 3. host pages: the bus addresses are the pages' physical addresses (IOMMU off or passthrough)
     uint64_t *host, hpa[4];
-    CK(cudaHostAlloc(&host, 4 * 4096, cudaHostAllocMapped) == cudaSuccess);
-    xmem_host hp{(uint64_t) host, 4 * 4096, (uint64_t) hpa};
+    CK(cudaHostAlloc(&host, HOST_BYTES, cudaHostAllocMapped) == cudaSuccess);
+    xmem_host hp{(uint64_t) host, HOST_BYTES, (uint64_t) hpa};
     CK(ioctl(x, XMEM_HOST, &hp) == 0);
     const int pm = open("/proc/self/pagemap", O_RDONLY);
     size_t hwrong = 0;
@@ -118,10 +120,9 @@ int main(int argc, char** argv)
     printf("host pages pinned: %zu of 4 addresses differ from pagemap\n", hwrong);
 
     // 4. queue requests the module must refuse before reaching any controller
-    int bus, devno, dom;
     char id[32];
-    CK(cuDeviceGetPCIBusId(id, sizeof(id), dev) == CUDA_SUCCESS && sscanf(id, "%x:%x:%x", &dom, &bus, &devno) == 3);
-    const uint32_t gpu = dom << 16 | bus << 8 | devno << 3;
+    uint32_t gpu = 0;
+    CK(cuDeviceGetPCIBusId(id, sizeof(id), dev) == CUDA_SUCCESS && xmem::pci_id(id, gpu));
     xmem_queue unpinned{gpu, 100, 64, 0, pa[0]};
     const bool unpinned_refused = ioctl(x, XMEM_QUEUE, &unpinned) != 0 && errno == EINVAL;
     // 5. the same memory mapped for a DMA device (the GPU's own PCI function stands in for the SSD); a device that
@@ -130,7 +131,7 @@ int main(int argc, char** argv)
     const size_t part = std::min<size_t>(size, 2 << 20), parts = part / PAGE;  // BAR1 holds the first pin already
     std::vector<uint64_t> dpa(parts + 16), dhpa(4), back(part / 8);
     xmem_pin dpin{fd, 0, part, (uint64_t) dpa.data(), gpu, 0, (uint64_t) va};
-    xmem_host dhp{(uint64_t) host, 4 * 4096, (uint64_t) dhpa.data(), gpu, 0};
+    xmem_host dhp{(uint64_t) host, HOST_BYTES, (uint64_t) dhpa.data(), gpu, 0};
     const bool mapped = ioctl(x, XMEM_PIN, &dpin) == 0 && ioctl(x, XMEM_HOST, &dhp) == 0;
     xmem_queue not_nvme{gpu, 100, 64, dhpa[0], dpa[0]};  // rings mapped for that device, which is no controller
     const bool refused = unpinned_refused && mapped && ioctl(x, XMEM_QUEUE, &not_nvme) != 0 && errno == ENODEV;
@@ -162,4 +163,14 @@ int main(int argc, char** argv)
     bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused;
     printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "pins: %s\n", e.what());
+        return 1;
+    }
 }

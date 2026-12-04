@@ -29,10 +29,10 @@ static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // the emulator's kernel never ends: load ours first
     CK(argc > 1);
-    const uint64_t pages = arg_u64(argc, argv, 1, 0), per_put = arg_u64(argc, argv, 3, 4096, 1);
+    const uint64_t pages = xmem::arg_u64(argc, argv, 1, 0), per_put = xmem::arg_u64(argc, argv, 3, 4096, 1);
     xmem::store::sizes s;
     if (argc > 2 && strcmp(argv[2], "auto") != 0)
-        s.l2 = arg_u64(argc, argv, 2, 0);
+        s.l2 = xmem::arg_u64(argc, argv, 2, 0);
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
     size_t free0, free1, total;
     CK(cudaMemGetInfo(&free0, &total) == cudaSuccess);

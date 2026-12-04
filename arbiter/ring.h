@@ -27,7 +27,7 @@ constexpr uint16_t REJECTED = 0xffff;
 template <class T, unsigned N> struct Ring {
     static_assert((N & (N - 1)) == 0 && std::is_trivially_copyable_v<T>, "power-of-two capacity, plain entries");
     std::atomic<uint64_t> head{0}, tail{0};  // consumer advances head, producer advances tail
-    T slot[N];
+    T slot[N] = {};
 
     bool push(const T& x)
     {

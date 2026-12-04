@@ -1,13 +1,15 @@
 // The path registry and configuration parsing (xmem/registry.h) and the emu path's faults and pacing; no device.
-#include <cassert>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 
+#include "check.h"
 #include "fake_sysfs.h"
 #include "xmem/drives.h"
 #include "xmem/paths/emu.h"
+
+constexpr size_t SLOT = 4096;  // emu path's page size by default
 
 template <class E, class F> static bool throws(F&& f, const char* text = "")
 {
@@ -19,43 +21,43 @@ template <class E, class F> static bool throws(F&& f, const char* text = "")
     return false;
 }
 
-int main()
+static int run()
 {
     // XMEM_PART and XMEM_QUEUES: no partition, an empty item, too many, no queue and more than 16 over all are refused;
     // so are more per-SSD values than SSDs
     for (const char* bad : {"", ",b", "a,,b", "a,", "a,b,c,d,e,f,g,h,i"}) {
         setenv("XMEM_PART", bad, 1);
-        assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+        CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
     }
     unsetenv("XMEM_PART");
-    assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+    CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
     setenv("XMEM_PART", "a,b,c", 1);
-    assert(xmem::parts() == std::vector<std::string>({"a", "b", "c"}) && xmem::env_list("XMEM_NVME").empty());
+    CK(xmem::parts() == std::vector<std::string>({"a", "b", "c"}) && xmem::env_list("XMEM_NVME").empty());
     setenv("XMEM_QID", "9,9", 1);
-    assert(xmem::env_list("XMEM_QID", 2).size() == 2);
-    assert(throws<std::runtime_error>([] { xmem::env_list("XMEM_QID", 1); }, "XMEM_QID"));
+    CK(xmem::env_list("XMEM_QID", 2).size() == 2);
+    CK(throws<std::runtime_error>([] { xmem::env_list("XMEM_QID", 1); }, "XMEM_QID"));
     unsetenv("XMEM_QID");
     unsetenv("XMEM_QUEUES");
-    assert(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
+    CK(xmem::queues_per_drive(1) == 8 && xmem::queues_per_drive(2) == 8 && xmem::queues_per_drive(3) == 5);
     for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"}) {
         setenv("XMEM_QUEUES", bad, 1);
-        assert(throws<std::runtime_error>([] { xmem::queues_per_drive(2); }, "XMEM_QUEUES"));
+        CK(throws<std::runtime_error>([] { xmem::queues_per_drive(2); }, "XMEM_QUEUES"));
     }
     setenv("XMEM_QUEUES", "8", 1);
-    assert(xmem::queues_per_drive(2) == 8);
+    CK(xmem::queues_per_drive(2) == 8);
     uint64_t x = 0;
-    assert(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
+    CK(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
     setenv("XMEM_QUEUES", "0x4", 1);
-    assert(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
+    CK(xmem::queues_per_drive(2) == 4);  // decimal or 0x, as XMEM_PATHS numbers; 010 above is ten, not octal 8
     for (const char* bad : {"a/b", "..", ".", "../nvme0n1"}) {  // names leave /sys/class/block and /dev
         setenv("XMEM_PART", bad, 1);
-        assert(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
+        CK(throws<std::runtime_error>([] { xmem::parts(); }, "XMEM_PART"));
     }
     uint32_t id = 0;
-    assert(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
+    CK(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
     for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", "", " 0:3:0.0", "-1:3:0.0",
                             "0:1:0.0", "0000: 01:00.0", "0000:+1:00.0", "0000:0x1:00.0", "0000:01:00.0 "})
-        assert(!xmem::pci_id(bad, id));
+        CK(!xmem::pci_id(bad, id));
     {  // probe: a namespace, its partition, a multipath head; the controller must be the namespace's
         namespace fs = std::filesystem;
         fake_sysfs s;
@@ -82,86 +84,86 @@ int main()
         fs::create_directory_symlink(head / "nvme1n2", r / "class/block/nvme1n2");
         const std::string sys = r.string();
         auto n = xmem::probe(sys, "nvme0n1", "");
-        assert(n.bdf == "0000:01:00.0" && n.pci == 1u << 8 && n.nsid == 1 && n.lba0 == 0 && n.bytes == 2097152ull * 512 &&
+        CK(n.bdf == "0000:01:00.0" && n.pci == 1u << 8 && n.nsid == 1 && n.lba0 == 0 && n.bytes == 2097152ull * 512 &&
                n.lba_bytes == 512 && n.max_transfer == 131072 && n.linux_queues == 2);
         n = xmem::probe(sys, "nvme0n1p3", "0000:01:00.0");
-        assert(n.lba0 == 4096 && n.bytes == 1024 * 512 && n.linux_queues == 2);
-        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme0n1p3", "0000:02:00.0"); }, "not its controller"));
-        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", ""); }, "names no controller"));
-        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", "0000:02:00.0"); }, "names no controller"));  // other subsystem
+        CK(n.lba0 == 4096 && n.bytes == 1024ull * 512 && n.linux_queues == 2);
+        CK(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme0n1p3", "0000:02:00.0"); }, "not its controller"));
+        CK(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", ""); }, "names no controller"));
+        CK(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme1n2", "0000:02:00.0"); }, "names no controller"));  // other subsystem
         n = xmem::probe(sys, "nvme1n2", "0000:01:00.0");
-        assert(n.bdf == "0000:01:00.0" && n.nsid == 2 && n.linux_queues == -1);
-        assert(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme9n9", ""); }, "cannot read"));
+        CK(n.bdf == "0000:01:00.0" && n.nsid == 2 && n.linux_queues == -1);
+        CK(throws<std::runtime_error>([&] { xmem::probe(sys, "nvme9n9", ""); }, "cannot read"));
     }
-    assert(xmem::u64_in("7", "x", 1, 9) == 7 && throws<std::runtime_error>([] { xmem::u64_in("10", "COUNT", 1, 9); }, "COUNT"));
-    assert(xmem::f64_in("0.5", "s", 0) == 0.5 && throws<std::runtime_error>([] { xmem::f64_in("-1", "SECONDS", 0); }, "SECONDS"));
+    CK(xmem::u64_in("7", "x", 1, 9) == 7 && throws<std::runtime_error>([] { xmem::u64_in("10", "COUNT", 1, 9); }, "COUNT"));
+    CK(xmem::f64_in("0.5", "s", 0) == 0.5 && throws<std::runtime_error>([] { xmem::f64_in("-1", "SECONDS", 0); }, "SECONDS"));
     {
         char a0[] = "prog", a1[] = "12", a2[] = "x";
         char* av[] = {a0, a1, a2};
-        assert(xmem::arg_u64(3, av, 1, 5, 1, 99) == 12 && xmem::arg_u64(2, av, 2, 5) == 5);  // absent: the default
-        assert(throws<std::runtime_error>([&] { xmem::arg_u64(3, av, 2, 5); }, "argument 2"));
+        CK(xmem::arg_u64(3, av, 1, 5, 1, 99) == 12 && xmem::arg_u64(2, av, 2, 5) == 5);  // absent: the default
+        CK(throws<std::runtime_error>([&] { xmem::arg_u64(3, av, 2, 5); }, "argument 2"));
         setenv("XMEM_RANGE_TEST", "300", 1);
-        assert(throws<std::runtime_error>([] { xmem::env_u64("XMEM_RANGE_TEST", 0, 0, 255); }, "XMEM_RANGE_TEST"));
+        CK(throws<std::runtime_error>([] { xmem::env_u64("XMEM_RANGE_TEST", 0, 0, 255); }, "XMEM_RANGE_TEST"));
         unsetenv("XMEM_RANGE_TEST");
     }
     double f = 0;
-    assert(xmem::to_f64("2.5", f) && f == 2.5 && xmem::to_f64("1e3", f) && f == 1000);
+    CK(xmem::to_f64("2.5", f) && f == 2.5 && xmem::to_f64("1e3", f) && f == 1000);
     for (const char* bad : {"", " 1", "1 ", "1x", "inf", "nan", "1e999"})
-        assert(!xmem::to_f64(bad, f));
+        CK(!xmem::to_f64(bad, f));
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
     // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)
     setenv("XMEM_PART", "p1,p2", 1), setenv("XMEM_QUEUES", "0", 1);
     const xmem::drive_options o = xmem::drive_options::from_env();
-    assert(o.parts.size() == 2 && o.queues == 0u && !o.page && o.nvme.empty());
-    assert(throws<std::runtime_error>([&] { xmem::checked_queues(o.queues, 2); }, "XMEM_QUEUES"));  // 0 set is refused
-    assert(xmem::checked_queues(std::nullopt, 2) == 8);
-    assert(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
+    CK(o.parts.size() == 2 && o.queues == 0u && !o.page && o.nvme.empty());
+    CK(throws<std::runtime_error>([&] { xmem::checked_queues(o.queues, 2); }, "XMEM_QUEUES"));  // 0 set is refused
+    CK(xmem::checked_queues(std::nullopt, 2) == 8);
+    CK(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
 
     auto p = xmem::parse_paths("emu:page=8192,slots=16;;other");
-    assert(p.size() == 2 && p[0].first == "emu" && p[0].second.at("page") == "8192" && p[0].second.size() == 2);
-    assert(p[1].first == "other" && p[1].second.empty());
-    assert(xmem::parse_paths("").empty() && xmem::parse_paths(";;").empty());
+    CK(p.size() == 2 && p[0].first == "emu" && p[0].second.at("page") == "8192" && p[0].second.size() == 2);
+    CK(p[1].first == "other" && p[1].second.empty());
+    CK(xmem::parse_paths("").empty() && xmem::parse_paths(";;").empty());
     for (const char* bad : {":page=1", "emu:page", "emu:=1", "emu:page=1,page=2"})
-        assert(throws<std::invalid_argument>([&] { xmem::parse_paths(bad); }));
+        CK(throws<std::invalid_argument>([&] { xmem::parse_paths(bad); }));
 
-    assert(throws<std::invalid_argument>([] { xmem::open_path("nvme9", {}); }, "registered: ") &&
+    CK(throws<std::invalid_argument>([] { xmem::open_path("nvme9", {}); }, "registered: ") &&
            xmem::path_type_names().find("emu") != std::string::npos);
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pgae", "4096"}}); }, "unknown key(s) pgae"));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "4k"}}); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "-1"}}); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"slots", "0"}}); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"slots", "4294967296"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pgae", "4096"}}); }, "unknown key(s) pgae"));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "4k"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "-1"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"slots", "0"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"slots", "4294967296"}}); }));
 
     auto u = xmem::parse_uses("ssd:emu+dimm:0*2");
-    assert(u.size() == 2 && u[0].resource == "ssd:emu" && u[0].per_byte == 1 && u[1].resource == "dimm:0" && u[1].per_byte == 2);
-    assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*0"); }));
-    assert(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*x"); }));
+    CK(u.size() == 2 && u[0].resource == "ssd:emu" && u[0].per_byte == 1 && u[1].resource == "dimm:0" && u[1].per_byte == 2);
+    CK(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*0"); }));
+    CK(throws<std::invalid_argument>([] { xmem::parse_uses("dimm:0*x"); }));
     for (const char* bad : {"a++b", "+a", "a+", "*2", ""})
-        assert(throws<std::invalid_argument>([&] { xmem::parse_uses(bad); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", ""}}); }));
+        CK(throws<std::invalid_argument>([&] { xmem::parse_uses(bad); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", ""}}); }));
     xmem::config num = {{"a", "010"}, {"b", "0x10"}};
-    assert(xmem::take_u64(num, "a", 0) == 10 && xmem::take_u64(num, "b", 0) == 16);  // decimal or 0x, never octal
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", " 1"}}); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "18446744073709551616"}}); }));
-    assert(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pages", "0x8000000000000"}, {"page", "65536"}}); }));
+    CK(xmem::take_u64(num, "a", 0) == 10 && xmem::take_u64(num, "b", 0) == 16);  // decimal or 0x, never octal
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", " 1"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"page", "18446744073709551616"}}); }));
+    CK(throws<std::invalid_argument>([] { xmem::open_path("emu", {{"pages", "0x8000000000000"}, {"page", "65536"}}); }));
 
     // every fail_every-th move of the instance fails and leaves its slot alone; the next round still works
     auto e = xmem::open_path("emu", {{"pages", "64"}, {"slots", "16"}, {"batch", "10"}, {"fail_every", "3"}});
-    assert(e->wait() == 0);
+    CK(e->wait() == 0);
     std::vector<xmem::move> m;
     for (uint32_t i = 0; i < 10; i++)
         m.push_back({i, i});
-    e->slots()[2 * 4096] = 0x5a;  // move 3 (slot 2) fails: stays 0x5a; slot 0 reads page 0 (zeros)
+    e->slots()[2 * SLOT] = 0x5a;  // move 3 (slot 2) fails: stays 0x5a; slot 0 reads page 0 (zeros)
     e->slots()[0] = 0x5a;
     e->read(m.data(), m.size());
-    assert(e->wait() == 3 && e->slots()[2 * 4096] == 0x5a && e->slots()[0] == 0);
+    CK(e->wait() == 3 && e->slots()[2 * SLOT] == 0x5a && e->slots()[0] == 0);
     e->read(m.data(), m.size());
-    assert(e->wait() == 3);  // moves 12, 15, 18 of the instance
+    CK(e->wait() == 3);  // moves 12, 15, 18 of the instance
 
     // a written page twice in one round is refused; read twice into two slots is fine
     const xmem::move dup[2] = {{5, 0}, {5, 1}};
-    assert(throws<std::invalid_argument>([&] { dynamic_cast<xmem::writable&>(*e).write(dup, 2); }));
+    CK(throws<std::invalid_argument>([&] { dynamic_cast<xmem::writable&>(*e).write(dup, 2); }));
     e->read(dup, 2);
     e->wait();
 
@@ -172,8 +174,19 @@ int main()
         s.push_back({i, i});
     const double t0 = xmem::steady_seconds();
     slow->read(s.data(), s.size());
-    assert(xmem::steady_seconds() - t0 < 0.010);  // returned without waiting for the round
-    assert(slow->wait() == 0);
-    assert(slow->done() - t0 >= 0.020 + 32 * 4096 / 100e6 && slow->done() - t0 < 1.0);
+    CK(xmem::steady_seconds() - t0 < 0.010);  // returned without waiting for the round
+    CK(slow->wait() == 0);
+    CK(slow->done() - t0 >= 0.020 + 32 * 4096 / 100e6 && slow->done() - t0 < 1.0);
     std::puts("paths ok");
+    return 0;
+}
+
+int main()
+{
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "paths: %s\n", e.what());
+        return 1;
+    }
 }

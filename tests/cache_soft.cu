@@ -19,10 +19,10 @@
 #include <string>
 
 #define XMEM_TIMEOUT_NS 5'000'000'000ull  // faults() times commands out several times; 1 s made a 64 KiB run time out
+#include "check.h"
 #include "softnvme.h"
 #include "xmem/cache.cuh"
 
-#define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
 __host__ __device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
@@ -32,7 +32,7 @@ __host__ __device__ inline bool written(const xmem::cache& c, uint64_t p, unsign
 }
 __host__ __device__ inline uint64_t expect(const xmem::cache& c, uint64_t p, unsigned w, unsigned writers, bool after)
 {
-    const bool filled = p >= writers && p < 2 * writers;  // by fills
+    const bool filled = p >= writers && p < 2ull * writers;  // by fills
     return after && (written(c, p, w, writers) || filled) ? ~word(p, w) : word(p, w);
 }
 
@@ -77,7 +77,7 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
     for (unsigned r = 0; r < n; r++) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t first = (x >> 8) % (x % 4 ? c.n1 + c.n2 / 2 : pages) * words(c);
-        for (uint64_t k = first + xmem::lane_id(); k < first + 3 * words(c) && k < pages * words(c); k += 32)
+        for (uint64_t k = first + xmem::lane_id(); k < first + 3ull * words(c) && k < pages * words(c); k += 32)
             if (cur.read<uint64_t>(k) != expect(c, k / words(c), k % words(c), writers, true))
                 atomicAdd(wrong, 1ull);
     }
@@ -158,7 +158,7 @@ __global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong, 
 // group after another).
 __global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long long* apart)
 {
-    const uint64_t p = blockIdx.x * blockDim.x + threadIdx.x, other = gridDim.x * blockDim.x + p;
+    const uint64_t p = blockIdx.x * blockDim.x + threadIdx.x, other = static_cast<uint64_t>(gridDim.x) * blockDim.x + p;
     if (p / 32 % 2 && xmem::read<uint64_t>(c, other * words(c) + 1) != word(other, 1))
         atomicAdd(wrong, 1ull);
     xmem::ahead next(c);
@@ -180,7 +180,7 @@ __global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long l
 // written in place while the L2 hand evicts it): every write must reach the file.
 __global__ void rewrites(xmem::cache c, uint64_t pages, unsigned per, unsigned long long* wrong)
 {
-    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x, all = pages * per;
+    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = static_cast<uint64_t>(gridDim.x) * blockDim.x, all = pages * per;
     const uint64_t mine = (all - t + threads - 1) / threads;
     uint64_t x = t * 0x9E3779B97F4A7C15ull + 5;
     for (uint64_t r = 0; r < mine; r++) {
@@ -235,7 +235,7 @@ __global__ void read_then_page(xmem::cache c, unsigned long long* wrong)
     if (cur.read<uint64_t>(p * words(c) + xmem::lane_id()) != word(p, xmem::lane_id()))
         atomicAdd(wrong, 1ull);
     const uint64_t* d = cur.page<uint64_t>(p * words(c));
-    if ((const uint8_t*) d < c.l1 || (const uint8_t*) d >= c.l1 + ((size_t) c.n1 << c.shift))
+    if (reinterpret_cast<const uint8_t*>(d) < c.l1 || reinterpret_cast<const uint8_t*>(d) >= c.l1 + (static_cast<size_t>(c.n1) << c.shift))
         atomicAdd(wrong + 1, 1ull);  // not in L1
     else if (d[xmem::lane_id()] != word(p, xmem::lane_id()))
         atomicAdd(wrong, 1ull);
@@ -249,7 +249,7 @@ __global__ void fills(xmem::cache c, unsigned writers)
 {
     const unsigned warps = gridDim.x * blockDim.x / 32;
     xmem::cursor cur(c);
-    for (uint64_t p = writers + (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < 2 * writers; p += warps) {
+    for (uint64_t p = writers + (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < 2ull * writers; p += warps) {
         uint64_t* d = cur.fill<uint64_t>(p * words(c));
         for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
             d[w] = ~word(p, w);
@@ -267,14 +267,14 @@ __global__ void writes(xmem::cache c, unsigned writers)
 // Pages [first, first + n) through the cache: every word set to ~word (flipped) or checked against ~word or word.
 __global__ void flip(xmem::cache c, uint64_t first, uint64_t n)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += gridDim.x * blockDim.x) {
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
         const uint64_t p = first + i / words(c);
         xmem::write<uint64_t>(c, p * words(c) + i % words(c), ~word(p, i % words(c)));
     }
 }
 __global__ void check(xmem::cache c, uint64_t first, uint64_t n, bool flipped, unsigned long long* wrong)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += gridDim.x * blockDim.x) {
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words(c); i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
         const uint64_t p = first + i / words(c), w = word(p, i % words(c));
         if (xmem::read<uint64_t>(c, p * words(c) + i % words(c)) != (flipped ? ~w : w))
             atomicAdd(wrong, 1);
@@ -286,7 +286,7 @@ __global__ void sends(xmem::cache c, unsigned n, unsigned* status)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < n)
-        status[t] = xmem::nvme_io(c.q[0], c.nsid[0], xmem::NVME_WRITE, t * c.lbas, c.lbas, c.bus[t], c.bus[c.n1 + c.n2 + t]);
+        status[t] = xmem::nvme_io(c.q[0], c.nsid[0], xmem::NVME_WRITE, static_cast<uint64_t>(t) * c.lbas, c.lbas, c.bus[t], c.bus[c.n1 + c.n2 + t]);
 }
 
 __global__ void one_read(xmem::cache c, unsigned* status)
@@ -333,7 +333,7 @@ __global__ void past_end(xmem::cache c, unsigned long long* got_page)
 // Every word of pages 0 .. m-1, which L2 slots 0 .. m-1 hold from the start: ~word if dirty, else the file's word.
 __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long long* wrong)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < (uint64_t) m * words(c); i += gridDim.x * blockDim.x)
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < static_cast<uint64_t>(m) * words(c); i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
         if (xmem::read<uint64_t>(c, i) != (dirty ? ~word(i / words(c), i % words(c)) : word(i / words(c), i % words(c))))
             atomicAdd(wrong, 1);
 }
@@ -480,7 +480,7 @@ bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
         const xmem::cache& c = d.get();
         for (uint32_t j = 0; j < m; j++)  // L2 is mapped host memory: the host writes it directly (UVA)
             for (unsigned w = 0; w < words(c); w++)
-                ((uint64_t*) c.l2)[(uint64_t) j * words(c) + w] = dirty ? ~word(j, w) : word(j, w);
+                reinterpret_cast<uint64_t*>(c.l2)[static_cast<uint64_t>(j) * words(c) + w] = dirty ? ~word(j, w) : word(j, w);
         CK(xmem::adopt_l2(c, slot_page.data(), m, dirty) == cudaSuccess);
         unsigned long long* wrong;
         CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
@@ -512,7 +512,7 @@ void adopt_clean(const xmem::cache& c, uint32_t m)
     for (uint32_t j = 0; j < m; j++) {
         slot_page[j] = j;
         for (unsigned w = 0; w < words(c); w++)
-            ((uint64_t*) c.l2)[(uint64_t) j * words(c) + w] = word(j, w);
+            reinterpret_cast<uint64_t*>(c.l2)[static_cast<uint64_t>(j) * words(c) + w] = word(j, w);
     }
     CK(xmem::adopt_l2(c, slot_page.data(), m, false) == cudaSuccess);
 }
@@ -524,7 +524,7 @@ void adopt_clean(const xmem::cache& c, uint32_t m)
 bool races(size_t page_len)
 {
     const uint32_t n1 = 64, n2 = 256;
-    const uint64_t pages = 4 * n2;
+    const uint64_t pages = 4ull * n2;
     const unsigned per = std::min<size_t>(page_len / 8, 512);
     const int fd = patterned(pages, page_len);
     unsigned long long* wrong;
@@ -842,7 +842,8 @@ bool striped(size_t page_len)
     unsigned flushes[nd];
     for (unsigned d = 0; d < nd; d++) {
         std::string name = path;
-        CK((fd[d] = mkstemp(name.data())) >= 0);
+        fd[d] = mkstemp(name.data());
+        CK(fd[d] >= 0);
         unlink(name.c_str());
         for (uint64_t p = d; p < pages; p += nd) {
             for (unsigned w = 0; w < page.size(); w++)
@@ -880,14 +881,14 @@ bool striped(size_t page_len)
     return ok;
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
     const size_t page_len = (size_t) 1 << xmem::page_shift();
-    const uint32_t n1 = argc > 1 ? atoi(argv[1]) : 256, n2 = argc > 2 ? atoi(argv[2]) : 1024;
-    const uint64_t pages = argc > 3 ? atoll(argv[3]) : 8192;
-    const unsigned threads = argc > 4 ? atoi(argv[4]) : 4096, nreads = argc > 5 ? atoi(argv[5]) : 64,
-                   writers = std::min<uint64_t>(pages / 2, 2 * (n1 + n2));  // fills take the next as many
+    const uint32_t n1 = arg_u32(argc, argv, 1, 256), n2 = arg_u32(argc, argv, 2, 1024);
+    const uint64_t pages = xmem::arg_u64(argc, argv, 3, 8192, 1);
+    const unsigned threads = arg_u32(argc, argv, 4, 4096), nreads = arg_u32(argc, argv, 5, 64),
+                   writers = std::min<uint64_t>(pages / 2, 2ull * (n1 + n2));  // fills take the next as many
     const int fd = patterned(pages, page_len);
     std::vector<uint64_t> page(page_len / 8);
 
@@ -929,4 +930,14 @@ int main(int argc, char** argv)
                     races(page_len) && small_l2(page_len) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "cache_soft: %s\n", e.what());
+        return 1;
+    }
 }

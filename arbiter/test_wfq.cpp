@@ -31,14 +31,14 @@ static Config conf() { std::istringstream in(kConf); return parse_config(in); }
 static double rel(double share, double want) { return std::fabs(share - want) / want; }
 static double p99(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() * 99 / 100]; }
 // shares of device time; the drive's cost classes are `dev` (default: the arbiter's own)
-static std::vector<double> two(const Config& c, Tenant a, Tenant b, Opts o = {}, const std::vector<Class>* dev = nullptr)
+static std::vector<double> two(const Config& c, Tenant a, Tenant b, const Opts& o = {}, const std::vector<Class>* dev = nullptr)
 {
     return sim::shares(sim::run(c, dev ? *dev : c.classes, {a, b}, o));
 }
 // the arbiter's model off by factor f for class k; the drive keeps the true classes
 static Config skew(Config c, size_t k, double f) { c.classes[k].c0_ns *= f; c.classes[k].ns_per_byte *= f; return c; }
 
-int main()
+static int run()
 {
     const Config c = conf();
     const Tenant rd16{1, 0x02, 16384}, wr16{1, 0x01, 16384}, rd4{1, 0x02, 4096}, rd128{1, 0x02, 131072};
@@ -132,9 +132,10 @@ int main()
             conv = k;
         }
         auto s2 = two(mc, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        const auto buckets = static_cast<double>(conv);
         printf("  f %.1f: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f (error %.1f%%), inside 5%% "
                "from %.1f ms = %.0f rounds\n", f, s[0], s[1], 100 * rel(s[0], 0.5), s2[0], s2[1], 100 * rel(s2[0], 0.5),
-               conv * 0.1, conv * 1e5 / rround);
+               buckets * 0.1, buckets * 1e5 / rround);
         if (f == 0.5 || f == 1.5) check(rel(s[0], 0.5) > 0.05, "a 50% model error breaks the band without calibration");
         check(rel(s2[0], 0.5) <= 0.05, "calibration brings the shares back inside 5%");
     }
@@ -333,4 +334,14 @@ int main()
 
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;
+}
+
+int main()
+{
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "test_wfq: %s\n", e.what());
+        return 1;
+    }
 }

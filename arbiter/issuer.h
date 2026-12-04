@@ -16,7 +16,7 @@
 
 namespace xmem::arbiter {
 
-struct Done { Cmd c; double observed_ns; uint16_t status; };  // a completion: the command, dispatch -> completion, NVMe status
+struct Done { Cmd c; double observed_ns = 0; uint16_t status = 0; };  // a completion: the command, dispatch -> completion, NVMe status
 
 struct Issuer {
     virtual ~Issuer() = default;

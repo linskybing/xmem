@@ -33,14 +33,17 @@ inline std::map<std::string, path_factory>& path_types()
     return types;
 }
 
-// noexcept: runs in static initialisation, where no one could catch an exception (only bad_alloc could be thrown).
+// noexcept: runs in static initialisation, where no one could catch an exception; a failure there ends the program.
 inline bool add_path_type(const char* name, path_factory make) noexcept
 {
-    if (!path_types().emplace(name, make).second) {
+    try {
+        if (path_types().emplace(name, make).second)
+            return true;
         std::fprintf(stderr, "xmem: path type \"%s\" registered twice\n", name);
-        std::abort();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xmem: path type \"%s\": %s\n", name, e.what());
     }
-    return true;
+    std::abort();
 }
 
 template <class T> std::unique_ptr<path> make_path(config& c) { return std::make_unique<T>(c); }

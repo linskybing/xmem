@@ -21,13 +21,13 @@
 namespace xmem::arbiter {
 
 struct Cmd {
-    uint32_t tenant;
-    uint8_t op;            // NVMe opcode: 0x02 read, 0x01 write
-    uint64_t lba;
-    uint32_t bytes;
-    uint32_t extent;       // the tenant's registered VRAM extent (extent.h) and the byte offset in it: the issuer
-    uint64_t offset;       //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
-    uint64_t tag;          // caller's id, returned on completion
+    uint32_t tenant = 0;
+    uint8_t op = 0;        // NVMe opcode: 0x02 read, 0x01 write
+    uint64_t lba = 0;
+    uint32_t bytes = 0;
+    uint32_t extent = 0;   // the tenant's registered VRAM extent (extent.h) and the byte offset in it: the issuer
+    uint64_t offset = 0;   //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
+    uint64_t tag = 0;      // caller's id, returned on completion
     double charged = 0;    // set by the arbiter at dispatch: the cost it counts against the in-flight budget
 };
 
@@ -60,7 +60,7 @@ struct Config {
 
 class Wfq {
 public:
-    Wfq(Config c, std::vector<double> weights) : c_(c), t_(weights.size())
+    Wfq(Config c, const std::vector<double>& weights) : c_(c), t_(weights.size())
     {
         if (weights.empty() || c.depth == 0)
             throw std::invalid_argument("arbiter: no tenants or depth 0");
