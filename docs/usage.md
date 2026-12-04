@@ -23,7 +23,7 @@ For code written against earlier headers: `xmem::PROMOTE` and `xmem::FREQ_MAX` a
 `cursor` cannot be copied (nor can an `ahead`); `nvme_submit` takes the ring position `nvme_claim` returns.
 
 Driving a queue directly (`nvme_claim`, `nvme_submit`, then `nvme_take` in a later kernel, as `tests/nvme_soft.cu`):
-- A command submitted without `result` holds its id until it is taken, across kernel boundaries. Keep fewer than 63
+- A command submitted without `result` holds its id until it is taken, across kernel boundaries. Keep fewer than `IDS`
   such commands on one queue, and send nothing else on that queue meanwhile: a claim that needs one of those ids
   waits for a take that cannot run yet, and if it holds the SMs the take kernel needs, it times out and kills the queue.
 - `nvme_wait(s, cq, done, n)` waits for the completion at position `done + n - 1` by its phase bit; nobody else may

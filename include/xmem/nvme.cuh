@@ -154,10 +154,7 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    // The publisher's system fence is cumulative: it covers this entry before the doorbell for PTX observers. Whether the
-    // SSD's fetch obeys it is a hardware question (accepted: nvme_soft and the real-SSD runs never saw a stale entry; a
-    // system fence here would cost every command).
-    __threadfence();
+    __threadfence();  // the publisher's system fence is cumulative: it covers this entry before the doorbell (accepted risk for a non-PTX observer: a system fence here would cost every command)
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;
@@ -200,7 +197,7 @@ __device__ inline unsigned nvme_result(nvme_queue& q, const unsigned* result)
 {
     const uint64_t t0 = now();
     unsigned s;
-    while (!(s = vload(*result))) {  // checked again after every reap, before the deadline
+    while (!(s = vload(*result))) {  // checked again after every reap, before the deadline; the status is this word itself
         if (now() - t0 > TIMEOUT_NS)
             return timed_out(q);
         if (!nvme_try_reap(q))

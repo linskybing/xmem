@@ -69,14 +69,15 @@ enum { SENT, READING, TAKING, FLAGS };
 __device__ void raise_flag(unsigned* f) { atomicAdd_system(f, 1u); __threadfence_system(); }
 
 // Threads t < n take the command submits left at pos[t] and check its block. First, before anything is reaped, the entry
-// of the last command (position last) must hold its new phase: the stream wait (nvme_wait) let this kernel start.
+// of the last command (position last; NO_POS: no stream wait before it) must hold its new phase: the stream wait
+// (nvme_wait) let this kernel start.
 __global__ void takes(xmem::nvme_queue* q, unsigned n, unsigned long long last, const unsigned long long* pos, const uint64_t* buf,
                       unsigned long long* err, unsigned* flags)
 {
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t == 0)
         raise_flag(&flags[TAKING]);
-    if (t == 0 && (q->cq[last % xmem::QD * 4 + 3] >> 16 & 1) != !(last / xmem::QD & 1))
+    if (t == 0 && last != xmem::NO_POS && (q->cq[last % xmem::QD * 4 + 3] >> 16 & 1) != !(last / xmem::QD & 1))
         atomicAdd(err, 1ull);
     __syncthreads();
     if (t >= n)
@@ -179,7 +180,16 @@ int main(int argc, char** argv)
     CK(cudaMalloc(&pos, n * sizeof(*pos)) == cudaSuccess && cudaMemset(err, 0, sizeof(*err)) == cudaSuccess &&
        cudaHostAlloc(&flags, FLAGS * sizeof(*flags), cudaHostAllocMapped) == cudaSuccess &&
        cudaHostGetDevicePointer(&dflags, flags, 0) == cudaSuccess && cudaEventCreate(&submitted) == cudaSuccess);
+    int nor = 0;  // odd passes of the ring wait with CU_STREAM_WAIT_VALUE_NOR, an optional feature
+    CK(cuDeviceGetAttribute(&nor, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_WAIT_VALUE_NOR, 0) == CUDA_SUCCESS);
     for (int round = 0; round < 3; round++, done += n) {
+        if (!nor && (done + n - 1) / xmem::QD % 2) {
+            printf("stream wait on an odd pass skipped: the device cannot wait with NOR\n");
+            submits<<<1, 32, 0, s>>>(dq, n, pos);  // the commands still go, so the next round's positions hold
+            takes<<<1, 32, 0, s>>>(dq, n, xmem::NO_POS, pos, buf, err, dflags);
+            CK(cudaStreamSynchronize(s) == cudaSuccess);
+            continue;
+        }
         memset(flags, 0, FLAGS * sizeof(*flags));
         ctrl->stalled = true;
         submits<<<1, 32, 0, s>>>(dq, n, pos);
@@ -187,7 +197,8 @@ int main(int argc, char** argv)
         CK(xmem::nvme_wait(s, (CUdeviceptr) hq[0].cq, done, n) == CUDA_SUCCESS);
         takes<<<1, 32, 0, s>>>(dq, n, done + n - 1, pos, buf, err, dflags);
         CK(cudaEventSynchronize(submitted) == cudaSuccess);
-        h_split += until(flags, TAKING, 1, 50);  // started before any completion was posted: the wait did not wait
+        if (until(flags, TAKING, 1, 50))  // started before any completion was posted: the wait did not wait (a bounded
+            h_split++;                    // watch: "did not start" can only be seen as "not within 50 ms")
         ctrl->stalled = false;
         CK(cudaStreamSynchronize(s) == cudaSuccess);
     }
@@ -203,7 +214,8 @@ int main(int argc, char** argv)
     memset(flags, 0, FLAGS * sizeof(*flags));
     ctrl->stalled = true;  // every completion comes after the last send and the reader's start: no sender takes one
     behind<<<1, BEHIND, 0, s>>>(dq, result, dflags, buf, err);
-    h_behind += !(until(flags, SENT, xmem::IDS, 10000) && until(flags, READING, 1, 10000));
+    if (!until(flags, SENT, xmem::IDS, 10000) || !until(flags, READING, 1, 10000))
+        h_behind++;
     ctrl->stalled = false;
     CK(cudaStreamSynchronize(s) == cudaSuccess);
     CK(cudaMemcpy(&h_behind, err, sizeof(h_behind), cudaMemcpyDeviceToHost) == cudaSuccess);
