@@ -4,8 +4,8 @@
 sudo build/tests/pins 64     # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules)
 build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
                              # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
-build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead and fault handling
-                             # against a CPU-played controller
+build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead, groups of one warp
+                             # in the cache together and fault handling, against a CPU-played controller
 build/tests/cache_plain      # cache_soft with another cache policy plugged in
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
