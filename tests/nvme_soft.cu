@@ -64,9 +64,11 @@ __global__ void submits(xmem::nvme_queue* q, unsigned n, unsigned long long* pos
                                    0);
 }
 
-// Flags a kernel raises in host-mapped memory for the host to see (handshakes, not sleeps).
+// Flags a kernel raises in host-mapped memory for the host to see (handshakes, not sleeps). One writer each and a plain
+// store: system-scope atomics on host memory need native host atomics, which a PCIe host lacks (compute-sanitizer
+// reports them invalid on a V100).
 enum { SENT, READING, TAKING, FLAGS };
-__device__ void raise_flag(unsigned* f) { atomicAdd_system(f, 1u); __threadfence_system(); }
+__device__ void raise_flag(unsigned* f) { *static_cast<volatile unsigned*>(f) = 1; __threadfence_system(); }
 
 // Threads t < n take the command submits left at pos[t] and check its block. First, before anything is reaped, the entry
 // of the last command (position last; NO_POS: no stream wait before it) must hold its new phase: the stream wait
@@ -88,18 +90,24 @@ __global__ void takes(xmem::nvme_queue* q, unsigned n, unsigned long long last, 
 }
 
 // Threads t < IDS each send a read nobody takes, so every id of the queue is out, and wait at the block's barrier for
-// the third warp, which reads the usual way once all are sent (flags[SENT]; it raises flags[READING]): its first read
-// needs an id whose completion nobody else is there to take. Then the senders collect their results.
+// the third warp, which reads the usual way once all are sent (the last sender raises flags[SENT]; the third warp
+// raises flags[READING]): its first read needs an id whose completion nobody else is there to take. Then the senders
+// collect their results.
 __global__ void behind(xmem::nvme_queue* q, unsigned* result, unsigned* flags, const uint64_t* buf, unsigned long long* err)
 {
+    __shared__ unsigned sent;
     const unsigned t = threadIdx.x;
     const uint64_t bus = BUS + (uint64_t) t * 2 * BLK + BLK;  // the half of its buffer that holds no patterned block yet
     unsigned s = 0;
+    if (t == 0)
+        sent = 0;
+    __syncthreads();
     if (t < xmem::IDS) {
         s = xmem::nvme_submit(*q, xmem::nvme_claim(*q), 1, xmem::NVME_READ, t, 1, bus, 0, result + t) == xmem::NO_POS;
-        raise_flag(&flags[SENT]);
+        if (atomicAdd(&sent, 1u) == xmem::IDS - 1)
+            raise_flag(&flags[SENT]);
     } else if (t >= 64) {
-        for (const uint64_t t0 = xmem::now(); xmem::vload(flags[SENT]) < xmem::IDS && !s;)
+        for (const uint64_t t0 = xmem::now(); xmem::vload(sent) < xmem::IDS && !s;)
             s = xmem::now() - t0 > xmem::TIMEOUT_NS;  // the senders never finished: an error, not a hang
         if (t == 64)
             raise_flag(&flags[READING]);
@@ -214,11 +222,12 @@ int main(int argc, char** argv)
     memset(flags, 0, FLAGS * sizeof(*flags));
     ctrl->stalled = true;  // every completion comes after the last send and the reader's start: no sender takes one
     behind<<<1, BEHIND, 0, s>>>(dq, result, dflags, buf, err);
-    if (!until(flags, SENT, xmem::IDS, 10000) || !until(flags, READING, 1, 10000))
+    if (!until(flags, SENT, 1, 10000) || !until(flags, READING, 1, 10000))
         h_behind++;
     ctrl->stalled = false;
     CK(cudaStreamSynchronize(s) == cudaSuccess);
-    CK(cudaMemcpy(&h_behind, err, sizeof(h_behind), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CK(cudaMemcpy(&wrong, err, sizeof(wrong), cudaMemcpyDeviceToHost) == cudaSuccess);
+    h_behind += wrong;  // a handshake that timed out counts too
     printf("usual reads behind %u reads nobody takes: %llu wrong\n", xmem::IDS, h_behind);
     printf("%s\n", h_err || h_split || h_behind ? "NVME QUEUES FAILED" : "NVME QUEUES OK");
     return h_err || h_split || h_behind;
