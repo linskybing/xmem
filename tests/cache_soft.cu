@@ -86,7 +86,8 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
 // As a graph traversal reads adjacency lists: each warp walks n runs of words, of lengths and from starts that vary,
 // its lanes reading consecutive words through a cursor. At a page boundary and at the end of a run the lanes part, and
 // each group then calls the cache with its own lanes while the others do the same.
-__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong)
+// store: every fourth run is written instead (the value already there), so dirty pages move between the tiers too.
+__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong, bool store = false)
 {
     uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;  // one per warp
     for (unsigned r = 0; r < n; r++) {
@@ -95,7 +96,9 @@ __global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long l
                        end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
         xmem::cursor cur(c);
         for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
-            if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
+            if (store && r % 4 == 0)
+                xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
+            else if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
                 atomicAdd(wrong, 1ull);
     }
 }
@@ -157,6 +160,62 @@ __global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long l
     if (!together)
         atomicAdd(apart, 1ull);
     if (xmem::read<uint64_t>(c, p * words(c) + 1) != word(p, 1) || !x)
+        atomicAdd(wrong, 1ull);
+}
+
+// Thread t writes ~word into the words idx = t (mod threads) of the first `pages` pages, in a scattered order, reading a
+// random word between writes so pages keep moving through L1 and L2 (a clean L2 page is written in place while the L2
+// hand evicts it): every write must reach the file.
+__global__ void rewrites(xmem::cache c, uint64_t pages, unsigned long long* wrong)
+{
+    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x, all = pages * words(c);
+    const uint64_t mine = (all - t + threads - 1) / threads;
+    uint64_t x = t * 0x9E3779B97F4A7C15ull + 5;
+    for (uint64_t r = 0; r < mine; r++) {
+        const uint64_t k = t + (r * 167 % mine) * threads;  // 167 is prime to any count here: each word once
+        xmem::write<uint64_t>(c, k, ~word(k / words(c), k % words(c)));
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t j = (x >> 8) % all;
+        const uint64_t v = xmem::read<uint64_t>(c, j);
+        if (v != word(j / words(c), j % words(c)) && v != ~word(j / words(c), j % words(c)))
+            atomicAdd(wrong, 1ull);
+    }
+}
+
+// Each warp's page (adopted into L2) is held in place by lanes 16..31, whose take lifts its count to PROMOTE, while
+// lanes 0..15 read it before the warp meets again: they must be served in place, not wait for the holders to let go.
+__global__ void held_across(xmem::cache c, unsigned long long* wrong)
+{
+    const uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned lane = xmem::lane_id(), w = lane % 16;
+    xmem::cursor hold(c);
+    uint64_t v = word(p, w);
+    if (lane >= 16) {
+        for (int r = 0; r < 3; r++) {  // three visits of 16 lanes: 48 of PROMOTE's 64
+            xmem::cursor once(c);
+            v = once.read<uint64_t>(p * words(c) + w);
+        }
+        v = hold.read<uint64_t>(p * words(c) + w);  // in place, and the count reaches 64
+    } else {
+        xmem::cursor late(c);
+        v = late.read<uint64_t>(p * words(c) + w);  // past PROMOTE while held: served in place
+    }
+    __syncwarp();
+    if (v != word(p, w))
+        atomicAdd(wrong, 1ull);
+}
+
+// A page read in place through a cursor and then asked for whole: page() must bring it into L1.
+__global__ void read_then_page(xmem::cache c, unsigned long long* wrong)
+{
+    const uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    xmem::cursor cur(c);
+    if (cur.read<uint64_t>(p * words(c) + xmem::lane_id()) != word(p, xmem::lane_id()))
+        atomicAdd(wrong, 1ull);
+    const uint64_t* d = cur.page<uint64_t>(p * words(c));
+    if ((const uint8_t*) d < c.l1 || (const uint8_t*) d >= c.l1 + ((size_t) c.n1 << c.shift))
+        atomicAdd(wrong + 1, 1ull);  // not in L1
+    else if (d[xmem::lane_id()] != word(p, xmem::lane_id()))
         atomicAdd(wrong, 1ull);
 }
 
@@ -313,9 +372,23 @@ bool read_ahead(size_t page_len)
     return ok;
 }
 
+// Waits up to 60 s for the kernels launched so far; a warp left waiting forever (its kernel never ends) fails the run
+// at once, as nothing after it could run.
+void finishes(const char* what)
+{
+    for (const auto t0 = std::chrono::steady_clock::now();
+         cudaStreamQuery(0) == cudaErrorNotReady && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60);)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (cudaStreamQuery(0) != cudaSuccess) {
+        printf("%s: HUNG\nCACHE FAILED\n", what);
+        fflush(stdout);
+        _exit(1);
+    }
+}
+
 // Groups of one warp in the cache at the same time (see walks), with L1 a quarter of the pages and L2 holding all, so
-// pages keep moving between the two: true if every word read right. A warp left waiting forever (its kernel never
-// ends) fails the test at once.
+// pages keep moving between the two, reading and (second pass) writing: true if every word read right and no warp
+// was left waiting.
 bool parted(size_t page_len)
 {
     const uint64_t pages = 2048;
@@ -328,14 +401,9 @@ bool parted(size_t page_len)
         soft_device d(fd, page_len, pages / 4, pages, pages);
         const xmem::cache& c = d.get();
         walks<<<1024, 128>>>(c, pages, 256, wrong);
-        for (const auto t0 = std::chrono::steady_clock::now();
-             cudaStreamQuery(0) == cudaErrorNotReady && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60);)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (cudaStreamQuery(0) != cudaSuccess) {  // its kernel spins: nothing after this can run
-            printf("groups of one warp: HUNG\nCACHE FAILED\n");
-            fflush(stdout);
-            _exit(1);
-        }
+        walks<<<1024, 128>>>(c, pages, 256, wrong, true);
+        xmem::flush(c, 0);
+        finishes("groups of one warp");
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
