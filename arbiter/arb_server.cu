@@ -32,17 +32,14 @@
 using namespace xmem::arbiter;
 constexpr time_t HELLO_SECONDS = 2;  // a client's hello must arrive within this
 
-static int run(int argc, char** argv)
+// A tenant: its weight, LBA range (bytes into ARB_PART), the user that may register as it, and its connection.
+struct T { double w; uint64_t lo, hi; uid_t uid; int sock = -1; XRings* r = nullptr; bool dead = false; };
+
+// weight:lo_GiB:hi_GiB[:uid] per argument; any_uid: some tenant names its user
+static std::vector<T> parse_tenants(int argc, char** argv, int first, bool& any_uid)
 {
-    if (argc < 4) throw std::runtime_error("usage: arb_server CONFIG SECONDS weight:lo_GiB:hi_GiB[:uid] [...]");
-    std::ifstream cf(argv[1]);
-    if (!cf) throw std::runtime_error("open config");
-    Config cfg = parse_config(cf);
-    const double secs = xmem::f64_in(argv[2], "SECONDS", 0);
-    struct T { double w; uint64_t lo, hi; uid_t uid; int sock = -1; XRings* r = nullptr; bool dead = false; };
     std::vector<T> ts;
-    bool any_uid = false;
-    for (int i = 3; i < argc; i++) {
+    for (int i = first; i < argc; i++) {
         std::vector<std::string> f;
         for (const char* s = argv[i]; s; s = strchr(s, ':') ? strchr(s, ':') + 1 : nullptr)
             f.emplace_back(s, strcspn(s, ":"));
@@ -53,6 +50,32 @@ static int run(int argc, char** argv)
         any_uid = any_uid || f.size() == 4;
         ts.push_back({xmem::f64_in(f[0], "weight", 0), uint64_t(lo * (1ull << 30)), uint64_t(hi * (1ull << 30)), uid});
     }
+    return ts;
+}
+
+// The listening socket at path: 0600 from birth (no moment in which another user could connect), or open to every
+// user when tenants name their users (then SO_PEERCRED decides)
+static int listen_at(const char* path, bool any_user)
+{
+    unlink(path);
+    const int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un a = addr(path);
+    const mode_t mask = umask(077);
+    const bool bound = ls >= 0 && !bind(ls, (sockaddr*) &a, sizeof a);
+    umask(mask);
+    if (!bound || listen(ls, 16) || (any_user && chmod(path, 0666))) throw std::runtime_error("listen on " + std::string(path));
+    return ls;
+}
+
+static int run(int argc, char** argv)
+{
+    if (argc < 4) throw std::runtime_error("usage: arb_server CONFIG SECONDS weight:lo_GiB:hi_GiB[:uid] [...]");
+    std::ifstream cf(argv[1]);
+    if (!cf) throw std::runtime_error("open config");
+    Config cfg = parse_config(cf);
+    const double secs = xmem::f64_in(argv[2], "SECONDS", 0);
+    bool any_uid = false;
+    std::vector<T> ts = parse_tenants(argc, argv, 3, any_uid);
     const char* part = getenv("ARB_PART");
     const char* sockp = getenv("ARB_SOCK");
     if (!part || !sockp) throw std::runtime_error("set ARB_PART and ARB_SOCK");
@@ -71,13 +94,7 @@ static int run(int argc, char** argv)
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
 
     // registration: every tenant id once, by its own user, its memory imported and mapped, its pin moved to the issuer
-    unlink(sockp);
-    const int ls = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un a = addr(sockp);
-    const mode_t mask = umask(077);  // born 0600: no moment in which another user could connect
-    const bool bound = ls >= 0 && !bind(ls, (sockaddr*) &a, sizeof a);
-    umask(mask);
-    if (!bound || listen(ls, 16) || (any_uid && chmod(sockp, 0666))) throw std::runtime_error("listen on " + std::string(sockp));
+    const int ls = listen_at(sockp, any_uid);
     struct stat xs{};
     if (stat("/dev/xmem", &xs)) throw std::runtime_error("stat /dev/xmem");
     for (size_t got = 0; got < ts.size();) {
