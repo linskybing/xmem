@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -47,13 +48,28 @@ inline std::vector<std::string> env_list(const char* name, size_t most = SIZE_MA
     return v;
 }
 
-// Partitions that hold the array: 1 to DRIVES, none empty.
+// Partitions that hold the array: 1 to DRIVES, each a block device name (empty, ".", ".." or a '/' would leave
+// /sys/class/block and /dev, where the name is looked up).
 inline std::vector<std::string> checked_parts(std::vector<std::string> v)
 {
-    if (v.empty() || v.size() > DRIVES || std::count(v.begin(), v.end(), ""))
+    const auto bad = [](const std::string& s) { return s.empty() || s == "." || s == ".." || s.find('/') != s.npos; };
+    if (v.empty() || v.size() > DRIVES || std::any_of(v.begin(), v.end(), bad))
         throw std::runtime_error("xmem: set XMEM_PART to the partition that holds the array, e.g. nvme0n1p3, or to at most " +
                                  std::to_string(DRIVES) + " partitions on different SSDs, comma-separated, to stripe it");
     return v;
+}
+
+// PCI address bdf (domain:bus:device.function in hex, nothing after it) as the device id /dev/xmem maps addresses
+// for; false if bdf is not one (it also names a /sys/bus/pci/devices entry, so nothing else may pass).
+inline bool pci_id(const std::string& bdf, uint32_t& id)
+{
+    unsigned dom, bus, dev, fn;
+    int end = 0;
+    if (sscanf(bdf.c_str(), "%x:%x:%x.%x%n", &dom, &bus, &dev, &fn, &end) != 4 || end != (int) bdf.size() || dom > 0xffff ||
+        bus > 0xff || dev > 0x1f || fn > 7)
+        return false;
+    id = dom << 16 | bus << 8 | dev << 3 | fn;
+    return true;
 }
 
 // The partitions XMEM_PART names.

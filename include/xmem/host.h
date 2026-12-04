@@ -238,10 +238,8 @@ private:
                           bdf = given.empty() ? found : given;
         if (!found.empty() && bdf != found)  // never send the partition's LBAs to another controller
             fail("XMEM_NVME " + bdf + " is not the controller of " + part + " (" + found + ")");
-        unsigned dom, bus, dev, fn;
-        if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
+        if (!pci_id(bdf, dr.pci))
             fail("no PCI address for " + disk + "; set XMEM_NVME, e.g. 0000:01:00.0");
-        dr.pci = dom << 16 | bus << 8 | dev << 3 | fn;
         for (uint32_t o = 0; o < d; o++)
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");

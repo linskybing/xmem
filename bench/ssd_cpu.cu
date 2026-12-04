@@ -39,10 +39,10 @@ int main(int argc, char** argv)
     const double seconds = atof(argv[3]);
     if (bytes < 4096 || bytes > 65536 || (bytes & (bytes - 1)) || depth < 1 || depth > IDS || len < bytes || first % bytes)
         die("BYTES 4096..65536 (power of two), DEPTH 1..63, FIRST a multiple of BYTES, LEN >= BYTES");
-    const char* part = getenv("XMEM_PART");
-    if (!part)
-        die("set XMEM_PART");
-    const std::string sys = std::string("/sys/class/block/") + part;
+    const std::vector<std::string> parts = xmem::parts();
+    if (parts.size() != 1)
+        die("set XMEM_PART to one partition or namespace");
+    const std::string sys = "/sys/class/block/" + parts[0];
     const bool whole = ::access((sys + "/partition").c_str(), F_OK) != 0;
     const std::string disk = whole ? sys : sys + "/..";
     const uint64_t lba = num(disk + "/queue/logical_block_size"), lba0 = whole ? 0 : num(sys + "/start") * 512 / lba;
@@ -51,10 +51,9 @@ int main(int argc, char** argv)
     char pci[PATH_MAX];
     const std::string bdf = getenv("XMEM_NVME") ? getenv("XMEM_NVME")
                           : realpath((disk + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "";
-    unsigned dom, bus, dev, fn;
-    if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4)
+    uint32_t dma_dev;
+    if (!xmem::pci_id(bdf, dma_dev))
         die("no PCI address for " + disk + "; set XMEM_NVME");
-    const uint32_t dma_dev = dom << 16 | bus << 8 | dev << 3 | fn;
     const uint16_t qid = getenv("XMEM_QID") ? atoi(getenv("XMEM_QID")) : 0;
     if (!qid)
         die("set XMEM_QID to a reserved queue id (above Linux's own)");
@@ -185,7 +184,7 @@ int main(int argc, char** argv)
     // Check: the last reads' bytes in VRAM against the device read through Linux.
     unsigned check = 0;
     std::vector<uint8_t> a(bytes), d(bytes);
-    const int dfd = open((std::string("/dev/") + part).c_str(), O_RDONLY | O_DIRECT);
+    const int dfd = open(("/dev/" + parts[0]).c_str(), O_RDONLY | O_DIRECT);
     void* al = aligned_alloc(4096, bytes);
     for (unsigned b = 0; b < std::min(depth, 8u); b++) {
         cuMemcpyDtoH(a.data(), vram + (uint64_t) b * bytes, bytes);

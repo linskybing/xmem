@@ -56,9 +56,8 @@ int main(int argc, char** argv)
     if (DIR* m = opendir((sys + "/mq").c_str())) { while (dirent* e = readdir(m)) linux_q += e->d_name[0] != '.'; closedir(m); }
     char pci[PATH_MAX];
     const std::string bdf = realpath((sys + "/device/device").c_str(), pci) ? strrchr(pci, '/') + 1 : "";
-    unsigned dom, bus, dv, fn;
-    if (sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dv, &fn) != 4) die("no PCI address");
-    const uint32_t dma = dom << 16 | bus << 8 | dv << 3 | fn;
+    uint32_t dma;
+    if (!xmem::pci_id(bdf, dma)) die("no PCI address");
     const unsigned nq = getenv("ARB_QUEUES") ? atoi(getenv("ARB_QUEUES")) : 6, qd = getenv("ARB_QDEPTH") ? atoi(getenv("ARB_QDEPTH")) : 63;
     const double warm = getenv("ARB_WARM") ? atof(getenv("ARB_WARM")) : 2;
 
