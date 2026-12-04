@@ -3,9 +3,12 @@
 // pages, returns their bus addresses, and creates queue pairs whose rings lie in that pinned
 // memory. Addresses are mapped for the device named in the request (the SSD; with the IOMMU on these are
 // IOVAs), or physical when none is named. Closing the file deletes the queues before unpinning anything.
+// XMEM_ADOPT moves another file's VRAM pins into this one (a server taking over a client's pins: the addresses come
+// from the kernel, and the pins and the queues that use them share one file).
 // /dev/xmem is root-only;
 // XMEM_RW is a single MMIO access used by tests to stand in for a peer device.
 #include <linux/dma-mapping.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/miscdevice.h>
@@ -27,10 +30,12 @@ struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; __u64
 struct xmem_host { __u64 va, len, out; __u32 pci, pad; };                     // out: len / 4 KiB addresses
 struct xmem_queue { __u32 pci; __u16 qid, depth; __u64 sq, cq; };  // pci: the controller
 struct xmem_rw { __u64 pa, val; __u32 write; };
+struct xmem_adopt { __s32 fd; __u32 pci; __u64 len, out; };  // fd: another /dev/xmem file; out: len / 64 KiB addresses
 #define XMEM_PIN _IOWR('x', 1, struct xmem_pin)
 #define XMEM_RW _IOWR('x', 2, struct xmem_rw)
 #define XMEM_HOST _IOW('x', 3, struct xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, struct xmem_queue)
+#define XMEM_ADOPT _IOW('x', 5, struct xmem_adopt)
 #define VRAM_PAGE (64 << 10)
 
 struct res { struct list_head link; void (*release)(struct res *); };  // released newest first
@@ -39,6 +44,7 @@ struct host { struct res r; unsigned long n; struct pci_dev *peer; dma_addr_t *d
 struct queue { struct res r; struct pci_dev *pdev; u16 qid, depth; };
 struct file_state { struct mutex lock; struct list_head res; };
 static bool stuck;  // a peer queue could not be deleted: never unpin again, the SSD may still DMA there
+static const struct file_operations fops;
 
 static struct pci_dev *peer_of(u32 pci)
 {
@@ -55,30 +61,35 @@ static u64 host_addr(struct host *h, unsigned long i)
 	return h->dma ? h->dma[i] : page_to_phys(h->pages[i]);
 }
 
-static void vram_release(struct res *r)
+static void vram_unpin(struct vram *v)
 {
-	struct vram *v = container_of(r, struct vram, r);
-
-	if (stuck)
-		return;
 	if (v->map)
 		nvidia_p2p_dma_unmap_pages(v->peer, v->pt, v->map);
 	pci_dev_put(v->peer);
 	nvidia_p2p_put_pages_persistent(v->va, v->pt, 0);
 }
 
-static void host_release(struct res *r)
+static void vram_release(struct res *r)
 {
-	struct host *h = container_of(r, struct host, r);
+	if (!READ_ONCE(stuck))
+		vram_unpin(container_of(r, struct vram, r));
+}
+
+static void host_unpin(struct host *h)
+{
 	unsigned long i;
 
-	if (stuck)
-		return;
 	for (i = 0; h->dma && i < h->n && h->dma[i]; i++)  // 0: not mapped (a mapping failed there)
 		dma_unmap_page(&h->peer->dev, h->dma[i], PAGE_SIZE, DMA_BIDIRECTIONAL);
 	kvfree(h->dma);
 	pci_dev_put(h->peer);
 	unpin_user_pages(h->pages, h->n);
+}
+
+static void host_release(struct res *r)
+{
+	if (!READ_ONCE(stuck))
+		host_unpin(container_of(r, struct host, r));
 }
 
 static void queue_release(struct res *r)
@@ -149,11 +160,15 @@ static int xmem_release(struct inode *inode, struct file *f)
 {
 	struct file_state *s = f->private_data;
 	struct res *r, *tmp;
+	int pass;
 
-	list_for_each_entry_safe(r, tmp, &s->res, link) {
-		r->release(r);
-		kvfree(r);
-	}
+	for (pass = 0; pass < 2; pass++)  // queues first, whatever order they were made in: nothing they use is unpinned before
+		list_for_each_entry_safe(r, tmp, &s->res, link)
+			if ((r->release == queue_release) == !pass) {
+				list_del(&r->link);
+				r->release(r);
+				kvfree(r);
+			}
 	kfree(s);
 	return 0;
 }
@@ -200,7 +215,7 @@ static long xmem_pin(struct file_state *s, struct xmem_pin __user *arg)
 	if (!rc && copy_to_user(arg, &x, sizeof(x)))
 		rc = -EFAULT;
 	if (rc) {
-		vram_release(&v->r);
+		vram_unpin(v);  // also when stuck: no queue can use a pin that was never returned
 		kfree(v);
 		return rc;
 	}
@@ -215,8 +230,10 @@ static long xmem_host(struct file_state *s, struct xmem_host __user *arg)
 	unsigned long i;
 	long got;
 
-	if (copy_from_user(&x, arg, sizeof(x)) || !x.len || !PAGE_ALIGNED(x.va) || !PAGE_ALIGNED(x.len))
-		return -EINVAL;
+	if (copy_from_user(&x, arg, sizeof(x)))
+		return -EFAULT;
+	if (!x.len || !PAGE_ALIGNED(x.va) || !PAGE_ALIGNED(x.len) || x.len >> PAGE_SHIFT > (INT_MAX - sizeof(struct host)) / sizeof(struct page *))
+		return -EINVAL;  // kvzalloc stops at INT_MAX bytes; pin_user_pages_fast counts pages in an int
 	h = kvzalloc(struct_size(h, pages, x.len >> PAGE_SHIFT), GFP_KERNEL);
 	if (!h)
 		return -ENOMEM;
@@ -241,14 +258,14 @@ static long xmem_host(struct file_state *s, struct xmem_host __user *arg)
 		if (!h->dma || i < h->n) {
 			const int rc = h->peer ? -ENOMEM : -ENODEV;
 
-			host_release(&h->r);
+			host_unpin(h);
 			kvfree(h);
 			return rc;
 		}
 	}
 	for (i = 0; i < h->n; i++)
 		if (put_user(host_addr(h, i), (u64 __user *)x.out + i)) {
-			host_release(&h->r);
+			host_unpin(h);
 			kvfree(h);
 			return -EFAULT;
 		}
@@ -273,18 +290,20 @@ static long xmem_queue(struct file_state *s, struct xmem_queue __user *arg)
 	q->pdev = peer_of(x.pci);
 	q->qid = x.qid;
 	q->depth = x.depth;
-	mutex_lock(&s->lock);
+	mutex_lock(&s->lock);  // held until the queue is on the list: XMEM_ADOPT cannot move its pins away meanwhile
 	ok = q->pdev && pinned(s, x.sq, (u64)x.depth * 64, q->pdev) && pinned(s, x.cq, (u64)x.depth * 16, q->pdev);
-	mutex_unlock(&s->lock);
 	rc = !q->pdev ? -ENODEV : !ok ? -EINVAL : q->pdev->class != PCI_CLASS_STORAGE_EXPRESS ? -ENODEV
 	     : nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
+	if (!rc) {
+		q->r.release = queue_release;
+		list_add(&q->r.link, &s->res);
+	}
+	mutex_unlock(&s->lock);
 	if (rc) {
 		pci_dev_put(q->pdev);
 		kfree(q);
-		return rc;
 	}
-	track(s, &q->r, queue_release);
-	return 0;
+	return rc;
 }
 
 static long xmem_rw(struct file_state *s, struct xmem_rw __user *arg)
@@ -293,7 +312,9 @@ static long xmem_rw(struct file_state *s, struct xmem_rw __user *arg)
 	void __iomem *m;
 	bool ok;
 
-	if (copy_from_user(&r, arg, sizeof(r)) || (r.pa & 7))
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	if (r.pa & 7)
 		return -EINVAL;
 	mutex_lock(&s->lock);
 	ok = pinned(s, r.pa, 8, NULL);  // never a register of another device
@@ -311,6 +332,67 @@ static long xmem_rw(struct file_state *s, struct xmem_rw __user *arg)
 	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
 
+static u32 pci_of(struct pci_dev *d)
+{
+	return d ? (u32)pci_domain_nr(d->bus) << 16 | d->bus->number << 8 | d->devfn : 0;
+}
+
+// The VRAM pins of file x.fd, mapped for device x.pci and len bytes in all, move to this file; out gets their addresses
+// in the order they were pinned. Host pages stay; a file with queues is refused (they may use the pins).
+static long xmem_adopt(struct file_state *s, struct xmem_adopt __user *arg)
+{
+	struct xmem_adopt x;
+	struct file *src;
+	struct file_state *from;
+	struct res *r, *tmp;
+	LIST_HEAD(moved);
+	u64 n = 0, k = 0;
+	u32 i;
+	long rc = 0;
+
+	if (copy_from_user(&x, arg, sizeof(x)))
+		return -EFAULT;
+	src = fget(x.fd);
+	if (!src)
+		return -EBADF;
+	from = src->private_data;
+	if (src->f_op != &fops || from == s) {
+		fput(src);
+		return -EINVAL;
+	}
+	mutex_lock(&from->lock);
+	list_for_each_entry_safe_reverse(r, tmp, &from->res, link)
+		if (r->release == queue_release)
+			rc = -EBUSY;
+		else if (r->release == vram_release) {
+			struct vram *v = container_of(r, struct vram, r);
+
+			n += v->pt->entries;
+			if (pci_of(v->peer) != x.pci)
+				rc = -EINVAL;
+			list_move_tail(&r->link, &moved);
+		}
+	if (!rc && n * VRAM_PAGE != x.len)
+		rc = -EINVAL;
+	list_for_each_entry(r, &moved, link) {
+		struct vram *v = container_of(r, struct vram, r);
+
+		for (i = 0; !rc && i < v->pt->entries; i++, k++)
+			if (put_user(vram_addr(v, i), (u64 __user *)x.out + k))
+				rc = -EFAULT;
+	}
+	if (rc)
+		list_splice(&moved, &from->res);  // nothing moves
+	mutex_unlock(&from->lock);
+	fput(src);
+	if (rc)
+		return rc;
+	mutex_lock(&s->lock);
+	list_splice(&moved, &s->res);
+	mutex_unlock(&s->lock);
+	return 0;
+}
+
 static long xmem_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	void __user *p = (void __user *)arg;
@@ -320,6 +402,7 @@ static long xmem_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case XMEM_HOST: return xmem_host(f->private_data, p);
 	case XMEM_QUEUE: return xmem_queue(f->private_data, p);
 	case XMEM_RW: return xmem_rw(f->private_data, p);
+	case XMEM_ADOPT: return xmem_adopt(f->private_data, p);
 	}
 	return -ENOTTY;
 }

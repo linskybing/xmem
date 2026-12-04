@@ -1,9 +1,9 @@
 // Arbiter server: owns one drive's CPU-issued P2P issuer and the fair queue; tenants are other processes (arb_tenant).
 // Each tenant connects to the unix socket and sends Hello with its VRAM export fd and the /dev/xmem fd holding its pin of
-// that memory, then the pin's bus addresses. The server checks the peer's user (SO_PEERCRED) and that the second fd is
-// /dev/xmem, imports and maps the memory (so it stays allocated if the tenant dies), keeps the xmem fd open (so the pin
-// does too), registers the extent and the tenant's LBA range, and answers with the name of the tenant's shared-memory
-// ring. The bus addresses are taken on trust (README, Pins and addresses). Once all
+// that memory. The server checks the peer's user (SO_PEERCRED), imports and maps the memory (so it stays allocated if the
+// tenant dies), moves the pin into the issuer's own /dev/xmem file (XMEM_ADOPT: the bus addresses come from the kernel,
+// never from the tenant, and closing that file, also on a crash, deletes the queues before anything is unpinned),
+// registers the extent and the tenant's LBA range, and answers with the name of the tenant's shared-memory ring. Once all
 // N tenants are in, it sends each a start byte and serves. A tenant whose socket closes is dead: its queued requests are
 // dropped, its completions discarded, its extent stays pinned until exit (its in-flight commands may still land there).
 // Data SSD <-> VRAM by P2P only. Run as root, outside MPS.
@@ -17,7 +17,6 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -93,10 +92,8 @@ static int run(int argc, char** argv)
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
 
-    // registration: every tenant id once, by its own user, its memory imported and mapped, the file holding its pin kept
+    // registration: every tenant id once, by its own user, its memory imported and mapped, its pin moved to the issuer
     const int ls = listen_at(sockp, any_uid);
-    struct stat xs{};
-    if (stat("/dev/xmem", &xs)) throw std::runtime_error("stat /dev/xmem");
     for (size_t got = 0; got < ts.size();) {
         const int s = accept(ls, nullptr, nullptr);
         if (s < 0) throw std::runtime_error("accept");
@@ -127,9 +124,7 @@ static int run(int argc, char** argv)
         };
         ucred cr{};
         socklen_t cl = sizeof cr;
-        struct stat fs{};
         if (nf != 2) { refuse("expected two fds"); continue; }
-        if (fstat(fds[1], &fs) || !S_ISCHR(fs.st_mode) || fs.st_rdev != xs.st_rdev) { refuse("the second fd is not /dev/xmem"); continue; }
         if (h.tenant >= ts.size() || ts[h.tenant].sock >= 0) { refuse("unknown or duplicate tenant id"); continue; }
         if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != ts[h.tenant].uid) { refuse("not this tenant's user"); continue; }
         if (!h.bytes || h.bytes % GPU_PAGE || h.bytes > (1ull << 30)) { refuse("bad extent size"); continue; }
@@ -139,9 +134,9 @@ static int run(int argc, char** argv)
         if (!mapped) { refuse("map"); continue; }
         CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         if (cuMemSetAccess(va, h.bytes, &acc, 1)) { refuse("access"); continue; }
-        std::vector<uint64_t> vb(h.bytes / GPU_PAGE);
-        if (recv(s, vb.data(), vb.size() * 8, MSG_WAITALL) != ssize_t(vb.size() * 8)) { refuse("bus addresses"); continue; }
-        close(fds[0]);  // the mapping keeps the memory; fds[1] stays open to the end (the pin)
+        std::vector<uint64_t> vb;
+        try { vb = is.adopt(fds[1], h.bytes); } catch (const std::exception& e) { refuse(e.what()); continue; }
+        close(fds[0]), close(fds[1]);  // the mapping keeps the memory, the issuer's file the pin
         T& t = ts[h.tenant];
         const uint32_t id = ex.add({h.tenant, h.bytes, vb});
         ex.drive(h.tenant, {ns.lba0 + t.lo / ns.lba_bytes, (t.hi - t.lo) / ns.lba_bytes});

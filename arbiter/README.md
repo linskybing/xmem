@@ -14,9 +14,9 @@ touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this 
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them, service time from its own cost classes; greedy, closed-loop QD-n and on / off tenants). |
 | `ring.h` | Per-tenant request / completion rings (single producer, single consumer) for shared memory; requests name a registered extent and an offset, never a bus address. |
 | `extent.h` | Tenants' registered VRAM extents (bus address per 64 KiB GPU page) and drive extents; every request is checked (owner, range, alignment, LBA range, size) before it becomes a command; PRP pieces from (extent, offset). |
-| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot). A completion for no command in flight stops it (the controller is not trusted any more). |
+| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot). Extents are pinned under the issuer's own `/dev/xmem` file (`pin`, or `adopt` for a tenant's pin), so closing it, also on a crash, deletes the queues before any pin goes. A completion for no command in flight stops it (the controller is not trusted any more). |
 | `bench_arbiter.cu` | One process: the issuer, the arbiter and tenants as threads (greedy, QD-n, idle); prints per-tenant IOPS, GB/s, p50 / p99, charged share, and per class dispatch -> completion. |
-| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates a VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd, that xmem fd (checked to be `/dev/xmem`) and the bus addresses over a unix socket (0600, or open to all users when tenants name their uid, checked with SO_PEERCRED). Requests and completions go through a shared-memory ring named per server. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
+| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates a VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd and that xmem fd over a unix socket (0600, or open to all users when tenants name their uid, checked with SO_PEERCRED). The server moves the pin into the issuer's file (`XMEM_ADOPT`), which also returns the bus addresses: a tenant never names one. Requests and completions go through a shared-memory ring named per server. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
 | `test_extent.cpp` | Tests of the rings, the extent checks and the arbiter <-> issuer loop with a fake issuer. |
 | `test_wfq.cpp` | Tests against the simulated drive: weighted shares (read / read, read / write, 4 KiB / 128 KiB), the byte-accounting ablation, lending and a returning tenant, a depth-cap sweep (throughput and a QD1 tenant's p99 beside a greedy one), model mismatch with and without online calibration, read-under-write interference, the static-partition ablation, input validation. |
 
@@ -54,7 +54,7 @@ beside a greedy 128 KiB one; 2x solo was not reachable at full throughput), abla
 server under MPS beside a GEMM tenant. Cost classes are work units fitted on that drive (1 / solo command rate).
 Known limits: a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix; calibration from
 completion times did not hold on read / write mixes. Those runs took the tenants' bus addresses on trust and let a
-command that did not fit the budget be passed over by smaller ones (the second changed since, see below).
+command that did not fit the budget be passed over by smaller ones (both changed since, see below).
 
 ## Reserved floor with lending (`reserve`, `reserve_inflight`)
 
@@ -77,18 +77,15 @@ the room it waits for (they would refill every freed bit and a large command's s
 greedy 4 KiB beside greedy 128 KiB, 1:1: device time 0.72 / 0.28 (32 channels) and 0.58 / 0.42 (8) when passing over was
 allowed, 0.50 / 0.50 now; every other test row is unchanged.
 
-## Pins and addresses (limits)
+## Pins and addresses
 
-Requests name (extent, offset), never a bus address, and in-process (bench) the PRPs come from addresses the bench
-pinned itself. Cross-process two limits remain, both needing a kernel change:
-- The bus addresses come from the tenant (stock `nvidia_p2p_get_pages_persistent` refuses imported VMM memory, so only
-  the allocating process can pin): trusted tenants only. A tenant could aim the drive's DMA at other memory.
-- The pins live in the tenants' `/dev/xmem` files (and the bench's own), the queues in the issuer's: the kernel deletes
-  a file's queues before its pins, but nothing orders two files, so a server that dies without closing the issuer first
-  may unpin memory a command in flight still reaches.
-The fix (an ioctl that moves a tenant's pins into the issuer's file and returns their addresses from the kernel, plus a
-release that deletes queues first whatever the creation order) is written and waits for a hardware run before it is
-merged.
+Requests name (extent, offset); the issuer builds every PRP from addresses the kernel gave it. In-process (bench) the
+issuer pins the extents itself; cross-process the tenant pins (stock `nvidia_p2p_get_pages_persistent` refuses imported
+VMM memory, so only the allocating process can pin) and the server adopts the pin (`XMEM_ADOPT`: the pins of the
+tenant's `/dev/xmem` file, mapped for this controller and exactly the extent's size, move to the issuer's file and their
+addresses come back from the kernel; a file with queues of its own is refused). A tenant can only aim the drive at memory
+it pinned itself. Limit: the server maps the exported memory and DMAs into the adopted pin; a tenant that pins one of its
+allocations and exports another hurts only itself (its data land in its own pinned memory).
 
 Not written yet: the `Resident` issuer (a persistent block in a green context of reserved SMs) and `Stream` (wraps
 `host.h`'s `nvme_wait` path).

@@ -1,6 +1,6 @@
 // Arbiter tenant: one process (an MPS client when run under MPS) that allocates a VMM extent, pins it through its own
-// /dev/xmem file for the drive's controller, hands both fds and the bus addresses to arb_server over the unix socket,
-// waits for the start byte, and keeps N requests outstanding on its ring.
+// /dev/xmem file for the drive's controller, hands both fds to arb_server over the unix socket (the server adopts the
+// pin and reads the bus addresses from the kernel), waits for the start byte, and keeps N requests outstanding on its ring.
 //   arb_tenant ID KIND OP BYTES N LBA_SPAN_GiB SECONDS     KIND greedy|qd (same meaning as bench_arbiter), OP r|w
 // env: ARB_PART (the drive, for its controller), ARB_SOCK, ARB_WARM (2 s, not measured), ARB_EXTENT_MB (64), ARB_CORE (pin, optional)
 // prints: tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,max_gap_ms,rejected
@@ -50,7 +50,7 @@ static int run(int argc, char** argv)
     CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
     if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) throw std::runtime_error("map");
     const int xfd = open("/dev/xmem", O_RDWR);
-    std::vector<uint64_t> vb(ext / GPU_PAGE);
+    std::vector<uint64_t> vb(ext / GPU_PAGE);  // the pin's addresses; the server reads its own copy from the kernel
     xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
     if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) throw std::runtime_error(std::string("pin: ") + strerror(errno));
 
@@ -60,7 +60,6 @@ static int run(int argc, char** argv)
     Hello hl{id, ext};
     const int fds[2] = {vfd, xfd};
     send_fds(s, &hl, sizeof hl, fds, 2);
-    if (send(s, vb.data(), vb.size() * 8, MSG_NOSIGNAL) != ssize_t(vb.size() * 8)) throw std::runtime_error("send bus addresses");
     Reply rp{};
     if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0 || !rp.lba) throw std::runtime_error("refused by the server");
     rp.shm[sizeof rp.shm - 1] = 0;
