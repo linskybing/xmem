@@ -185,6 +185,7 @@ __global__ void rewrites(xmem::cache c, uint64_t pages, unsigned long long* wron
 // Each warp's page (adopted into L2) is held in place by lanes 16..31, whose take lifts its count to PROMOTE, while
 // lanes 0..15, once the page is held (held[warp]), read it before the warp meets again: they must be served in place,
 // not wait for the holders to let go.
+static_assert(xmem::policy::PROMOTE == 64, "held_across: three visits of 16 lanes reach 48, the holders' take 64");
 __global__ void held_across(xmem::cache c, int* held, unsigned long long* wrong)
 {
     const uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -370,7 +371,7 @@ bool read_ahead(size_t page_len)
         soft_device d(fd, page_len, 256, 0, pages);
         const xmem::cache& c = d.get();
         scans<<<16, 128>>>(c, pages, wrong);
-        CK(cudaDeviceSynchronize() == cudaSuccess);
+        finishes("read-ahead");
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
@@ -397,7 +398,7 @@ bool read_ahead(size_t page_len)
     {
         soft_device d(wide, page_len, 2 * lanes, 0, 2 * lanes);
         bursts<<<lanes / 128, 128>>>(d.get(), wrong, wrong + 1);
-        CK(cudaDeviceSynchronize() == cudaSuccess);
+        finishes("read-ahead, all at once");
         CK(xmem::counters(d.get(), n) == cudaSuccess);
         e = xmem::error(d.get());
     }

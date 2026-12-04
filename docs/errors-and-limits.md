@@ -4,7 +4,8 @@
 
 - The first failed command's status stays in the cache; check `xmem::error` or `store::error()` after your kernels.
 - A read that fails after two retries leaves its page bad: served until it leaves L1, then dropped.
-- A write that fails leaves its page dirty, and `xmem::flush` tries it again.
+- A write that fails leaves its page dirty, and `xmem::flush` tries it again; except a write from VRAM (no host tier,
+  or no L2 slot free to take the page): that page is dropped, and `xmem::error` reports the failure.
 - A command with no completion within `XMEM_TIMEOUT_NS`, or a completion for an unknown command, marks its queue dead:
   later commands on it fail at once, slots the SSD may still access are never reused, and the controller needs a reset.
 - After an error, eviction may drop dirty pages unwritten, and a warp that finds no free slot for `XMEM_TIMEOUT_NS`

@@ -266,9 +266,10 @@ __device__ inline uint32_t l2_victim(const cache& c, unsigned mask, unsigned lea
 // Moves page q out of L1 slot i (claimed, no references) to L2, or to the SSD without a host tier or when L2 does not
 // admit it (clean: its data is there). A shadow (the L2 slot q was promoted from; no one else can take it while q is
 // not there) is reused: written back only if q is dirty. With no L2 slot to take (l2_victim's NO_ROOM) a dirty page is
-// written from VRAM. A page whose read failed (BAD) is dropped; without a host tier, so is a dirty page whose write fails (c.error reports it: there is nowhere else to keep it), unless the write
-// timed out: the SSD may still read slot i, so q stays there, dirty, with a reference never given back (as a read
-// that timed out keeps its slot). Returns false then (slot i is not free).
+// written from VRAM. A page whose read failed (BAD) is dropped; so is a dirty page written from VRAM whose write fails
+// (no host tier, or no L2 slot: c.error reports it), unless the write timed out: the SSD may still read slot i, so q
+// stays there, dirty, with a reference never given back (as a read that timed out keeps its slot). Returns false then
+// (slot i is not free).
 __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned mask, unsigned leader)
 {
     uint32_t to = SSD;
