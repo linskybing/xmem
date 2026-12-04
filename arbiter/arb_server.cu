@@ -93,7 +93,7 @@ static int run(int argc, char** argv)
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
 
-    // registration: every tenant id once, by its own user, its memory imported and mapped, its pin moved to the issuer
+    // registration: every tenant id once, by its own user, its memory imported and mapped, the file holding its pin kept
     const int ls = listen_at(sockp, any_uid);
     struct stat xs{};
     if (stat("/dev/xmem", &xs)) throw std::runtime_error("stat /dev/xmem");
