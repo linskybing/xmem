@@ -167,6 +167,8 @@ static long xmem_pin(struct file_state *s, struct xmem_pin __user *arg)
 
 	if (copy_from_user(&x, arg, sizeof(x)))
 		return -EFAULT;
+	if (!x.len || x.len % VRAM_PAGE)  // out holds len / 64 KiB addresses
+		return -EINVAL;
 	v = kzalloc(sizeof(*v), GFP_KERNEL);
 	if (!v)
 		return -ENOMEM;
@@ -180,7 +182,8 @@ static long xmem_pin(struct file_state *s, struct xmem_pin __user *arg)
 		kfree(v);
 		return rc;
 	}
-	if (!NVIDIA_P2P_PAGE_TABLE_VERSION_COMPATIBLE(v->pt) || v->pt->page_size != NVIDIA_P2P_PAGE_SIZE_64KB)
+	if (!NVIDIA_P2P_PAGE_TABLE_VERSION_COMPATIBLE(v->pt) || v->pt->page_size != NVIDIA_P2P_PAGE_SIZE_64KB ||
+	    v->pt->entries != x.len / VRAM_PAGE)  // more would write past the caller's out
 		rc = -EOPNOTSUPP;
 	if (!rc && x.pci) {
 		v->peer = peer_of(x.pci);
