@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "xmem/paths/rdma_core.h"
+#include "xmem/main.h"
 
 template <class E, class F> static bool throws(F&& f)
 {
@@ -51,7 +52,7 @@ struct scripted_qp {
     }
 };
 
-static uint64_t run(scripted_qp& q, size_t n)
+static uint64_t post_all(scripted_qp& q, size_t n)
 {
     return xmem::rdma_round(n, q.depth, [&](size_t f, size_t k) { return q.post(f, k); }, [&](uint64_t* b) { return q.poll(b); });
 }
@@ -60,20 +61,20 @@ static int run()
 {
     // the round loop: every move posted once, in order, never more than depth in flight
     scripted_qp ok{8};
-    CK(run(ok, 100) == 0 && ok.posted.size() == 100 && ok.most <= 8);
+    CK(post_all(ok, 100) == 0 && ok.posted.size() == 100 && ok.most <= 8);
     for (size_t i = 0; i < 100; i++)
         CK(ok.posted[i] == i);
     scripted_qp empty{8};
-    CK(run(empty, 0) == 0 && empty.posted.empty());
+    CK(post_all(empty, 0) == 0 && empty.posted.empty());
     // a failed completion: nothing is posted after it is seen; what was in flight and the rest count as failed
     scripted_qp f{8};
     f.fail = {20};
-    const uint64_t failed = run(f, 100);
+    const uint64_t failed = post_all(f, 100);
     CK(failed == 100 - 20 && f.posted.size() < 100);
     // a refused post: the moves not posted count as failed
     scripted_qp p{8};
     p.accept = 30;
-    CK(run(p, 100) == 70 && p.posted.size() == 30);
+    CK(post_all(p, 100) == 70 && p.posted.size() == 30);
     // a queue pair reporting more completions than requests in flight is a bug, not a result
     CK(throws<std::logic_error>([] {
         xmem::rdma_round(4, 4, [](size_t, size_t k) { return k; }, [](uint64_t*) { return size_t(5); });
@@ -162,12 +163,4 @@ static int run()
     return 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "rdma_core: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("rdma_core", run); }

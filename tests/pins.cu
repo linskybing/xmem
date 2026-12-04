@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "check.h"
+#include "xmem/main.h"
 
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci 0: physical; va: STOCK=1
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
@@ -174,7 +175,7 @@ static int run(int argc, char** argv)
         other_dev{a, gpu, part, (uint64_t) bpa.data()}, self{b, 0, part, (uint64_t) bpa.data()}, good{a, 0, part, (uint64_t) bpa.data()};
     const bool adopt_refused = ioctl(b, XMEM_ADOPT, &not_xmem) != 0 && errno == EINVAL && ioctl(b, XMEM_ADOPT, &longer) != 0 &&
                                errno == EINVAL && ioctl(b, XMEM_ADOPT, &other_dev) != 0 && ioctl(b, XMEM_ADOPT, &self) != 0;
-    const bool adopted = ioctl(b, XMEM_ADOPT, &good) == 0 && std::equal(apa.begin(), apa.begin() + parts, bpa.begin()) &&
+    const bool adopted = ioctl(b, XMEM_ADOPT, &good) == 0 && std::equal(apa.data(), apa.data() + parts, bpa.data()) &&
                          ioctl(b, XMEM_ADOPT, &good) != 0;  // nothing left in a
     close(a), close(null_fd);
     size_t awrong = !adopted;
@@ -195,12 +196,4 @@ static int run(int argc, char** argv)
     return ok ? 0 : 1;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "pins: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("pins", run, argc, argv); }

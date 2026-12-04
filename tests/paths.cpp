@@ -8,6 +8,7 @@
 #include "fake_sysfs.h"
 #include "xmem/drives.h"
 #include "xmem/paths/emu.h"
+#include "xmem/main.h"
 
 constexpr size_t SLOT = 4096;  // emu path's page size by default
 
@@ -181,12 +182,4 @@ static int run()
     return 0;
 }
 
-int main()
-{
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "paths: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("paths", run); }

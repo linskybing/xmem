@@ -18,6 +18,7 @@
 
 #include "xmem/drives.h"
 #include "xmem/emu.cuh"
+#include "xmem/main.h"
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
 __host__ __device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
@@ -116,80 +117,67 @@ static int run(int argc, char** argv)
     }
     const bool io = mode == 4;
     const uint64_t iops = xmem::arg_u64(argc, argv, 10, 0), mbps = xmem::arg_u64(argc, argv, 11, 0);
-    const auto n1 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
-               n2 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
-               nq = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 7, 0, 1, UINT32_MAX)),
-               reps = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 9, 0, 1, UINT32_MAX));
+    const auto n1 = xmem::arg_u32(argc, argv, 2, 0, 1),
+               n2 = xmem::arg_u32(argc, argv, 3, 0, 0),
+               nq = xmem::arg_u32(argc, argv, 7, 0, 1),
+               reps = xmem::arg_u32(argc, argv, 9, 0, 1);
     const uint64_t ws = xmem::arg_u64(argc, argv, 4, 0, 1), lat = xmem::arg_u64(argc, argv, 8, 0);
-    const auto threads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 5, 0, 1, UINT32_MAX)),
-               reads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 6, 0, 0, UINT32_MAX));
-    try {
-        emu_device d(n1, n2, nq, ws);
-        pattern<<<1024, 256>>>(d.c, d.disk, ws);
-        unsigned long long* wrong;
-        cudaMalloc(&wrong, 8), cudaMemset(wrong, 0, 8);
-        cudaDeviceSynchronize();
-        cudaStream_t s;  // not the legacy stream: device-wide syncs would wait for the controller kernel
-        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-        const bool fits = ws <= n1 && !io;
-        if (fits)
-            preload<<<256, 128, 0, s>>>(d.c, d.disk, ws);
-        else {
-            d.start(lat, iops, mbps * 1000000);
-            if (!io)
-                warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
-        }
-        cudaEvent_t t0, t1;
-        cudaEventCreate(&t0), cudaEventCreate(&t1);
-        for (uint32_t rep = 0; rep < reps; rep++) {
-            unsigned long long a[4], b[4], bad;
-            cudaStreamSynchronize(s);
-            xmem::counters(d.c, a);
-            cudaEventRecord(t0, s);
-            if (io)
-                work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else if (mode == 5)
-                work_page<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else if (mode == 1)
-                work<1><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else if (mode == 2)
-                work<2><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else if (mode == 3)
-                work<3><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            else
-                work<0><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
-            cudaEventRecord(t1, s);
-            if (cudaError_t e = cudaEventSynchronize(t1)) {
-                fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));
-                return 1;
-            }
-            float ms;
-            unsigned err;
-            cudaEventElapsedTime(&ms, t0, t1);
-            xmem::counters(d.c, b);
-            cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost);
-            cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
-            printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x,%zu\n", argv[1], n1, n2,
-                   (unsigned long long) ws, threads, reads, nq, (unsigned long long) lat, rep, ms * 1e3,
-                   (double) threads * reads / ms * 1e3, b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3], bad, err,
-                   xmem::page_bytes(d.c));
-            fflush(stdout);
-        }
-        if (!fits)
-            d.stop_controller();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "%s\n", e.what());
-        return 1;
+    const auto threads = xmem::arg_u32(argc, argv, 5, 0, 1),
+               reads = xmem::arg_u32(argc, argv, 6, 0, 0);
+    emu_device d(n1, n2, nq, ws);
+    pattern<<<1024, 256>>>(d.c, d.disk, ws);
+    unsigned long long* wrong;
+    cudaMalloc(&wrong, 8), cudaMemset(wrong, 0, 8);
+    cudaDeviceSynchronize();
+    cudaStream_t s;  // not the legacy stream: device-wide syncs would wait for the controller kernel
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    const bool fits = ws <= n1 && !io;
+    if (fits)
+        preload<<<256, 128, 0, s>>>(d.c, d.disk, ws);
+    else {
+        d.start(lat, iops, mbps * 1000000);
+        if (!io)
+            warm<<<256, 128, 0, s>>>(d.c, ws, wrong);
     }
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0), cudaEventCreate(&t1);
+    for (uint32_t rep = 0; rep < reps; rep++) {
+        unsigned long long a[4], b[4], bad;
+        cudaStreamSynchronize(s);
+        xmem::counters(d.c, a);
+        cudaEventRecord(t0, s);
+        if (io)
+            work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        else if (mode == 5)
+            work_page<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        else if (mode == 1)
+            work<1><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        else if (mode == 2)
+            work<2><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        else if (mode == 3)
+            work<3><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        else
+            work<0><<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+        cudaEventRecord(t1, s);
+        if (cudaError_t e = cudaEventSynchronize(t1)) {
+            fprintf(stderr, "kernel: %s\n", cudaGetErrorString(e));
+            return 1;
+        }
+        float ms;
+        unsigned err;
+        cudaEventElapsedTime(&ms, t0, t1);
+        xmem::counters(d.c, b);
+        cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost);
+        cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
+        printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x,%zu\n", argv[1], n1, n2,
+               (unsigned long long) ws, threads, reads, nq, (unsigned long long) lat, rep, ms * 1e3,
+               (double) threads * reads / ms * 1e3, b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3], bad, err,
+               xmem::page_bytes(d.c));
+        fflush(stdout);
+    }
+    if (!fits)
+        d.stop_controller();
     return 0;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "vm: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("vm", run, argc, argv); }

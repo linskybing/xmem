@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "xmem/split_run.cuh"
+#include "xmem/main.h"
 
 __global__ void sum_k(const float* x, long lo, long hi, float* out) {
     float s = 0;
@@ -32,11 +33,4 @@ static int run() {
     return 0;
 }
 
-int main() {
-    try {
-        return run();
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "split_run: %s\n", e.what());
-        return 1;
-    }
-}
+int main() { return xmem::guarded("split_run", run); }

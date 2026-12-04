@@ -16,6 +16,7 @@
 
 #include "xmem/drives.h"
 #include "xmem/emu.cuh"
+#include "xmem/main.h"
 
 constexpr uint32_t UNSEEN = ~0u;
 
@@ -60,14 +61,14 @@ static int run(int argc, char** argv)
         fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS [MBPS]]\n");
         return 2;
     }
-    const auto scale = static_cast<unsigned>(xmem::arg_u64(argc, argv, 1, 0, 1, 31)),
-               degree = static_cast<unsigned>(xmem::arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
-               reps = static_cast<unsigned>(xmem::arg_u64(argc, argv, 8, 0, 1, UINT32_MAX));
-    const auto n1 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
-               n2 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 4, 0, 0, UINT32_MAX)),
-               nq = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 5, 0, 1, UINT32_MAX));
+    const auto scale = xmem::arg_u32(argc, argv, 1, 0, 1, 31),
+               degree = xmem::arg_u32(argc, argv, 2, 0, 1),
+               reps = xmem::arg_u32(argc, argv, 8, 0, 1);
+    const auto n1 = xmem::arg_u32(argc, argv, 3, 0, 0),
+               n2 = xmem::arg_u32(argc, argv, 4, 0, 0),
+               nq = xmem::arg_u32(argc, argv, 5, 0, 1);
     const uint64_t lat = xmem::arg_u64(argc, argv, 6, 0), iops = xmem::arg_u64(argc, argv, 7, 0);
-    const auto blocks = static_cast<unsigned>(xmem::arg_u64(argc, argv, 9, 1024, 1, UINT32_MAX));
+    const auto blocks = xmem::arg_u32(argc, argv, 9, 1024, 1);
     const uint64_t mbps = xmem::arg_u64(argc, argv, 10, 0);
     const uint32_t n = 1u << scale;
     const size_t nz = n;  // sizes below are in size_t
@@ -114,83 +115,70 @@ static int run(int argc, char** argv)
         }
     }
 
-    try {
-        const uint64_t page = 1ull << xmem::page_shift(), pages = (nbr.size() * 4 + page - 1) / page;
-        emu_device d(n1, n2, nq, pages);
-        cudaMemcpy(d.disk, nbr.data(), nbr.size() * 4, cudaMemcpyHostToDevice);
-        uint64_t* doff;
-        uint32_t *level, *fa, *fb, *count, *n_next, *first;
-        const uint32_t zero = 0;
-        cudaMalloc(&doff, (nz + 1) * 8), cudaMalloc(&level, nz * 4), cudaMalloc(&fa, nz * 4), cudaMalloc(&fb, nz * 4);
-        cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (nz + 1) * 4);
-        uint32_t* sorted;
-        cudaMalloc(&sorted, nz * 4);
-        size_t scan_len = 0, sort_len = 0;  // allocated before the controller runs: cudaFree would wait for it
-        void *scratch = nullptr, *sort_scratch = nullptr;
-        cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n + 1);
-        cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, fa, sorted, n, 0, static_cast<int>(scale));
-        cudaMalloc(&scratch, scan_len), cudaMalloc(&sort_scratch, sort_len);
-        cudaMemcpy(doff, off.data(), (nz + 1) * 8, cudaMemcpyHostToDevice);
-        cudaStream_t s;
-        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-        d.start(lat, iops, mbps * 1000000);
-        cudaEvent_t t0, t1;
-        cudaEventCreate(&t0), cudaEventCreate(&t1);
-        std::vector<uint32_t> got(n);
-        for (unsigned rep = 0; rep < reps; rep++) {
-            unsigned long long a[4], b[4];
-            xmem::counters(d.c, a);
-            cudaMemsetAsync(level, 0xff, nz * 4, s);
-            cudaMemcpyAsync(level + src, &zero, 4, cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync(fa, &src, 4, cudaMemcpyHostToDevice, s);
+    const uint64_t page = 1ull << xmem::page_shift(), pages = (nbr.size() * 4 + page - 1) / page;
+    emu_device d(n1, n2, nq, pages);
+    cudaMemcpy(d.disk, nbr.data(), nbr.size() * 4, cudaMemcpyHostToDevice);
+    uint64_t* doff;
+    uint32_t *level, *fa, *fb, *count, *n_next, *first;
+    const uint32_t zero = 0;
+    cudaMalloc(&doff, (nz + 1) * 8), cudaMalloc(&level, nz * 4), cudaMalloc(&fa, nz * 4), cudaMalloc(&fb, nz * 4);
+    cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (nz + 1) * 4);
+    uint32_t* sorted;
+    cudaMalloc(&sorted, nz * 4);
+    size_t scan_len = 0, sort_len = 0;  // allocated before the controller runs: cudaFree would wait for it
+    void *scratch = nullptr, *sort_scratch = nullptr;
+    cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n + 1);
+    cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, fa, sorted, n, 0, static_cast<int>(scale));
+    cudaMalloc(&scratch, scan_len), cudaMalloc(&sort_scratch, sort_len);
+    cudaMemcpy(doff, off.data(), (nz + 1) * 8, cudaMemcpyHostToDevice);
+    cudaStream_t s;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    d.start(lat, iops, mbps * 1000000);
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0), cudaEventCreate(&t1);
+    std::vector<uint32_t> got(n);
+    for (unsigned rep = 0; rep < reps; rep++) {
+        unsigned long long a[4], b[4];
+        xmem::counters(d.c, a);
+        cudaMemsetAsync(level, 0xff, nz * 4, s);
+        cudaMemcpyAsync(level + src, &zero, 4, cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(fa, &src, 4, cudaMemcpyHostToDevice, s);
+        cudaStreamSynchronize(s);
+        cudaEventRecord(t0, s);
+        uint32_t n_in = 1;
+        for (uint32_t depth = 0; n_in; depth++) {
+            cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, static_cast<int>(scale), s);
+            const uint32_t* in = SORT ? sorted : depth % 2 ? fb : fa;
+            chunks<<<256, 256, 0, s>>>(doff, in, n_in, page / 4, first);
+            cudaMemsetAsync(first + n_in, 0, 4, s);
+            cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n_in + 1, s);  // first[n_in] = total
+            cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
             cudaStreamSynchronize(s);
-            cudaEventRecord(t0, s);
-            uint32_t n_in = 1;
-            for (uint32_t depth = 0; n_in; depth++) {
-                cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, static_cast<int>(scale), s);
-                const uint32_t* in = SORT ? sorted : depth % 2 ? fb : fa;
-                chunks<<<256, 256, 0, s>>>(doff, in, n_in, page / 4, first);
-                cudaMemsetAsync(first + n_in, 0, 4, s);
-                cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n_in + 1, s);  // first[n_in] = total
-                cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
-                cudaStreamSynchronize(s);
-                cudaMemsetAsync(count, 0, 4, s);
-                step<<<blocks, 128, 0, s>>>(d.c, doff, level, in, n_in, first, n_next[1], depth % 2 ? fa : fb, count, depth);
-                cudaMemcpyAsync(n_next, count, 4, cudaMemcpyDeviceToHost, s);
-                cudaStreamSynchronize(s);
-                n_in = *n_next;
-            }
-            cudaEventRecord(t1, s);
+            cudaMemsetAsync(count, 0, 4, s);
+            step<<<blocks, 128, 0, s>>>(d.c, doff, level, in, n_in, first, n_next[1], depth % 2 ? fa : fb, count, depth);
+            cudaMemcpyAsync(n_next, count, 4, cudaMemcpyDeviceToHost, s);
             cudaStreamSynchronize(s);
-            float ms;
-            cudaEventElapsedTime(&ms, t0, t1);
-            cudaMemcpy(got.data(), level, nz * 4, cudaMemcpyDeviceToHost);
-            size_t wrong = 0;
-            for (uint32_t u = 0; u < n; u++)
-                wrong += got[u] != ref[u];
-            xmem::counters(d.c, b);
-            unsigned err;
-            cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
-            printf("%u,%u,%zu,%llu,%u,%u,%llu,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%zu,%llu,%llu,0x%x\n", scale, degree, nbr.size(),
-                   (unsigned long long) pages, n1, n2, (unsigned long long) lat, (unsigned long long) iops, rep, ms * 1e3,
-                   static_cast<double>(nbr.size()) / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong, (unsigned long long) page,
-                   (unsigned long long) mbps, err);
-            fflush(stdout);
+            n_in = *n_next;
         }
-        d.stop_controller();
-    } catch (const std::exception& e) {
-        fprintf(stderr, "%s\n", e.what());
-        return 1;
+        cudaEventRecord(t1, s);
+        cudaStreamSynchronize(s);
+        float ms;
+        cudaEventElapsedTime(&ms, t0, t1);
+        cudaMemcpy(got.data(), level, nz * 4, cudaMemcpyDeviceToHost);
+        size_t wrong = 0;
+        for (uint32_t u = 0; u < n; u++)
+            wrong += got[u] != ref[u];
+        xmem::counters(d.c, b);
+        unsigned err;
+        cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
+        printf("%u,%u,%zu,%llu,%u,%u,%llu,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%zu,%llu,%llu,0x%x\n", scale, degree, nbr.size(),
+               (unsigned long long) pages, n1, n2, (unsigned long long) lat, (unsigned long long) iops, rep, ms * 1e3,
+               static_cast<double>(nbr.size()) / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong, (unsigned long long) page,
+               (unsigned long long) mbps, err);
+        fflush(stdout);
     }
+    d.stop_controller();
     return 0;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "bfs: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("bfs", run, argc, argv); }

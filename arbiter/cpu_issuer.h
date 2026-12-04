@@ -161,6 +161,7 @@ private:
         xmem_host hp{(uint64_t) host_, host_len_, (uint64_t) bus.data(), dma, 0};
         if (ioctl(xm_, XMEM_HOST, &hp))
             throw std::runtime_error("cpu issuer: pin host memory");
+        host_pinned_ = true;
         for (unsigned k = 0; k < nq; k++) {
             Q q{};
             q.qid = uint16_t(qid0 + k);
@@ -187,8 +188,10 @@ private:
         if (xm_ >= 0) close(xm_), xm_ = -1;  // deletes the queues first, then unpins (kernel/xmem.c)
         if (db_ && db_ != MAP_FAILED) munmap(db_, db_len_);
         db_ = nullptr;
-        // host_ is never freed: if a queue could not be deleted, xmem keeps its pages pinned and the drive may still
-        // write there, so they must not go back to this process's allocator (released at process exit)
+        // host_ is freed only if it was never pinned: if a queue could not be deleted, xmem keeps its pages pinned and
+        // the drive may still write there, so they must not go back to this process's allocator (released at exit)
+        if (!host_pinned_)
+            free(host_), host_ = nullptr;
     }
 
     struct Q {
@@ -212,6 +215,7 @@ private:
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
     uint8_t* host_ = nullptr;
+    bool host_pinned_ = false;
     std::vector<Q> q_;
 };
 

@@ -18,6 +18,7 @@
 #include "extent.h"
 #include "xmem/host.h"
 #include "xproc.h"
+#include "xmem/main.h"
 
 using namespace xmem::arbiter;
 
@@ -34,11 +35,10 @@ static int run(int argc, char** argv)
     const unsigned n = xmem::u64_in(argv[5], "N", 1, XRING - 1);
     const uint64_t span = uint64_t(xmem::f64_in(argv[6], "LBA_SPAN_GiB", 0) * (1ull << 30));
     const double secs = xmem::f64_in(argv[7], "SECONDS", 1e-9), warm = xmem::env_f64("ARB_WARM", 2, 0);
-    const char* sockp = getenv("ARB_SOCK");
-    const char* part = getenv("ARB_PART");
-    if (!sockp || !part || bytes % 4096 || ext % bytes || span < bytes) throw std::runtime_error("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
-    if (getenv("ARB_CORE")) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
-    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
+    const std::string sockp = xmem::env_str("ARB_SOCK"), part = xmem::env_str("ARB_PART");
+    if (sockp.empty() || part.empty() || bytes % 4096 || ext % bytes || span < bytes) throw std::runtime_error("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
+    if (!xmem::env_str("ARB_CORE").empty()) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
+    const xmem::namespace_info ns = xmem::probe("/sys", part, xmem::env_str("XMEM_NVME"));
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
@@ -102,12 +102,4 @@ static int run(int argc, char** argv)
     return 0;  // closing the socket tells the server this tenant is gone
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "arb_tenant: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("arb_tenant", run, argc, argv); }

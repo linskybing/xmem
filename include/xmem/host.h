@@ -247,12 +247,13 @@ private:
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");
         dr.bdf = n.bdf;
-        uint64_t first;
-        if (!qid.empty() ? !to_u64(qid, first) : n.linux_queues < 0)
-            fail(qid.empty() ? "cannot count Linux's queues of " + part + "; set XMEM_QID to Linux's I/O queue count + 1"
-                             : "XMEM_QID " + qid + " is not an unsigned number");
-        if (qid.empty())
+        uint64_t first = 0;
+        if (qid.empty()) {
+            if (n.linux_queues < 0)
+                fail("cannot count Linux's queues of " + part + "; set XMEM_QID to Linux's I/O queue count + 1");
             first = n.linux_queues + 1;  // Linux: 1..N
+        } else if (!to_u64(qid, first))
+            fail("XMEM_QID " + qid + " is not an unsigned number");
         if (first == 0 || first > 0xffff || first + c_.nq - 1 > 0xffff)  // the last of the drive's queues too; no wrap
             fail("XMEM_QID: queue IDs " + std::to_string(first) + " and the next " + std::to_string(c_.nq - 1) +
                  " must lie in 1..65535");

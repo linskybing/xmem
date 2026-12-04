@@ -28,7 +28,7 @@ inline void pin_to(unsigned cpu)
 inline std::vector<unsigned> cpus(const char* name, size_t n)
 {
     std::vector<unsigned> v;
-    if (getenv(name)) {
+    if (!env_str(name).empty()) {
         for (const std::string& s : env_list(name))
             v.push_back(u64_in(s, name, 0, CPU_SETSIZE - 1));
     } else {

@@ -26,6 +26,7 @@
 #include "cli.h"
 #include "config.h"
 #include "cpu_issuer.h"
+#include "xmem/main.h"
 
 using namespace xmem::arbiter;
 using cli::now_ns;
@@ -74,13 +75,13 @@ static int run(int argc, char** argv)
             throw std::runtime_error("bad tenant " + std::string(argv[i]) + ": bytes a multiple of 4096 dividing 64 MiB, at least bytes between lo and hi");
         sp.push_back(x);
     }
-    const char* part = getenv("ARB_PART");
-    if (!part) throw std::runtime_error("set ARB_PART");
-    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
-    if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
-        throw std::runtime_error(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
-    if (ns.linux_queues < 0) throw std::runtime_error(std::string("cannot count Linux's queues of ") + part);
-    for (const Spec& x : sp) if (x.hi > ns.bytes) throw std::runtime_error(std::string("an LBA range is past the end of ") + part);
+    const std::string part = xmem::env_str("ARB_PART");
+    if (part.empty()) throw std::runtime_error("set ARB_PART");
+    const xmem::namespace_info ns = xmem::probe("/sys", part, xmem::env_str("XMEM_NVME"));
+    if (open(("/dev/" + part).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
+        throw std::runtime_error("open /dev/" + part + " (O_EXCL): " + strerror(errno));
+    if (ns.linux_queues < 0) throw std::runtime_error("cannot count Linux's queues of " + part);
+    for (const Spec& x : sp) if (x.hi > ns.bytes) throw std::runtime_error("an LBA range is past the end of " + part);
     const unsigned qid0 = ns.linux_queues + 1;
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
     const std::vector<unsigned> cores = cli::cpus("ARB_CORES", 2);  // the arbiter's, then at least one for the tenants
@@ -176,12 +177,4 @@ static int run(int argc, char** argv)
     return is.errors() ? 3 : 0;
 }
 
-int main(int argc, char** argv)
-{
-    try {
-        return run(argc, argv);
-    } catch (const std::exception& e) {
-        fprintf(stderr, "bench_arbiter: %s\n", e.what());
-        return 1;
-    }
-}
+int main(int argc, char** argv) { return xmem::guarded("bench_arbiter", run, argc, argv); }
