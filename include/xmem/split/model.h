@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <cmath>
 #include <map>
 #include <set>
@@ -103,7 +104,7 @@ inline double per_unit(const pair& p, const std::string& resource)
 // Time as a function of x, the units of the first pair: a * x + b, caused by `resource` (empty: a pair's own rate).
 struct line {
     std::string resource;
-    double a, b;
+    double a = 0, b = 0;
 };
 
 inline std::vector<line> lines(const model& m, const pair& p, const pair& q, double demand)
@@ -158,10 +159,10 @@ inline plan make_plan(const model& m, int gpu, long demand)
         for (const auto& k : ls)
             if (l.a != k.a)
                 xs.push_back(std::clamp((k.b - l.b) / (l.a - k.a), from, to));
-    double best = INFINITY;
+    double best = std::numeric_limits<double>::infinity();
     for (double x : xs)
         best = std::min(best, detail::time_at(ls, x));
-    double first = INFINITY, last = -INFINITY;
+    double first = std::numeric_limits<double>::infinity(), last = -first;
     for (double x : xs)
         if (detail::time_at(ls, x) <= best * (1 + 1e-9))
             first = std::min(first, x), last = std::max(last, x);
@@ -175,7 +176,8 @@ inline plan make_plan(const model& m, int gpu, long demand)
     const long g = std::max(p.grain, q.grain), lo = static_cast<long>(first_gets_grain ? from : d - to), hi = static_cast<long>(first_gets_grain ? to : d - from);
     const double want = first_gets_grain ? mid : d - mid;
     const long a = (lo + g - 1) / g * g, b = hi / g * g;  // the whole grains inside [lo, hi], if a <= b
-    const long y = a <= b ? std::clamp(std::lround(want / g) * g, a, b) : want - lo <= hi - want ? lo : hi;  // else the nearer bound
+    const long y = a <= b ? std::clamp(std::lround(want / static_cast<double>(g)) * g, a, b)
+                                                     : want - static_cast<double>(lo) <= static_cast<double>(hi) - want ? lo : hi;  // else the nearer bound
     out.units[at[first_gets_grain ? 0 : 1]] = y, out.units[at[first_gets_grain ? 1 : 0]] = demand - y;
     for (const auto& l : ls)
         if (!l.resource.empty() && best > 0 && l.a * mid + l.b >= best * (1 - 1e-6))

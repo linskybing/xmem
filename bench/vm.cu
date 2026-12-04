@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../tests/check.h"
 #include "xmem/emu.cuh"
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
@@ -23,8 +24,8 @@ __host__ __device__ inline unsigned words(const xmem::cache& c) { return xmem::p
 
 __global__ void pattern(xmem::cache c, uint8_t* disk, uint64_t pages)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * words(c); i += gridDim.x * blockDim.x)
-        ((uint64_t*) disk)[i] = word(i / words(c), i % words(c));
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * words(c); i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+        reinterpret_cast<uint64_t*>(disk)[i] = word(i / words(c), i % words(c));
 }
 
 // A working set that fits L1 is placed there directly (no controller needed, e.g. under ncu, which serializes kernels).
@@ -32,7 +33,7 @@ __global__ void preload(xmem::cache c, const uint8_t* disk, uint64_t ws)
 {
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < ws; p += gridDim.x * blockDim.x / 32) {
         for (unsigned k = xmem::lane_id(); k < xmem::page_bytes(c) / 16; k += 32)
-            ((uint4*) (c.l1 + (p << c.shift)))[k] = ((const uint4*) (disk + (p << c.shift)))[k];
+            reinterpret_cast<uint4*>(c.l1 + (p << c.shift))[k] = reinterpret_cast<const uint4*>(disk + (p << c.shift))[k];
         if (xmem::lane_id() == 0)
             c.where[p] = xmem::L1 | p, c.l1_owner[p] = p + 1;
     }
@@ -95,13 +96,13 @@ __global__ void work_io(xmem::cache c, uint64_t ws, unsigned threads, unsigned r
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t p = (x >> 8) % ws;
         xmem::io(c, xmem::NVME_READ, p, slot);
-        const uint64_t* got = (const uint64_t*) (c.l1 + ((size_t) slot << c.shift));
+        const uint64_t* got = reinterpret_cast<const uint64_t*>(c.l1 + (static_cast<size_t>(slot) << c.shift));
         if (xmem::vload(got[1]) != word(p, 1) || xmem::vload(got[words(c) - 1]) != word(p, words(c) - 1))
             atomicAdd(wrong, 1ull);
     }
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // kernels launch while the controller kernel runs
     const char* modes[] = {"same", "lane", "mix", "mixw", "io", "page"};
@@ -114,10 +115,14 @@ int main(int argc, char** argv)
         return 2;
     }
     const bool io = mode == 4;
-    const uint64_t iops = argc > 10 ? atoll(argv[10]) : 0, mbps = argc > 11 ? atoll(argv[11]) : 0;
-    const uint32_t n1 = atoi(argv[2]), n2 = atoi(argv[3]), nq = atoi(argv[7]), reps = atoi(argv[9]);
-    const uint64_t ws = atoll(argv[4]), lat = atoll(argv[8]);
-    const unsigned threads = atoi(argv[5]), reads = atoi(argv[6]);
+    const uint64_t iops = arg_u64(argc, argv, 10, 0), mbps = arg_u64(argc, argv, 11, 0);
+    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
+               nq = static_cast<uint32_t>(arg_u64(argc, argv, 7, 0, 1, UINT32_MAX)),
+               reps = static_cast<uint32_t>(arg_u64(argc, argv, 9, 0, 1, UINT32_MAX));
+    const uint64_t ws = arg_u64(argc, argv, 4, 0, 1), lat = arg_u64(argc, argv, 8, 0);
+    const auto threads = static_cast<unsigned>(arg_u64(argc, argv, 5, 0, 1, UINT32_MAX)),
+               reads = static_cast<unsigned>(arg_u64(argc, argv, 6, 0, 0, UINT32_MAX));
     try {
         emu_device d(n1, n2, nq, ws);
         pattern<<<1024, 256>>>(d.c, d.disk, ws);
@@ -174,6 +179,17 @@ int main(int argc, char** argv)
             d.stop_controller();
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "vm: %s\n", e.what());
         return 1;
     }
 }

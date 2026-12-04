@@ -93,13 +93,15 @@ class rdma_qp {
 public:
     rdma_qp(const rdma_device& d, uint32_t depth) : d_(d)
     {
-        if (!(cq_ = ibv_create_cq(d.ctx(), int(depth), nullptr, nullptr, 0)))
+        cq_ = ibv_create_cq(d.ctx(), int(depth), nullptr, nullptr, 0);
+        if (!cq_)
             rdma_fail("create a completion queue", errno);
         ibv_qp_init_attr init{};
         init.send_cq = init.recv_cq = cq_;
         init.cap.max_send_wr = depth, init.cap.max_recv_wr = 1, init.cap.max_send_sge = init.cap.max_recv_sge = 1;
         init.qp_type = IBV_QPT_RC;
-        if (!(qp_ = ibv_create_qp(d.pd(), &init))) {
+        qp_ = ibv_create_qp(d.pd(), &init);
+        if (!qp_) {
             const int rc = errno;
             ibv_destroy_cq(cq_);
             rdma_fail("create a queue pair", rc);

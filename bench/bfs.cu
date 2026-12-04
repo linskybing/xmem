@@ -14,6 +14,7 @@
 #include <queue>
 #include <random>
 
+#include "../tests/check.h"
 #include "xmem/emu.cuh"
 
 constexpr uint32_t UNSEEN = ~0u;
@@ -52,23 +53,28 @@ __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const 
     }
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);
     if (argc < 9) {
         fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS [MBPS]]\n");
         return 2;
     }
-    const unsigned scale = atoi(argv[1]), degree = atoi(argv[2]), reps = atoi(argv[8]);
-    const uint32_t n1 = atoi(argv[3]), n2 = atoi(argv[4]), nq = atoi(argv[5]);
-    const uint64_t lat = atoll(argv[6]), iops = atoll(argv[7]);
-    const unsigned blocks = argc > 9 ? atoi(argv[9]) : 1024;
-    const uint64_t mbps = argc > 10 ? atoll(argv[10]) : 0;
+    const auto scale = static_cast<unsigned>(arg_u64(argc, argv, 1, 0, 1, 31)),
+               degree = static_cast<unsigned>(arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
+               reps = static_cast<unsigned>(arg_u64(argc, argv, 8, 0, 1, UINT32_MAX));
+    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 4, 0, 0, UINT32_MAX)),
+               nq = static_cast<uint32_t>(arg_u64(argc, argv, 5, 0, 1, UINT32_MAX));
+    const uint64_t lat = arg_u64(argc, argv, 6, 0), iops = arg_u64(argc, argv, 7, 0);
+    const auto blocks = static_cast<unsigned>(arg_u64(argc, argv, 9, 1024, 1, UINT32_MAX));
+    const uint64_t mbps = arg_u64(argc, argv, 10, 0);
     const uint32_t n = 1u << scale;
-    const uint64_t m = (uint64_t) n * degree;
+    const size_t nz = n;  // sizes below are in size_t
+    const uint64_t m = static_cast<uint64_t>(n) * degree;
 
     // R-MAT edges (a=0.57, b=c=0.19), undirected, as CSR.
-    std::mt19937_64 rng(1);
+    std::mt19937_64 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, reproducible graph
     std::uniform_real_distribution<double> r01(0, 1);
     std::vector<std::pair<uint32_t, uint32_t>> edges;
     edges.reserve(2 * m);
@@ -115,16 +121,16 @@ int main(int argc, char** argv)
         uint64_t* doff;
         uint32_t *level, *fa, *fb, *count, *n_next, *first;
         const uint32_t zero = 0;
-        cudaMalloc(&doff, (n + 1) * 8), cudaMalloc(&level, n * 4), cudaMalloc(&fa, n * 4), cudaMalloc(&fb, n * 4);
-        cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (n + 1) * 4);
+        cudaMalloc(&doff, (nz + 1) * 8), cudaMalloc(&level, nz * 4), cudaMalloc(&fa, nz * 4), cudaMalloc(&fb, nz * 4);
+        cudaMalloc(&count, 4), cudaMallocHost(&n_next, 8), cudaMalloc(&first, (nz + 1) * 4);
         uint32_t* sorted;
-        cudaMalloc(&sorted, n * 4);
+        cudaMalloc(&sorted, nz * 4);
         size_t scan_len = 0, sort_len = 0;  // allocated before the controller runs: cudaFree would wait for it
         void *scratch = nullptr, *sort_scratch = nullptr;
         cub::DeviceScan::ExclusiveSum(scratch, scan_len, first, first, n + 1);
-        cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, fa, sorted, n, 0, scale);
+        cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, fa, sorted, n, 0, static_cast<int>(scale));
         cudaMalloc(&scratch, scan_len), cudaMalloc(&sort_scratch, sort_len);
-        cudaMemcpy(doff, off.data(), (n + 1) * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(doff, off.data(), (nz + 1) * 8, cudaMemcpyHostToDevice);
         cudaStream_t s;
         cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
         d.start(lat, iops, mbps * 1000000);
@@ -134,14 +140,14 @@ int main(int argc, char** argv)
         for (unsigned rep = 0; rep < reps; rep++) {
             unsigned long long a[4], b[4];
             xmem::counters(d.c, a);
-            cudaMemsetAsync(level, 0xff, n * 4, s);
+            cudaMemsetAsync(level, 0xff, nz * 4, s);
             cudaMemcpyAsync(level + src, &zero, 4, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(fa, &src, 4, cudaMemcpyHostToDevice, s);
             cudaStreamSynchronize(s);
             cudaEventRecord(t0, s);
             uint32_t n_in = 1;
             for (uint32_t depth = 0; n_in; depth++) {
-                cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, scale, s);
+                cub::DeviceRadixSort::SortKeys(sort_scratch, sort_len, depth % 2 ? fb : fa, sorted, n_in, 0, static_cast<int>(scale), s);
                 const uint32_t* in = SORT ? sorted : depth % 2 ? fb : fa;
                 chunks<<<256, 256, 0, s>>>(doff, in, n_in, page / 4, first);
                 cudaMemsetAsync(first + n_in, 0, 4, s);
@@ -158,7 +164,7 @@ int main(int argc, char** argv)
             cudaStreamSynchronize(s);
             float ms;
             cudaEventElapsedTime(&ms, t0, t1);
-            cudaMemcpy(got.data(), level, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(got.data(), level, nz * 4, cudaMemcpyDeviceToHost);
             size_t wrong = 0;
             for (uint32_t u = 0; u < n; u++)
                 wrong += got[u] != ref[u];
@@ -167,13 +173,24 @@ int main(int argc, char** argv)
             cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
             printf("%u,%u,%zu,%llu,%u,%u,%llu,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%zu,%llu,%llu,0x%x\n", scale, degree, nbr.size(),
                    (unsigned long long) pages, n1, n2, (unsigned long long) lat, (unsigned long long) iops, rep, ms * 1e3,
-                   nbr.size() / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong, (unsigned long long) page,
+                   static_cast<double>(nbr.size()) / (ms * 1e-3), b[0] - a[0], b[1] - a[1], b[2] - a[2], wrong, (unsigned long long) page,
                    (unsigned long long) mbps, err);
             fflush(stdout);
         }
         d.stop_controller();
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "bfs: %s\n", e.what());
         return 1;
     }
 }

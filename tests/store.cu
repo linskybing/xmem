@@ -7,33 +7,32 @@
 #include <cstring>
 #include <memory>
 
+#include "check.h"
 #include "xmem/store.h"
-
-#define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 __host__ __device__ inline uint64_t word(uint64_t p, uint64_t w) { return p << 32 ^ w * 0x9E3779B97F4A7C15ull; }
 
 __global__ void fill(uint64_t* dst, uint64_t first, uint64_t n, uint64_t words)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words; i += gridDim.x * blockDim.x)
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n * words; i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
         dst[i] = word(first + i / words, i % words);
 }
 
 __global__ void check(xmem::cache c, uint64_t pages, uint64_t words, unsigned long long* wrong)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * words; i += gridDim.x * blockDim.x)
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < pages * words; i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
         if (xmem::read<uint64_t>(c, i) != word(i / words, i % words))
             atomicAdd(wrong, 1);
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // the emulator's kernel never ends: load ours first
     CK(argc > 1);
-    const uint64_t pages = atoll(argv[1]), per_put = argc > 3 ? atoll(argv[3]) : 4096;
+    const uint64_t pages = arg_u64(argc, argv, 1, 0), per_put = arg_u64(argc, argv, 3, 4096, 1);
     xmem::store::sizes s;
-    if (argc > 2 && strcmp(argv[2], "auto"))
-        s.l2 = atoll(argv[2]);
+    if (argc > 2 && strcmp(argv[2], "auto") != 0)
+        s.l2 = arg_u64(argc, argv, 2, 0);
     CK(cudaSetDevice(0) == cudaSuccess && cudaFree(0) == cudaSuccess);
     size_t free0, free1, total;
     CK(cudaMemGetInfo(&free0, &total) == cudaSuccess);
@@ -44,7 +43,7 @@ int main(int argc, char** argv)
     CK(cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking) == cudaSuccess);
     for (uint64_t first = 0; first < pages; first += per_put) {
         const uint64_t n = std::min(per_put, pages - first);
-        fill<<<256, 256, 0, q>>>((uint64_t*) st.put(first, n), first, n, words);
+        fill<<<256, 256, 0, q>>>(reinterpret_cast<uint64_t*>(st.put(first, n)), first, n, words);
         st.commit(q);
     }
     unsigned long long* wrong;
@@ -68,4 +67,14 @@ int main(int argc, char** argv)
     printf("VRAM after the store: %lld MiB below the start\n%s\n", ((long long) free0 - (long long) free1) >> 20,
            right && freed ? "STORE OK" : "STORE FAILED");
     return !(right && freed);
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "store: %s\n", e.what());
+        return 1;
+    }
 }

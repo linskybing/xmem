@@ -14,6 +14,7 @@
 #include <cstring>
 #include <memory>
 
+#include "../tests/check.h"
 #include "../tests/softnvme.h"
 #include "xmem/host.h"
 
@@ -48,17 +49,19 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
     atomicAdd(sum, (unsigned long long) s);  // keeps the reads
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     const char* mode = argc > 2 ? argv[1] : "";
-    const uint64_t pages = argc > 2 ? atoll(argv[2]) : 0;
-    const uint32_t n1 = argc > 3 ? atoi(argv[3]) : 4096, n2 = argc > 4 ? atoi(argv[4]) : 16384;
-    const unsigned threads = argc > 5 ? atoi(argv[5]) : 16384, reads = argc > 6 ? atoi(argv[6]) : 256,
-                   hot = argc > 7 ? atoi(argv[7]) : 50;
-    if (strcmp(mode, "fill") && strcmp(mode, "check") && strcmp(mode, "rand")) {
+    if (strcmp(mode, "fill") != 0 && strcmp(mode, "check") != 0 && strcmp(mode, "rand") != 0) {
         fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT]\n");
         return 2;
     }
+    const uint64_t pages = arg_u64(argc, argv, 2, 0);
+    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 4096, 1, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 4, 16384, 0, UINT32_MAX));
+    const auto threads = static_cast<unsigned>(arg_u64(argc, argv, 5, 16384, 1, UINT32_MAX)),
+               reads = static_cast<unsigned>(arg_u64(argc, argv, 6, 256, 0, UINT32_MAX)),
+               hot = static_cast<unsigned>(arg_u64(argc, argv, 7, 50, 0, 100));
     const bool soft = getenv("XMEM_SOFT");
     if (soft)
         setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
@@ -86,9 +89,9 @@ int main(int argc, char** argv)
         cudaEvent_t t0, t1;
         cudaEventCreate(&t0), cudaEventCreate(&t1);
         cudaEventRecord(t0);
-        if (!strcmp(mode, "fill"))
+        if (strcmp(mode, "fill") == 0)
             fill<<<1024, 128>>>(c, pages);
-        else if (!strcmp(mode, "check"))
+        else if (strcmp(mode, "check") == 0)
             check<<<1024, 128>>>(c, pages, out);
         else
             rand_reads<<<(threads + 127) / 128, 128>>>(c, pages, reads, hot, out);
@@ -104,15 +107,25 @@ int main(int argc, char** argv)
         xmem::counters(c, n);
         cudaMemcpy(&err, c.error, sizeof(err), cudaMemcpyDeviceToHost);
         cudaEventElapsedTime(&ms, t0, t1);
-        if (!strcmp(mode, "rand"))
+        if (strcmp(mode, "rand") == 0)
             printf("%llu,%u,%u,%u,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,0x%x\n", (unsigned long long) pages, n1, n2, threads,
                    reads, ms * 1e3, (double) threads * reads / ms * 1e3, n[0], n[1], n[2], n[3], err);
         else
             printf("%s %llu pages: %.0f ms (%.2f GB/s), SSD reads %llu, SSD writes %llu, wrong words %llu, NVMe error 0x%x\n",
-                   mode, (unsigned long long) pages, ms, pages * xmem::page_bytes(c) / (ms * 1e6), n[2], n[3], *out, err);
-        return err || (strcmp(mode, "rand") && *out) ? 1 : 0;  // rand: out is a checksum
+                   mode, (unsigned long long) pages, ms, static_cast<double>(pages * xmem::page_bytes(c)) / (ms * 1e6), n[2], n[3], *out, err);
+        return err || (strcmp(mode, "rand") != 0 && *out) ? 1 : 0;  // rand: out is a checksum
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ssd: %s\n", e.what());
         return 1;
     }
 }

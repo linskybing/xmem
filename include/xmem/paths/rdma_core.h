@@ -31,6 +31,8 @@ struct rdma_endpoint {
 
 constexpr size_t RDMA_WIRE = 4 + 4 + 4 + 2 + 1 + 1 + 16 + 8 + 8 + 4;  // magic first; integers big-endian
 
+constexpr uint8_t RDMA_MAGIC[4] = {'X', 'M', 'R', '1'};
+
 inline void rdma_encode(const rdma_endpoint& e, uint8_t* out)
 {
     size_t at = 0;
@@ -38,7 +40,7 @@ inline void rdma_encode(const rdma_endpoint& e, uint8_t* out)
         for (int i = bytes - 1; i >= 0; i--)
             out[at++] = uint8_t(v >> (8 * i));
     };
-    std::memcpy(out, "XMR1", 4), at = 4;
+    std::memcpy(out, RDMA_MAGIC, 4), at = 4;
     put(e.qpn, 4), put(e.psn, 4), put(e.lid, 2), put(e.mtu, 1), put(e.rd_atom, 1);
     std::memcpy(out + at, e.gid, 16), at += 16;
     put(e.addr, 8), put(e.len, 8), put(e.rkey, 4);
@@ -47,7 +49,7 @@ inline void rdma_encode(const rdma_endpoint& e, uint8_t* out)
 // Bytes from the network: refused unless they carry the magic and a queue pair.
 inline rdma_endpoint rdma_decode(const uint8_t* in)
 {
-    if (std::memcmp(in, "XMR1", 4))
+    if (std::memcmp(in, RDMA_MAGIC, 4) != 0)
         throw std::runtime_error("xmem: rdma: the peer did not send an xmem connection message");
     size_t at = 4;
     auto get = [&](int bytes) {

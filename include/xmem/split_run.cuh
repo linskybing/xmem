@@ -28,7 +28,7 @@ public:
         auto now = clock::now();
         if (open_) {
             step_.seconds = seconds(now - start_);
-            step_.first_done = syncs_ ? double(gpu_first_) / syncs_ : 0;
+            step_.first_done = syncs_ ? static_cast<double>(gpu_first_) / static_cast<double>(syncs_) : 0;
             policy_->observe(step_);
         }
         start_ = now, open_ = true, gpu_first_ = syncs_ = 0;
