@@ -2,7 +2,7 @@
 
 ## Errors
 
-- The first failed command's status stays in the cache; check `xmem::error` or `store::error()` after your kernels.
+- The first failed command's status stays in the cache; check `xmem::error`, or `store::status()` (a `std::error_code`), after your kernels.
 - A read that fails after two retries leaves its page bad: served until it leaves L1, then dropped.
 - A write that fails leaves its page dirty, and `xmem::flush` tries it again; except a write from VRAM (no host tier,
   or no L2 slot free to take the page): that page is dropped, and `xmem::error` reports the failure.
@@ -13,6 +13,8 @@
 - After an error, eviction may drop dirty pages unwritten, and a warp that finds no free slot for `XMEM_TIMEOUT_NS`
   gives up: its access changes nothing and `cursor::page` returns `nullptr`.
 - An index past the array changes nothing and reports `OUT_OF_RANGE`.
+- An `xmem::copy` that throws (a CUDA error) gives back the pages it was moving; their contents are then undefined.
+- A buffer freed while a kernel still holds one of its pages keeps that page as it is and counts a misuse.
 
 ## Limits
 

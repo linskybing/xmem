@@ -15,6 +15,8 @@ XMEM_PAGE=4096
 # xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s); 0 or 1, not with XMEM_PART.
 # Its kernel never ends, so kernels must be loaded before it starts: set CUDA_MODULE_LOADING=EAGER (checked).
 XMEM_EMU=0
+# xmem::store's tiers in bytes (whole pages): L1 in VRAM, L2 in pinned host RAM; unset: from free VRAM and MemAvailable.
+# XMEM_L1_BYTES, XMEM_L2_BYTES   (default: unset)
 # bench/ssd: any value (even 0) turns it on; it lets a CPU thread play the controller on any block device.
 # XMEM_SOFT=1           (default: unset)
 # Path instances, name:key=value,...;name:... (e.g. emu:page=16384,slots=64); read by entry points only.

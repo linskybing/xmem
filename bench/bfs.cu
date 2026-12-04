@@ -1,5 +1,5 @@
 // BFS over an R-MAT graph whose neighbor array lives on the emulated SSD (xmem/emu.cuh) and is read
-// through xmem::cache; offsets and levels stay in VRAM. Each level's frontier is sorted by vertex, so the
+// through an xmem::array; offsets and levels stay in VRAM. Each level's frontier is sorted by vertex, so the
 // warps walk the neighbor array in order (a page holds the lists of many consecutive vertices), and split
 // into chunks of one page of neighbors, one warp per chunk, so hubs do not leave a tail of single warps.
 // Levels are checked against a CPU BFS.
@@ -14,17 +14,16 @@
 #include <queue>
 #include <random>
 
+#include "xmem/array.cuh"
 #include "xmem/emu.cuh"
 #include "xmem/main.h"
 
 constexpr uint32_t UNSEEN = ~0u;
 
-#ifndef SORT
-#define SORT 1  // 0: frontier in discovery order, for comparison
-#endif
-#ifndef USE_CURSOR
-#define USE_CURSOR 1  // 0: plain xmem::read per element, for comparison
-#endif
+constexpr bool SORT = true;  // false: frontier in discovery order, for comparison
+constexpr bool USE_PIN = true;  // false: the array's operator[] per element, for comparison
+// step's blocks: 4 of 128 threads per SM need <= 128 registers; at 129-130 only 3 fit, 25 % fewer misses in flight
+constexpr int STEP_THREADS = 128, STEP_BLOCKS = 4;
 
 __global__ void chunks(const uint64_t* off, const uint32_t* in, uint32_t n_in, uint32_t chunk, uint32_t* count)
 {
@@ -32,10 +31,11 @@ __global__ void chunks(const uint64_t* off, const uint32_t* in, uint32_t n_in, u
         count[k] = (off[in[k] + 1] - off[in[k]] + chunk - 1) / chunk;
 }
 
-__global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const uint32_t* in, uint32_t n_in,
-                     const uint32_t* first, uint32_t n_chunks, uint32_t* out, uint32_t* n_out, uint32_t depth)
+__global__ void __launch_bounds__(STEP_THREADS, STEP_BLOCKS)
+step(xmem::array<const uint32_t, xmem::cache> nbr, const uint64_t* off, uint32_t* level, const uint32_t* in, uint32_t n_in,
+     const uint32_t* first, uint32_t n_chunks, uint32_t* out, uint32_t* n_out, uint32_t depth)
 {
-    const uint32_t warps = gridDim.x * blockDim.x / 32, lane = xmem::lane_id(), chunk = xmem::page_bytes(c) / 4;
+    const uint32_t warps = gridDim.x * blockDim.x / 32, lane = xmem::lane_id(), chunk = xmem::page_bytes(nbr.accessor().cache()) / 4;
     for (uint32_t k = (blockIdx.x * blockDim.x + threadIdx.x) / 32; k < n_chunks; k += warps) {
         uint32_t lo = 0, hi = n_in - 1;  // the frontier vertex whose chunks include k
         while (lo < hi) {
@@ -44,9 +44,9 @@ __global__ void step(xmem::cache c, const uint64_t* off, uint32_t* level, const 
         }
         const uint32_t u = in[lo];
         const uint64_t begin = off[u] + (uint64_t) (k - first[lo]) * chunk, end = min(begin + chunk, off[u + 1]);
-        xmem::cursor cur(c);  // a chunk spans at most two pages: keep them while the lanes walk it
+        auto nb = xmem::pin(nbr, begin);  // a chunk spans at most two pages: keep them while the lanes walk it
         for (uint64_t e = begin + lane; e < end; e += 32) {  // lanes read consecutive neighbors
-            const uint32_t v = USE_CURSOR ? cur.read<uint32_t>(e) : xmem::read<uint32_t>(c, e);
+            const uint32_t v = USE_PIN ? nb[e] : nbr[e];
             if (atomicCAS(&level[v], UNSEEN, depth + 1) == UNSEEN)
                 out[atomicAdd(n_out, 1u)] = v;
         }
@@ -117,6 +117,7 @@ static int run(int argc, char** argv)
     const uint64_t page = 1ull << xmem::page_shift(), pages = (nbr.size() * 4 + page - 1) / page;
     emu_device d(n1, n2, nq, pages, xmem::page_shift());
     cudaMemcpy(d.disk, nbr.data(), nbr.size() * 4, cudaMemcpyHostToDevice);
+    const auto nbr_array = xmem::make_array<const uint32_t>(d.c, 0, nbr.size());
     uint64_t* doff;
     uint32_t *level, *fa, *fb, *count, *n_next, *first;
     const uint32_t zero = 0;
@@ -154,7 +155,7 @@ static int run(int argc, char** argv)
             cudaMemcpyAsync(n_next + 1, first + n_in, 4, cudaMemcpyDeviceToHost, s);
             cudaStreamSynchronize(s);
             cudaMemsetAsync(count, 0, 4, s);
-            step<<<blocks, 128, 0, s>>>(d.c, doff, level, in, n_in, first, n_next[1], depth % 2 ? fa : fb, count, depth);
+            step<<<blocks, STEP_THREADS, 0, s>>>(nbr_array, doff, level, in, n_in, first, n_next[1], depth % 2 ? fa : fb, count, depth);
             cudaMemcpyAsync(n_next, count, 4, cudaMemcpyDeviceToHost, s);
             cudaStreamSynchronize(s);
             n_in = *n_next;
