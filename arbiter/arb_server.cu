@@ -33,7 +33,7 @@ using namespace xmem::arbiter;
 constexpr time_t HELLO_SECONDS = 2;  // a client's hello must arrive within this
 
 // A tenant: its weight, LBA range (bytes into ARB_PART), the user that may register as it, and its connection.
-struct T { double w; uint64_t lo, hi; uid_t uid; int sock = -1; XRings* r = nullptr; bool dead = false; };
+struct T { double w = 0; uint64_t lo = 0, hi = 0; uid_t uid = 0; int sock = -1; XRings* r = nullptr; bool dead = false; };
 
 // weight:lo_GiB:hi_GiB[:uid] per argument; any_uid: some tenant names its user
 static std::vector<T> parse_tenants(int argc, char** argv, int first, bool& any_uid)
@@ -135,7 +135,8 @@ static int run(int argc, char** argv)
         if (!h.bytes || h.bytes % GPU_PAGE || h.bytes > (1ull << 30)) { refuse("bad extent size"); continue; }
         if (cuMemImportFromShareableHandle(&mh, (void*) (uintptr_t) fds[0], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)) { mh = 0; refuse("import"); continue; }
         if (cuMemAddressReserve(&va, h.bytes, 0, 0, 0)) { va = 0; refuse("reserve"); continue; }
-        if (!(mapped = !cuMemMap(va, h.bytes, 0, mh, 0))) { refuse("map"); continue; }
+        mapped = !cuMemMap(va, h.bytes, 0, mh, 0);
+        if (!mapped) { refuse("map"); continue; }
         CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         if (cuMemSetAccess(va, h.bytes, &acc, 1)) { refuse("access"); continue; }
         std::vector<uint64_t> vb(h.bytes / GPU_PAGE);

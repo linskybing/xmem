@@ -14,7 +14,7 @@
 #include <queue>
 #include <random>
 
-#include "../tests/check.h"
+#include "xmem/drives.h"
 #include "xmem/emu.cuh"
 
 constexpr uint32_t UNSEEN = ~0u;
@@ -60,15 +60,15 @@ static int run(int argc, char** argv)
         fprintf(stderr, "usage: bfs SCALE DEGREE L1 L2 QUEUES LAT_NS IOPS REPS [BLOCKS [MBPS]]\n");
         return 2;
     }
-    const auto scale = static_cast<unsigned>(arg_u64(argc, argv, 1, 0, 1, 31)),
-               degree = static_cast<unsigned>(arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
-               reps = static_cast<unsigned>(arg_u64(argc, argv, 8, 0, 1, UINT32_MAX));
-    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
-               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 4, 0, 0, UINT32_MAX)),
-               nq = static_cast<uint32_t>(arg_u64(argc, argv, 5, 0, 1, UINT32_MAX));
-    const uint64_t lat = arg_u64(argc, argv, 6, 0), iops = arg_u64(argc, argv, 7, 0);
-    const auto blocks = static_cast<unsigned>(arg_u64(argc, argv, 9, 1024, 1, UINT32_MAX));
-    const uint64_t mbps = arg_u64(argc, argv, 10, 0);
+    const auto scale = static_cast<unsigned>(xmem::arg_u64(argc, argv, 1, 0, 1, 31)),
+               degree = static_cast<unsigned>(xmem::arg_u64(argc, argv, 2, 0, 1, UINT32_MAX)),
+               reps = static_cast<unsigned>(xmem::arg_u64(argc, argv, 8, 0, 1, UINT32_MAX));
+    const auto n1 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 3, 0, 0, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 4, 0, 0, UINT32_MAX)),
+               nq = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 5, 0, 1, UINT32_MAX));
+    const uint64_t lat = xmem::arg_u64(argc, argv, 6, 0), iops = xmem::arg_u64(argc, argv, 7, 0);
+    const auto blocks = static_cast<unsigned>(xmem::arg_u64(argc, argv, 9, 1024, 1, UINT32_MAX));
+    const uint64_t mbps = xmem::arg_u64(argc, argv, 10, 0);
     const uint32_t n = 1u << scale;
     const size_t nz = n;  // sizes below are in size_t
     const uint64_t m = static_cast<uint64_t>(n) * degree;

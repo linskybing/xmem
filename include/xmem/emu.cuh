@@ -27,19 +27,20 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
         const unsigned tail = *q.sq_db, ready = (tail - head) % xmem::QD;
         for (unsigned b = 0; b < ready; b += 8) {  // up to 8 entries per round, 4 lanes each
             const unsigned k = lane / 4, mine = b + k < ready;
-            const uint4 v = mine ? __ldcv(q.sq + (head + b + k) % xmem::QD * 4 + lane % 4) : make_uint4(0, 0, 0, 0);
+            const uint4 v = mine ? __ldcv(q.sq + static_cast<size_t>((head + b + k) % xmem::QD * 4) + lane % 4) : make_uint4(0, 0, 0, 0);
             const unsigned g = lane & ~3u;  // first lane of this entry's group
-            const unsigned dw0 = __shfl_sync(~0u, v.x, g), dw12 = __shfl_sync(~0u, v.x, g + 3);
-            const uint64_t prp1 = __shfl_sync(~0u, v.z, g + 1) | (uint64_t) __shfl_sync(~0u, v.w, g + 1) << 32;
-            const uint64_t prp2 = __shfl_sync(~0u, v.x, g + 2) | (uint64_t) __shfl_sync(~0u, v.y, g + 2) << 32;
-            const uint64_t lba = __shfl_sync(~0u, v.z, g + 2) | (uint64_t) __shfl_sync(~0u, v.w, g + 2) << 32;
+            const auto pair = [&](unsigned lo, unsigned hi, unsigned from) {  // a 64-bit field of the entry, held by lane `from` of the group
+                return xmem::shfl(~0u, lo, from) | static_cast<uint64_t>(xmem::shfl(~0u, hi, from)) << 32;
+            };
+            const unsigned dw0 = xmem::shfl(~0u, v.x, g), dw12 = xmem::shfl(~0u, v.x, g + 3);
+            const uint64_t prp1 = pair(v.z, v.w, g + 1), prp2 = pair(v.x, v.y, g + 2), lba = pair(v.z, v.w, g + 2);
             if (mine) {
                 const unsigned n = (dw0 & 0xff) == xmem::NVME_FLUSH ? 0 : ((dw12 & 0xffff) + 1) * blk, pieces = n / xmem::MPS, per = xmem::MPS / 16;
                 const bool read = (dw0 & 0xff) == xmem::NVME_READ;
-                uint4* at = (uint4*) (disk + lba * blk);
+                uint4* at = reinterpret_cast<uint4*>(disk + lba * blk);
                 for (unsigned i = lane % 4 * 8; i < n / 16; i += 32) {  // 8 loads in flight per lane, in one piece
                     const unsigned p = i / per;
-                    uint4* mem = (uint4*) (p == 0 ? prp1 : pieces == 2 ? prp2 : __ldcg((const uint64_t*) prp2 + p - 1)) + i % per;
+                    uint4* mem = reinterpret_cast<uint4*>(p == 0 ? prp1 : pieces == 2 ? prp2 : __ldcg(reinterpret_cast<const uint64_t*>(prp2) + p - 1)) + i % per;
                     const uint4* src = read ? at + i : mem;
                     uint4* dst = read ? mem : at + i;
                     uint4 x[8];
@@ -56,12 +57,12 @@ __global__ void emu_nvme(const emu_queue* qs, uint8_t* disk, unsigned blk, uint6
             const unsigned m = min(8u, ready - b);
             uint64_t svc[8], total = 0, t = xmem::now(), turn = 0;  // every lane keeps them, and `last`
             for (unsigned k = 0; k < m; k++)
-                total += svc[k] = max(gap_ns, ((__shfl_sync(~0u, dw12, 4 * k) & 0xffff) + 1) * blk * ps_per_byte / 1000);
+                total += svc[k] = max(gap_ns, static_cast<uint64_t>(((xmem::shfl(~0u, dw12, 4 * k) & 0xffff) + 1) * blk) * ps_per_byte / 1000);
             if (lane == 0 && total) {  // the clock never lags behind now: an idle SSD starts at once
                 atomicMax(clock, (unsigned long long) t);
                 turn = atomicAdd(clock, (unsigned long long) total);
             }
-            turn = __shfl_sync(~0u, turn, 0);
+            turn = xmem::shfl(~0u, turn, 0);
             for (unsigned k = 0; k < m; k++) {
                 turn += svc[k];
                 last = max(last, max(t + lat_ns, turn)), due[(arrived + k) % xmem::QD] = last;
@@ -128,16 +129,18 @@ private:
         const size_t page = xmem::page_bytes(c);
         uint8_t *dlists, *dsq;
         own_disk_ = !image, host_disk_ = host_disk;
+        if (image)
+            disk = image;
+        const size_t cq_bytes = 16ul * xmem::QD * nq;
         if (cudaMalloc(&c.l1, n1 * page) ||
             (!l2 && cudaHostAlloc(&own_l2_, xmem::pieces(c, n2) * xmem::MPS + xmem::MPS, cudaHostAllocMapped)) ||
             cudaHostGetDevicePointer(&c.l2, l2 ? l2 : own_l2_, 0) ||
             cudaHostAlloc(&lists, xmem::prp_list_bytes(c) + xmem::MPS, cudaHostAllocMapped) ||
-            cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, nq * 4096, cudaHostAllocMapped) ||
-            cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, nq * 8) || cudaMemset(db, 0, nq * 8) ||
-            cudaMalloc(&cq, nq * xmem::QD * 16) || cudaMemset(cq, 0, nq * xmem::QD * 16) ||
-            (image ? (disk = image, false)
-             : host_disk ? cudaHostAlloc(&disk, pages * page, cudaHostAllocMapped) || cudaHostGetDevicePointer(&disk, disk, 0)
-                         : cudaMalloc(&disk, pages * page) != cudaSuccess) ||
+            cudaHostGetDevicePointer(&dlists, lists, 0) || cudaHostAlloc(&sq, 4096ul * nq, cudaHostAllocMapped) ||
+            cudaHostGetDevicePointer(&dsq, sq, 0) || cudaMalloc(&db, 8ul * nq) || cudaMemset(db, 0, 8ul * nq) ||
+            cudaMalloc(&cq, cq_bytes) || cudaMemset(cq, 0, cq_bytes) ||
+            (!image && (host_disk ? cudaHostAlloc(&disk, pages * page, cudaHostAllocMapped) || cudaHostGetDevicePointer(&disk, disk, 0)
+                                  : cudaMalloc(&disk, pages * page) != cudaSuccess)) ||
             cudaMalloc(&stop, 4) || cudaMalloc(&clock, 8) ||
             xmem::alloc_state(c, pages) || cudaMalloc(&c.q, nq * sizeof(xmem::nvme_queue)) ||
             cudaMalloc(&eq, nq * sizeof(emu_queue)) || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
@@ -145,22 +148,22 @@ private:
         const size_t p1 = xmem::pieces(c, n1), p2 = xmem::pieces(c, n2);
         std::vector<uint64_t> piece(p1 + p2), lists_bus(xmem::prp_list_bytes(c) / xmem::MPS);
         for (size_t k = 0; k < p1; k++)
-            piece[k] = (uint64_t) (c.l1 + k * xmem::MPS);
+            piece[k] = reinterpret_cast<uint64_t>(c.l1 + k * xmem::MPS);
         for (size_t k = 0; k < p2; k++)
-            piece[p1 + k] = (uint64_t) (c.l2 + k * xmem::MPS);
+            piece[p1 + k] = reinterpret_cast<uint64_t>(c.l2 + k * xmem::MPS);
         for (size_t k = 0; k < lists_bus.size(); k++)
-            lists_bus[k] = (uint64_t) (dlists + k * xmem::MPS);
+            lists_bus[k] = reinterpret_cast<uint64_t>(dlists + k * xmem::MPS);
         std::vector<xmem::nvme_queue> hq(nq);
         std::vector<emu_queue> he(nq);
-        for (uint32_t k = 0; k < nq; k++) {
+        for (size_t k = 0; k < nq; k++) {
             memset(&hq[k], 0, sizeof(hq[k]));
-            hq[k].sq = (uint4*) (dsq + k * 4096);
+            hq[k].sq = reinterpret_cast<uint4*>(dsq + k * 4096);
             hq[k].cq = cq + k * xmem::QD * 4;
             hq[k].sq_db = db + k * 2;
             hq[k].cq_db = db + k * 2 + 1;
-            he[k] = {(const uint4*) (dsq + k * 4096), db + k * 2, cq + k * xmem::QD * 4};
+            he[k] = {reinterpret_cast<const uint4*>(dsq + k * 4096), db + k * 2, cq + k * xmem::QD * 4};
         }
-        if (xmem::set_slots(c, piece, (uint64_t*) lists, lists_bus.data()) ||
+        if (xmem::set_slots(c, piece, reinterpret_cast<uint64_t*>(lists), lists_bus.data()) ||
             cudaMemcpy(c.q, hq.data(), nq * sizeof(hq[0]), cudaMemcpyHostToDevice) ||
             cudaMemcpy(eq, he.data(), nq * sizeof(he[0]), cudaMemcpyHostToDevice))
             throw std::runtime_error("emu_device: CUDA copy failed");

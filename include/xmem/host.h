@@ -170,15 +170,15 @@ private:
                 l2bus[d] = pin_host(l2, l2_len, dr.pci);
             for (uint32_t k = 0; k < c_.nq; k++) {
                 const uint16_t qid = dr.qid0 + k;
-                const uint32_t n = d * c_.nq + k;
+                const size_t n = size_t{d} * c_.nq + k;
                 xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
                 if (ioctl(fd_, XMEM_QUEUE, &x))
                     fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
                 memset(&q[n], 0, sizeof(q[n]));
-                q[n].sq = (uint4*) (host_dev + (size_t) n * MPS);
-                q[n].cq = (const uint32_t*) (vram_ + n * MPS);
-                q[n].sq_db = (uint32_t*) (dr.bar_dev + 2 * qid * dr.stride);
-                q[n].cq_db = (uint32_t*) (dr.bar_dev + (2 * qid + 1) * dr.stride);
+                q[n].sq = reinterpret_cast<uint4*>(host_dev + n * MPS);
+                q[n].cq = reinterpret_cast<const uint32_t*>(vram_ + n * MPS);
+                q[n].sq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + 2ul * qid * dr.stride);
+                q[n].cq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + (2ul * qid + 1) * dr.stride);
             }
             uint64_t* mine = piece.data() + d * (p1 + p2);
             for (size_t k = 0; k < p1; k++) {
@@ -191,7 +191,7 @@ private:
                 std::copy(hbus[d].data() + l2_at / MPS, hbus[d].data() + lists_at / MPS, mine + p1);
             std::copy(hbus[d].data() + lists_at / MPS, hbus[d].data() + host_len / MPS, lists_bus.data() + d * list_pieces);
         }
-        ck(set_slots(c_, piece, (uint64_t*) (host + lists_at), lists_bus.data()), "slot addresses");
+        ck(set_slots(c_, piece, reinterpret_cast<uint64_t*>(host + lists_at), lists_bus.data()), "slot addresses");
         ck(cudaMalloc(&c_.q, queues * sizeof(nvme_queue)), "queues");
         ck(cudaMemcpy(c_.q, q.data(), queues * sizeof(nvme_queue), cudaMemcpyHostToDevice), "queues");
         c_.l1 = (uint8_t*) (vram_ + (64 << 10));
@@ -267,7 +267,7 @@ private:
         }
         dr.stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
         munmap(regs, 4096);
-        dr.bar_len = ((2 * (dr.qid0 + c_.nq) + 2) * dr.stride + 4095) / 4096 * 4096;
+        dr.bar_len = ((2ul * (dr.qid0 + c_.nq) + 2) * dr.stride + 4095) / 4096 * 4096;
         void* bar = mmap(nullptr, dr.bar_len, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
         close(r);
         if (bar == MAP_FAILED)

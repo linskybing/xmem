@@ -16,10 +16,10 @@
 #include <string>
 #include <thread>
 
+#include "check.h"
 #include "softnvme.h"
 #include "xmem/host.h"
 
-#define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 constexpr unsigned BLK = 4096, WORDS = BLK / 8, READ_BLOCKS = 16384;  // 64 MiB of patterned blocks
 constexpr uint64_t BUS = 0x7e0000000000ull;                          // made-up bus address of the buffers
@@ -132,11 +132,10 @@ static bool until(const volatile unsigned* flags, int f, unsigned want, int ms)
     return true;
 }
 
-int main(int argc, char** argv)
+static int run(int argc, char** argv)
 {
     setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h
-    const unsigned threads = argc > 1 ? atoi(argv[1]) : 4096, reqs = argc > 2 ? atoi(argv[2]) : 64,
-                   nq = argc > 3 ? atoi(argv[3]) : 4;
+    const unsigned threads = arg_u32(argc, argv, 1, 4096), reqs = arg_u32(argc, argv, 2, 64), nq = arg_u32(argc, argv, 3, 4);
     std::string path = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/xmem-soft-XXXXXX";
     const int fd = mkstemp(path.data());
     CK(fd >= 0);
@@ -231,4 +230,14 @@ int main(int argc, char** argv)
     printf("usual reads behind %u reads nobody takes: %llu wrong\n", xmem::IDS, h_behind);
     printf("%s\n", h_err || h_split || h_behind ? "NVME QUEUES FAILED" : "NVME QUEUES OK");
     return h_err || h_split || h_behind;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "nvme_soft: %s\n", e.what());
+        return 1;
+    }
 }

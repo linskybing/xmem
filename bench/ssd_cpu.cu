@@ -93,14 +93,14 @@ static int run(int argc, char** argv)
     xmem_host hp{(uint64_t) host, hlen, (uint64_t) hbus.data(), dma_dev, 0};
     if (ioctl(xm, XMEM_HOST, &hp))
         fail("pin host RAM");
-    uint32_t* sq = (uint32_t*) host;
-    const volatile uint32_t* cq = (const uint32_t*) (host + 4096);
+    uint32_t* sq = reinterpret_cast<uint32_t*>(host);
+    const volatile uint32_t* cq = reinterpret_cast<const uint32_t*>(host + 4096);
     const unsigned pieces = bytes / 4096;
     std::vector<uint64_t> prp2(depth);
     for (unsigned b = 0; b < depth; b++) {
-        uint64_t* list = (uint64_t*) (host + (2 + b) * 4096);
+        uint64_t* list = reinterpret_cast<uint64_t*>(host + 4096ul * (2 + b));
         for (unsigned k = 1; k < pieces; k++)
-            list[k - 1] = vaddr((uint64_t) b * bytes + k * 4096);
+            list[k - 1] = vaddr((uint64_t) b * bytes + 4096ull * k);
         prp2[b] = pieces == 1 ? 0 : pieces == 2 ? list[0] : hbus[2 + b];
     }
 
@@ -118,20 +118,20 @@ static int run(int argc, char** argv)
     uint8_t* db = (uint8_t*) mmap(nullptr, dlen, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
     if (db == MAP_FAILED)
         fail("map doorbells");
-    volatile uint32_t* sq_db = (uint32_t*) (db + 2 * qid * stride);
-    volatile uint32_t* cq_db = (uint32_t*) (db + (2 * qid + 1) * stride);
+    volatile uint32_t* sq_db = reinterpret_cast<uint32_t*>(db + 2 * qid * stride);
+    volatile uint32_t* cq_db = reinterpret_cast<uint32_t*>(db + (2 * qid + 1) * stride);
     xmem_queue x{dma_dev, (uint16_t) qid, (uint16_t) QD, hbus[0], hbus[1]};
     if (ioctl(xm, XMEM_QUEUE, &x))
         fail("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
 
-    std::mt19937_64 rng(1);
+    std::mt19937_64 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, so runs read the same offsets
     const uint64_t slots = len / bytes;
     std::vector<uint64_t> at(depth);
     unsigned tail = 0, head = 0, phase = 1;
     unsigned long long reads = 0, errors = 0;
     auto submit = [&](unsigned b) {  // buffer b doubles as the command id
         at[b] = first + rng() % slots * bytes;
-        uint32_t* e = sq + tail * 16;
+        uint32_t* e = sq + 16ul * tail;
         memset(e, 0, 64);
         e[0] = NVME_READ | b << 16;
         e[1] = nsid;
@@ -185,10 +185,10 @@ static int run(int argc, char** argv)
     void* al = aligned_alloc(4096, bytes);
     for (unsigned b = 0; b < std::min(depth, 8u); b++) {
         cuMemcpyDtoH(a.data(), vram + (uint64_t) b * bytes, bytes);
-        check += dfd < 0 || !al || pread(dfd, al, bytes, at[b]) != (ssize_t) bytes || memcmp(al, a.data(), bytes) != 0;
+        check += dfd < 0 || !al || pread(dfd, al, bytes, static_cast<off_t>(at[b])) != static_cast<ssize_t>(bytes) || memcmp(al, a.data(), bytes) != 0;
     }
-    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, reads / t,
-           reads * bytes / t / 1e9, errors, check);
+    const double n = static_cast<double>(reads), b = static_cast<double>(bytes);
+    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, n / t, n * b / t / 1e9, errors, check);
     close(xm);  // deletes the queue before the memory it uses is unpinned
     close(blk);
     return errors || check;

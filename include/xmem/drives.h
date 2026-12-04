@@ -106,13 +106,16 @@ inline std::vector<std::string> checked_parts(std::vector<std::string> v)
 // is not one (it also names a /sys/bus/pci/devices entry, so nothing else may pass).
 inline bool pci_id(const std::string& bdf, uint32_t& id)
 {
-    unsigned dom, bus, dev, fn;
-    for (size_t i = 0; i < bdf.size(); i++)  // %x alone would take blanks, a sign, 0x and short fields
-        if (i == 4 || i == 7 ? bdf[i] != ':' : i == 10 ? bdf[i] != '.' : !isxdigit((unsigned char) bdf[i]))
-            return false;
-    if (bdf.size() != 12 || sscanf(bdf.c_str(), "%x:%x:%x.%x", &dom, &bus, &dev, &fn) != 4 || dev > 0x1f || fn > 7)
+    if (bdf.size() != 12)
         return false;
-    id = dom << 16 | bus << 8 | dev << 3 | fn;
+    for (size_t i = 0; i < bdf.size(); i++)  // fixed widths: a blank, a sign, 0x or a short field fails
+        if (i == 4 || i == 7 ? bdf[i] != ':' : i == 10 ? bdf[i] != '.' : !isxdigit(static_cast<unsigned char>(bdf[i])))
+            return false;
+    const auto hex = [&](size_t at, size_t n) { return static_cast<uint32_t>(std::stoul(bdf.substr(at, n), nullptr, 16)); };
+    const uint32_t dev = hex(8, 2), fn = hex(11, 1);
+    if (dev > 0x1f || fn > 7)
+        return false;
+    id = hex(0, 4) << 16 | hex(5, 2) << 8 | dev << 3 | fn;
     return true;
 }
 

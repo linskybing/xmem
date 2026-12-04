@@ -23,7 +23,7 @@ struct FakeIssuer : Issuer {  // completes every command on the next reap
     unsigned errors() const override { return 0; }
 };
 
-int main()
+static int run()
 {
     puts("rings");
     auto ring = std::make_unique<Ring<Req, 4>>();
@@ -35,7 +35,7 @@ int main()
     while (ring->pop(r)) popped++;
     check(popped == 4 && !ring->pop(r), "and gives back 4, then none");
     bool order = true;
-    for (uint64_t i = 0; i < 4 * 10; i++) {  // indices run past N many times; FIFO order holds
+    for (uint64_t i = 0; i < 4ull * 10; i++) {  // indices run past N many times; FIFO order holds
         Req x{};
         x.tag = i;
         order = order && ring->push(x) && ring->pop(x) && x.tag == i;
@@ -115,4 +115,14 @@ int main()
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;
+}
+
+int main()
+{
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "test_extent: %s\n", e.what());
+        return 1;
+    }
 }

@@ -14,7 +14,7 @@
 #include <cstring>
 #include <memory>
 
-#include "../tests/check.h"
+#include "xmem/drives.h"
 #include "../tests/softnvme.h"
 #include "xmem/host.h"
 
@@ -56,12 +56,12 @@ static int run(int argc, char** argv)
         fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT]\n");
         return 2;
     }
-    const uint64_t pages = arg_u64(argc, argv, 2, 0);
-    const auto n1 = static_cast<uint32_t>(arg_u64(argc, argv, 3, 4096, 1, UINT32_MAX)),
-               n2 = static_cast<uint32_t>(arg_u64(argc, argv, 4, 16384, 0, UINT32_MAX));
-    const auto threads = static_cast<unsigned>(arg_u64(argc, argv, 5, 16384, 1, UINT32_MAX)),
-               reads = static_cast<unsigned>(arg_u64(argc, argv, 6, 256, 0, UINT32_MAX)),
-               hot = static_cast<unsigned>(arg_u64(argc, argv, 7, 50, 0, 100));
+    const uint64_t pages = xmem::arg_u64(argc, argv, 2, 0);
+    const auto n1 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 3, 4096, 1, UINT32_MAX)),
+               n2 = static_cast<uint32_t>(xmem::arg_u64(argc, argv, 4, 16384, 0, UINT32_MAX));
+    const auto threads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 5, 16384, 1, UINT32_MAX)),
+               reads = static_cast<unsigned>(xmem::arg_u64(argc, argv, 6, 256, 0, UINT32_MAX)),
+               hot = static_cast<unsigned>(xmem::arg_u64(argc, argv, 7, 50, 0, 100));
     const bool soft = getenv("XMEM_SOFT");
     if (soft)
         setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // see softnvme.h

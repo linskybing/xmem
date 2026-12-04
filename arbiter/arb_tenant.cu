@@ -78,7 +78,7 @@ static int run(int argc, char** argv)
     uint64_t tag = 0;
     unsigned long long done = 0, rejected = 0;
     double last = 0, gap = 0;
-    for (double now = t0; now < m1; now = cli::now_ns()) {
+    while (cli::now_ns() < m1) {
         while (out < n) {
             Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, extent, bytes, op};
             sent[tag % XRING] = cli::now_ns();
@@ -90,13 +90,13 @@ static int run(int argc, char** argv)
             const double t = cli::now_ns();
             if (c.status == REJECTED || c.status) { rejected++; continue; }
             if (t < m0) continue;
-            if (last) gap = std::max(gap, t - last);
+            if (last > 0) gap = std::max(gap, t - last);
             last = t, done++;
             if (qd) lat.push_back((t - sent[c.tag % XRING]) / 1e3);
         }
     }
     std::sort(lat.begin(), lat.end());
-    const double rate = done / secs;
+    const double rate = static_cast<double>(done) / secs;
     printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes, done,
            rate, rate * bytes / 1e9, lat.empty() ? 0.0 : lat[lat.size() / 2], lat.empty() ? 0.0 : lat[lat.size() * 99 / 100],
            gap / 1e6, rejected);

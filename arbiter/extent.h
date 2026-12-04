@@ -14,8 +14,8 @@ namespace xmem::arbiter {
 constexpr uint64_t GPU_PAGE = 64 << 10, NVME_PAGE = 4096;
 
 struct Extent {
-    uint32_t tenant;
-    uint64_t len;               // bytes, a multiple of GPU_PAGE
+    uint32_t tenant = 0;
+    uint64_t len = 0;              // bytes, a multiple of GPU_PAGE
     std::vector<uint64_t> bus;  // per GPU page
 };
 

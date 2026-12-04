@@ -168,15 +168,16 @@ static int run(int argc, char** argv)
     double tot_ops = 0, tot_bytes = 0;
     for (uint32_t t = 0; t < sp.size(); t++) {
         auto& l = lat[t]; std::sort(l.begin(), l.end());
-        const double ops = done[t] / dt, gb = ops * sp[t].bytes / 1e9;
+        const unsigned long long n = done[t];
+        const double ops = static_cast<double>(n) / dt, gb = ops * sp[t].bytes / 1e9;
         tot_ops += ops, tot_bytes += gb;
         printf("%u,%s,%s,%u,%.2f,%llu,%.0f,%.3f,%.1f,%.1f,%.4f,%llu\n", t, sp[t].qd ? "qd" : "greedy", sp[t].op == 0x01 ? "w" : "r",
-               sp[t].bytes, sp[t].w, (unsigned long long) done[t].load(), ops, gb, l.empty() ? 0.0 : l[l.size() / 2],
-               l.empty() ? 0.0 : l[l.size() * 99 / 100], ssum > 0 ? served[t] / ssum : 0.0, (unsigned long long) rejected[t].load());
+               sp[t].bytes, sp[t].w, n, ops, gb, l.empty() ? 0.0 : l[l.size() / 2],
+               l.empty() ? 0.0 : l[l.size() * 99 / 100], ssum > 0 ? served[t] / ssum : 0.0, rejected[t].load());
     }
     printf("total,%.0f,%.3f,%u,%u,%u\n", tot_ops, tot_bytes, nq * qd, cfg.depth, is.errors());
     for (auto& [k, v] : rec.obs)  // per class: mean dispatch -> completion while measuring
-        printf("class,%s,%u,%llu,%.1f\n", k.first == 0x01 ? "w" : "r", k.second, v.second, v.first / v.second / 1e3);
+        printf("class,%s,%u,%llu,%.1f\n", k.first == 0x01 ? "w" : "r", k.second, v.second, v.first / static_cast<double>(v.second) / 1e3);
     return is.errors() ? 3 : 0;
 }
 
