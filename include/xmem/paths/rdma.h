@@ -183,13 +183,14 @@ private:
         if (cuInit(0) || cuDeviceGetByPCIBusId(&dev, o_.gpu.c_str()) || cuDevicePrimaryCtxRetain(&ctx_, dev))
             throw std::runtime_error("xmem: rdma: no CUDA device at " + o_.gpu);
         dev_id_ = dev;
-        cuDeviceGetPCIBusId(bus, sizeof bus, dev);
+        if (cuDeviceGetPCIBusId(bus, sizeof bus, dev) ||
+            cuDeviceGetAttribute(&rdma, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED, dev) ||
+            cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev) ||
+            cuDeviceGetAttribute(&flush, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev))
+            throw std::runtime_error("xmem: rdma: cannot read " + o_.gpu + "'s PCI address and GPUDirect RDMA attributes");
         for (char* p = bus; *p; p++)
             *p = char(std::tolower(*p));
         gpu_pci_ = bus;
-        cuDeviceGetAttribute(&rdma, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED, dev);
-        cuDeviceGetAttribute(&ordering, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev);
-        cuDeviceGetAttribute(&flush, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev);
         flush_ = ordering < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;
         if (!rdma || (flush_ && !(flush & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST)))
             throw std::runtime_error("xmem: rdma: " + o_.gpu + " offers no GPUDirect RDMA, or no way to order peer writes (rdma " +
