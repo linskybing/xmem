@@ -352,9 +352,8 @@ enum { BUSY_NOW, IN_L1, IN_L2, CLAIMED_FOR_READ, NO_SLOT };
 
 // One step of a warp's misses, for the page of head lane h (all lanes in mask call it): IN_L1 = the page is
 // in L1 with the head's n references taken (already there, or just moved from L2 by the warp); IN_L2 = in_place and
-// the page is in L2 but cannot move to L1 now (readers hold it, or no L1 slot is free; either may be lanes waiting on
-// this warp, across a barrier or at a reconvergence point), so it is served there with the head's n references;
-// CLAIMED_FOR_READ = slot i of head h is claimed and the page must
+// the page is in L2 held by readers (it cannot move while they hold it; they may wait on this warp across a barrier),
+// so it is served there with the head's n references; CLAIMED_FOR_READ = slot i of head h is claimed and the page must
 // be read from the SSD; BUSY_NOW = another warp is moving it; NO_SLOT = nothing can be evicted right now. The head's
 // slot is in its i.
 __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsigned h, uint32_t& i, unsigned n,
@@ -390,14 +389,10 @@ __device__ inline unsigned claim(const cache& c, uint64_t p, unsigned mask, unsi
     const uint32_t j = s & ~TIER;
     if (slot != CLAIMED && q != CLAIMED && !evict_l1(c, slot, q, mask, h))
         slot = CLAIMED;  // q's write timed out: it keeps the slot
-    if (slot == CLAIMED) {  // no L1 slot: the page goes back; one in L2 is served there (L1's holders may be lanes
-        const bool there = in_place && (s & TIER) == L2;  // waiting for this warp), else the warp retries later
-        if (lane == h) {
-            publish(c, p, s, there ? n : 0);
-            if (there)
-                i = j, count(c, L2_HITS);
-        }
-        return there ? IN_L2 : NO_SLOT;
+    if (slot == CLAIMED) {  // give the page back; the warp retries later
+        if (lane == h)
+            publish(c, p, s);
+        return NO_SLOT;
     }
     if (lane == h)
         i = slot;
