@@ -8,6 +8,7 @@
 
 #include "xmem/drives.h"
 
+// a macro, not a function: the message names the expression and its line
 #define CK(x) do { if (!(x)) { fprintf(stderr, "failed: %s (line %d)\n", #x, __LINE__); exit(1); } } while (0)
 
 // argv[i] as an unsigned number (decimal or 0x) in [lo, hi]; def when there are not that many arguments. Throws naming
