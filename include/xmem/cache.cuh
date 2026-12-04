@@ -868,7 +868,6 @@ inline cudaError_t set_slots(cache& c, const std::vector<uint64_t>& piece, uint6
     return cudaMemcpy(bus, v.data(), v.size() * 8, cudaMemcpyHostToDevice);
 }
 
-// Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 // Bytes of each array alloc_state allocates, in its order, for pages pages and n1 / n2 slots.
 inline std::array<size_t, 13> state_arrays(uint64_t pages, size_t n1, size_t n2)
 {
@@ -885,6 +884,7 @@ inline size_t state_bytes(uint64_t pages, size_t n1, size_t n2, size_t nd)
     return total;
 }
 
+// Allocates the zeroed GPU state for a cache over pages logical pages (n1, n2 set).
 inline cudaError_t alloc_state(cache& c, uint64_t pages)
 {
     // owners hold page + 1 below CLAIMED; where[] holds a slot below the tier bits

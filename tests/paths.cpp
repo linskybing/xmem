@@ -51,7 +51,7 @@ int main()
     }
     uint32_t id = 0;
     assert(xmem::pci_id("0000:03:00.0", id) && id == 3u << 8 && xmem::pci_id("10000", id) == false);
-    for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", ""})
+    for (const char* bad : {"0000:03:00.0/../x", "0000:03:00", "0000:03:20.0", "0000:03:00.8", "0000:100:00.0", "", " 0:3:0.0", "-1:3:0.0"})
         assert(!xmem::pci_id(bad, id));
     unsetenv("XMEM_QUEUES"), unsetenv("XMEM_PART");
     // drive_options: what device reads, for callers that set no variables; unset numbers stay unset (the defaults)

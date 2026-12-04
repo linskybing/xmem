@@ -1,6 +1,7 @@
 // The SSDs the environment names: XMEM_PART, the partitions that hold the array, and XMEM_QUEUES, GPU queues on each.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -65,7 +66,8 @@ inline bool pci_id(const std::string& bdf, uint32_t& id)
 {
     unsigned dom, bus, dev, fn;
     int end = 0;
-    if (sscanf(bdf.c_str(), "%x:%x:%x.%x%n", &dom, &bus, &dev, &fn, &end) != 4 || end != (int) bdf.size() || dom > 0xffff ||
+    if (bdf.empty() || !isxdigit((unsigned char) bdf[0]) ||  // %x would take blanks, a sign and 0x first
+        sscanf(bdf.c_str(), "%x:%x:%x.%x%n", &dom, &bus, &dev, &fn, &end) != 4 || end != (int) bdf.size() || dom > 0xffff ||
         bus > 0xff || dev > 0x1f || fn > 7)
         return false;
     id = dom << 16 | bus << 8 | dev << 3 | fn;
