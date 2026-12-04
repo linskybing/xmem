@@ -100,6 +100,21 @@ __global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long l
     }
 }
 
+// The same runs written (the word already there, no cursor): groups of one warp make pages that move between L1, L2 and
+// the SSD dirty; a copy made with another group's slot numbers would put wrong words in the file.
+// Its own kernel: a write branch inside walks changes walks' code, and that code hangs (docs/errors-and-limits.md).
+__global__ void walk_writes(xmem::cache c, uint64_t pages, unsigned n)
+{
+    uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;
+    for (unsigned r = 0; r < n; r++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t first = (x >> 8) % (pages * words(c)),
+                       end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
+        for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
+            xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
+    }
+}
+
 // Warps read whole random pages with their own 16-byte loads (the page must stay put while held): through
 // cursor::try_page when the page is in L1, else (try_page holding nothing) through cursor::page.
 __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writers, unsigned long long* wrong)
@@ -122,7 +137,7 @@ __global__ void whole(xmem::cache c, uint64_t pages, unsigned n, unsigned writer
 
 // Warps scan equal runs of the pages through a cursor, sending the read of the next page (xmem::ahead) before they
 // check the one they hold.
-__global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong)
+__global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong, bool flipped = false)
 {
     const uint64_t run = pages / (gridDim.x * blockDim.x / 32), first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * run;
     xmem::cursor cur(c);
@@ -131,7 +146,7 @@ __global__ void scans(xmem::cache c, uint64_t pages, unsigned long long* wrong)
         const uint64_t* d = cur.page<uint64_t>(p * words(c));
         next.start<uint64_t>((p + 1) * words(c));
         for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
-            if (d[w] != word(p, w))
+            if (d[w] != (flipped ? ~word(p, w) : word(p, w)))
                 atomicAdd(wrong, 1ull);
         next.finish();
     }
@@ -157,6 +172,72 @@ __global__ void bursts(xmem::cache c, unsigned long long* wrong, unsigned long l
     if (!together)
         atomicAdd(apart, 1ull);
     if (xmem::read<uint64_t>(c, p * words(c) + 1) != word(p, 1) || !x)
+        atomicAdd(wrong, 1ull);
+}
+
+// Thread t writes ~word into the first `per` words of each of the first `pages` pages (the same work at any page size),
+// in a scattered order, reading a random word between writes so pages keep moving through L1 and L2 (a clean L2 page is
+// written in place while the L2 hand evicts it): every write must reach the file.
+__global__ void rewrites(xmem::cache c, uint64_t pages, unsigned per, unsigned long long* wrong)
+{
+    const uint64_t t = blockIdx.x * blockDim.x + threadIdx.x, threads = gridDim.x * blockDim.x, all = pages * per;
+    const uint64_t mine = (all - t + threads - 1) / threads;
+    uint64_t x = t * 0x9E3779B97F4A7C15ull + 5;
+    for (uint64_t r = 0; r < mine; r++) {
+        const uint64_t n = t + (r * 167 % mine) * threads, k = n / per * words(c) + n % per;  // 167: prime to the counts here
+        xmem::write<uint64_t>(c, k, ~word(k / words(c), k % words(c)));
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t j = (x >> 8) % (pages * words(c));
+        const uint64_t v = xmem::read<uint64_t>(c, j);
+        if (v != word(j / words(c), j % words(c)) && v != ~word(j / words(c), j % words(c)))
+            atomicAdd(wrong, 1ull);
+    }
+}
+
+// Each warp's page (adopted into L2) is held in place by lanes 16..31, whose take lifts its count to PROMOTE, while
+// lanes 0..15, once the page is held (held[warp]), read it before the warp meets again: they must be served in place,
+// not wait for the holders to let go.
+static_assert(xmem::policy::PROMOTE == 64, "held_across: three visits of 16 lanes reach 48, the holders' take 64");
+__global__ void held_across(xmem::cache c, int* held, unsigned long long* wrong)
+{
+    const uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned lane = xmem::lane_id(), w = lane % 16;
+    xmem::cursor hold(c);
+    uint64_t v = word(p, w);
+    if (lane >= 16) {
+        for (int r = 0; r < 3; r++) {  // three visits of 16 lanes: 48 of PROMOTE's 64
+            xmem::cursor once(c);
+            v = once.read<uint64_t>(p * words(c) + w);
+        }
+        v = hold.read<uint64_t>(p * words(c) + w);  // in place, and the count reaches 64
+        __syncwarp(0xffff0000u);
+        if (lane == 16)
+            atomicExch(&held[p], 1);
+    } else {
+        for (const uint64_t t0 = xmem::now(); !xmem::vload(held[p]);)
+            if (xmem::now() - t0 > xmem::TIMEOUT_NS) {  // the holders never got there: an error, not a hang
+                atomicAdd(wrong, 1ull);
+                break;
+            }
+        xmem::cursor late(c);
+        v = late.read<uint64_t>(p * words(c) + w);  // past PROMOTE while held: served in place
+    }
+    __syncwarp();
+    if (v != word(p, w))
+        atomicAdd(wrong, 1ull);
+}
+
+// A page read in place through a cursor and then asked for whole: page() must bring it into L1.
+__global__ void read_then_page(xmem::cache c, unsigned long long* wrong)
+{
+    const uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    xmem::cursor cur(c);
+    if (cur.read<uint64_t>(p * words(c) + xmem::lane_id()) != word(p, xmem::lane_id()))
+        atomicAdd(wrong, 1ull);
+    const uint64_t* d = cur.page<uint64_t>(p * words(c));
+    if ((const uint8_t*) d < c.l1 || (const uint8_t*) d >= c.l1 + ((size_t) c.n1 << c.shift))
+        atomicAdd(wrong + 1, 1ull);  // not in L1
+    else if (d[xmem::lane_id()] != word(p, xmem::lane_id()))
         atomicAdd(wrong, 1ull);
 }
 
@@ -257,6 +338,8 @@ __global__ void adopted(xmem::cache c, uint32_t m, bool dirty, unsigned long lon
             atomicAdd(wrong, 1);
 }
 
+size_t wrong_in_file(int fd, size_t page_len, uint64_t first, uint64_t n, bool flipped);
+
 // A temporary file of pages pages, word w of page p holding word(p, w); unlinked.
 int patterned(uint64_t pages, size_t page_len)
 {
@@ -271,6 +354,20 @@ int patterned(uint64_t pages, size_t page_len)
         CK(pwrite(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
     }
     return fd;
+}
+
+// Waits up to 60 s for the kernels launched so far; a warp left waiting forever (its kernel never ends) fails the run
+// at once, as nothing after it could run.
+void finishes(const char* what)
+{
+    for (const auto t0 = std::chrono::steady_clock::now();
+         cudaStreamQuery(0) == cudaErrorNotReady && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60);)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (cudaStreamQuery(0) != cudaSuccess) {
+        printf("%s: HUNG\nCACHE FAILED\n", what);
+        fflush(stdout);
+        _exit(1);
+    }
 }
 
 // Read-ahead with 256 L1 slots and no L2 over 1024 pages, each scanned once by one of 64 warps: true if every word
@@ -289,19 +386,34 @@ bool read_ahead(size_t page_len)
         soft_device d(fd, page_len, 256, 0, pages);
         const xmem::cache& c = d.get();
         scans<<<16, 128>>>(c, pages, wrong);
-        CK(cudaDeviceSynchronize() == cudaSuccess);
+        finishes("read-ahead");
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
     printf("read-ahead: wrong words %llu, L1 hits %llu, SSD reads %llu, NVMe error 0x%x\n", *wrong, n[0], n[2], e);
     bool ok = !*wrong && !e && n[0] >= pages / 2 && n[2] >= pages;
+    {  // with an L2 tier and dirty pages: start() promotes from L2, evicts to L2 and writes dirty pages back
+        soft_device d(fd, page_len, 256, 512, pages);
+        const xmem::cache& c = d.get();
+        flip<<<64, 256>>>(c, 0, pages);
+        scans<<<16, 128>>>(c, pages, wrong, true);
+        scans<<<16, 128>>>(c, pages, wrong, true);
+        xmem::flush(c, 0);
+        finishes("read-ahead with L2");
+        CK(xmem::counters(c, n) == cudaSuccess);
+        e = xmem::error(c);
+    }
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, true);
+    printf("read-ahead with L2 and dirty pages: wrong words %llu, L2 hits %llu, SSD writes %llu, wrong words in the file "
+           "%zu, NVMe error 0x%x\n", *wrong, n[1], n[3], file_wrong, e);
+    ok = ok && !*wrong && !e && n[1] && n[3] && !file_wrong;
     close(fd);
     const uint64_t lanes = 2048;
     const int wide = patterned(2 * lanes, page_len);
     {
         soft_device d(wide, page_len, 2 * lanes, 0, 2 * lanes);
         bursts<<<lanes / 128, 128>>>(d.get(), wrong, wrong + 1);
-        CK(cudaDeviceSynchronize() == cudaSuccess);
+        finishes("read-ahead, all at once");
         CK(xmem::counters(d.get(), n) == cudaSuccess);
         e = xmem::error(d.get());
     }
@@ -314,8 +426,8 @@ bool read_ahead(size_t page_len)
 }
 
 // Groups of one warp in the cache at the same time (see walks), with L1 a quarter of the pages and L2 holding all, so
-// pages keep moving between the two: true if every word read right. A warp left waiting forever (its kernel never
-// ends) fails the test at once.
+// pages keep moving between the two: reading, writing (walk_writes), reading again: true if every word read right, the
+// file holds what was written and no warp was left waiting.
 bool parted(size_t page_len)
 {
     const uint64_t pages = 2048;
@@ -328,20 +440,17 @@ bool parted(size_t page_len)
         soft_device d(fd, page_len, pages / 4, pages, pages);
         const xmem::cache& c = d.get();
         walks<<<1024, 128>>>(c, pages, 256, wrong);
-        for (const auto t0 = std::chrono::steady_clock::now();
-             cudaStreamQuery(0) == cudaErrorNotReady && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60);)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (cudaStreamQuery(0) != cudaSuccess) {  // its kernel spins: nothing after this can run
-            printf("groups of one warp: HUNG\nCACHE FAILED\n");
-            fflush(stdout);
-            _exit(1);
-        }
+        walk_writes<<<1024, 128>>>(c, pages, 256);
+        walks<<<1024, 128>>>(c, pages, 256, wrong);
+        xmem::flush(c, 0);
+        finishes("groups of one warp");
         CK(xmem::counters(c, n) == cudaSuccess);
         e = xmem::error(c);
     }
-    printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, NVMe error 0x%x\n", *wrong,
-           n[0], n[1], n[2], e);
-    const bool ok = !*wrong && !e && n[1];
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, false);
+    printf("groups of one warp: wrong words %llu, L1 hits %llu, L2 hits %llu, SSD reads %llu, SSD writes %llu, wrong words "
+           "in the file %zu, NVMe error 0x%x\n", *wrong, n[0], n[1], n[2], n[3], file_wrong, e);
+    const bool ok = !*wrong && !e && n[1] && n[3] && !file_wrong;
     cudaFree(wrong);
     close(fd);
     return ok;
@@ -394,6 +503,107 @@ bool warm_start(size_t page_len, uint32_t n1, uint32_t n2)
     }
     close(fd);
     return ok;
+}
+
+// Pages 0 .. m - 1 (word(p, w), clean) adopted into L2 slots 0 .. m - 1.
+void adopt_clean(const xmem::cache& c, uint32_t m)
+{
+    std::vector<uint64_t> slot_page(m);
+    for (uint32_t j = 0; j < m; j++) {
+        slot_page[j] = j;
+        for (unsigned w = 0; w < words(c); w++)
+            ((uint64_t*) c.l2)[(uint64_t) j * words(c) + w] = word(j, w);
+    }
+    CK(xmem::adopt_l2(c, slot_page.data(), m, false) == cudaSuccess);
+}
+
+// Races between warps and the hand, each with its own cache: (1) L2 full of clean pages and every word of 4x as many
+// written once, scattered, with reads between, so clean L2 pages are written in place while the L2 hand evicts them:
+// every write reaches the file; (2) a page held in place across a warp barrier (held_across) does not hang; (3) a page
+// read in place and then asked for whole comes from L1 (read_then_page).
+bool races(size_t page_len)
+{
+    const uint32_t n1 = 64, n2 = 256;
+    const uint64_t pages = 4 * n2;
+    const unsigned per = std::min<size_t>(page_len / 8, 512);
+    const int fd = patterned(pages, page_len);
+    unsigned long long* wrong;
+    int* held;
+    CK(cudaMallocManaged(&wrong, 16) == cudaSuccess && cudaMalloc(&held, 64 * sizeof(int)) == cudaSuccess &&
+       cudaMemset(held, 0, 64 * sizeof(int)) == cudaSuccess);
+    wrong[0] = wrong[1] = 0;
+    unsigned e;
+    {
+        soft_device d(fd, page_len, n1, n2, pages);
+        const xmem::cache& c = d.get();
+        adopt_clean(c, n2);
+        rewrites<<<16, 128>>>(c, pages, per, wrong);
+        xmem::flush(c, 0);
+        finishes("in-place writes beside the L2 hand");
+        e = xmem::error(c);
+    }
+    size_t lost = 0;  // words of the file not as written: the first `per` of a page flipped, the rest as made
+    std::vector<uint64_t> page(page_len / 8);
+    for (uint64_t p = 0; p < pages; p++) {
+        CK(pread(fd, page.data(), page_len, p * page_len) == (ssize_t) page_len);
+        for (unsigned w = 0; w < page.size(); w++)
+            lost += page[w] != (w < per ? ~word(p, w) : word(p, w));
+    }
+    printf("in-place writes beside the L2 hand: wrong reads %llu, writes lost %zu, NVMe error 0x%x\n", *wrong, lost, e);
+    bool ok = !*wrong && !lost && !e;
+    close(fd);
+    const int few = patterned(64, page_len);
+    {
+        soft_device d(few, page_len, 64, 64, 64);
+        adopt_clean(d.get(), 64);
+        held_across<<<16, 128>>>(d.get(), held, wrong);
+        finishes("a page held in place across a warp barrier");
+        e = xmem::error(d.get());
+    }
+    printf("a page held in place across a warp barrier: wrong reads %llu, NVMe error 0x%x\n", *wrong, e);
+    ok = ok && !*wrong && !e;
+    {
+        soft_device d(few, page_len, 64, 64, 64);
+        adopt_clean(d.get(), 64);
+        read_then_page<<<16, 128>>>(d.get(), wrong);
+        finishes("page() after an in-place read");
+        e = xmem::error(d.get());
+    }
+    printf("page() after an in-place read: wrong reads %llu, pages not in L1 %llu, NVMe error 0x%x\n", wrong[0], wrong[1], e);
+    ok = ok && !wrong[0] && !wrong[1] && !e;
+    close(few);
+    cudaFree(wrong), cudaFree(held);
+    return ok;
+}
+
+// L2 smaller than L1 (8 slots beside 64): whole pages promoted from L2 leave shadows until none is left to take, then
+// every page is written, read back and flushed: nothing waits forever and every write reaches the file.
+bool small_l2(size_t page_len)
+{
+    const uint64_t pages = 512;
+    const int fd = patterned(pages, page_len);
+    unsigned long long* wrong;
+    CK(cudaMallocManaged(&wrong, 8) == cudaSuccess);
+    *wrong = 0;
+    unsigned e;
+    unsigned long long n[4];
+    {
+        soft_device d(fd, page_len, 64, 8, pages);
+        const xmem::cache& c = d.get();
+        whole<<<8, 128>>>(c, pages, 64, 0, wrong);
+        flip<<<64, 256>>>(c, 0, pages);
+        check<<<64, 256>>>(c, 0, pages, true, wrong);
+        xmem::flush(c, 0);
+        finishes("L2 smaller than L1");
+        CK(xmem::counters(c, n) == cudaSuccess);
+        e = xmem::error(c);
+    }
+    const size_t file_wrong = wrong_in_file(fd, page_len, 0, pages, true);
+    printf("L2 smaller than L1: wrong reads %llu, L2 hits %llu, wrong words in the file %zu, NVMe error 0x%x\n", *wrong,
+           n[1], file_wrong, e);
+    cudaFree(wrong);
+    close(fd);
+    return !*wrong && !file_wrong && !e;
 }
 
 // Words of pages [first, first + n) in the file that are not ~word (flipped) or word.
@@ -716,7 +926,7 @@ int main(int argc, char** argv)
            wrong[1], file_wrong, err);
     const bool ok = !wrong[0] && !wrong[1] && !file_wrong && !err && n[0] && (n[1] || !c.n2) && n[2] && n[3] &&
                     (!n2 || warm_start(page_len, n1, n2)) && striped(page_len) && read_ahead(page_len) && parted(page_len) &&
-                    faults(page_len);
+                    races(page_len) && small_l2(page_len) && faults(page_len);
     printf("%s\n", ok ? "CACHE OK" : "CACHE FAILED");
     return !ok;
 }
