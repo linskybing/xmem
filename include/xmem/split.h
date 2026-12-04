@@ -35,6 +35,7 @@ inline std::vector<long> two(long first, long total) { return {first, total - fi
 class fixed : public policy {
 public:
     explicit fixed(long first, long grain = 1) : first_(first), grain_(grain) {}
+    void set(long first) { first_ = first; }  // for a caller that decides the split itself before each step
     std::vector<long> choose(int, long total) override {
         return two(first_ < 0 ? total : grains(first_, total, grain_), total);
     }
