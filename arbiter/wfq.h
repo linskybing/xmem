@@ -46,8 +46,8 @@ struct Config {
     bool static_partition = false; // ablation: tenant t gets depth x w_t / sum(w) in-flight slots, never more, and with a
                                    //   budget B, B x w_t / sum(w) of in-flight cost (one command always goes when it has none)
     bool reserve = false;          // with a budget B: tenant t owns a slice R_t = B x w_t / sum(w) of in-flight cost and may
-                                   //   fill it while it is not ahead in virtual time (even past B: the owner reclaims at
-                                   //   dispatch; a tenant ahead of its share waits its turn as without reserve); it may borrow beyond
+                                   //   fill it while its start tag is not past the virtual time (even past B: the owner
+                                   //   reclaims at dispatch; one that ran ahead waits its turn as without reserve); it may borrow beyond
                                    //   R_t only while every other tenant with commands queued keeps its unused slice free
                                    //   (reservation + share, as mClock, in work units)
     bool reserve_inflight = false; //   variant: a tenant with commands in flight (not only queued) also keeps its slice
@@ -114,19 +114,13 @@ public:
             order_.pop_front();
         }
         const bool reserve = c_.reserve && c_.inflight_budget_ns > 0;
-        for (T& t : t_) {  // the next in tag order among the tenants their own caps let go
-            if (c_.fifo) break;
-            if (t.q.empty() || (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
-                 t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
-                (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate))
-                continue;
-            if (!best || t.start < best->start)
+        for (T& t : t_)  // the next in tag order among the tenants their own caps let go
+            if (!c_.fifo && !t.q.empty() && !capped(t) && (!best || t.start < best->start))
                 best = &t;
-        }
         if (best && !c_.fifo && !(reserve ? may_go(*best) : fits(best->q.front()))) {
-            best = nullptr;  // it waits for room; with reserve, a tenant not ahead of its share may still fill its slice
-            for (T& t : t_)
-                if (reserve && !t.q.empty() && t.start <= v_ && own_slice(t) && (!best || t.start < best->start))
+            best = nullptr;  // it waits for room; with reserve, a tenant whose start tag is not past the virtual time (it
+            for (T& t : t_)  // has not run ahead of the others) may still fill its own slice
+                if (reserve && !t.q.empty() && !capped(t) && t.start <= v_ && own_slice(t) && (!best || t.start < best->start))
                     best = &t;
         }
         if (!best)
@@ -230,6 +224,13 @@ private:
         std::deque<Cmd> q;
     };
     // reserve: within its own slice, or borrowing while every other queued (or, variant, in-flight) tenant's unused slice stays free
+    // the tenant's own caps: its static partition (slots, and its share of a budget) or, without lending, its window
+    bool capped(const T& t) const
+    {
+        return (c_.static_partition && (t.inflight >= t.slots || (c_.inflight_budget_ns > 0 && t.inflight &&
+                                                                  t.cost_in + service(t.q.front()) > c_.inflight_budget_ns * t.share))) ||
+               (!c_.lending && t.used >= t.share * c_.window_ns * c_.device_rate);
+    }
     bool own_slice(const T& t) const { return !t.inflight || t.cost_in + service(t.q.front()) <= c_.inflight_budget_ns * t.share; }
     bool may_go(const T& t) const
     {

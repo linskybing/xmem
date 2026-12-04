@@ -77,7 +77,7 @@ static int run(int argc, char** argv)
     }
     const char* part = getenv("ARB_PART");
     if (!part) die("set ARB_PART");
-    const xmem::namespace_info ns = xmem::probe("/sys", part, "");
+    const xmem::namespace_info ns = xmem::probe("/sys", part, getenv("XMEM_NVME") ? getenv("XMEM_NVME") : "");
     if (open(("/dev/" + std::string(part)).c_str(), O_RDONLY | O_EXCL) < 0)  // held to exit: refused while mounted or in use
         die(std::string("open /dev/") + part + " (O_EXCL): " + strerror(errno));
     if (ns.linux_queues < 0) die(std::string("cannot count Linux's queues of ") + part);
@@ -142,7 +142,14 @@ static int run(int argc, char** argv)
     });
     Recording rec(is, measuring);
     std::vector<TenantStats> st(sp.size());
-    std::thread arb([&]() { cli::pin_to(cores[0]); while (!stop) serve(rp, ex, q, rec, now_ns(), st); });
+    std::thread arb([&]() {
+        cli::pin_to(cores[0]);
+        try {
+            while (!stop) serve(rp, ex, q, rec, now_ns(), st);
+        } catch (const std::exception& e) {
+            die(e.what());  // exit: closing /dev/xmem deletes the queues
+        }
+    });
     std::this_thread::sleep_for(std::chrono::seconds(1));  // warm-up: calibration settles, queues fill
     std::vector<double> served0(sp.size());
     for (uint32_t t = 0; t < sp.size(); t++) served0[t] = q.served(t);

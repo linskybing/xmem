@@ -30,6 +30,20 @@ public:
            uint32_t lba_bytes, const Extents& ex)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth)
     {
+        try {
+            setup(bdf, dma, qid0, nq, depth);
+        } catch (...) {  // the destructor does not run for a constructor that throws
+            release();
+            throw;
+        }
+    }
+    ~CpuP2P() override { release(); }
+    CpuP2P(const CpuP2P&) = delete;
+    CpuP2P& operator=(const CpuP2P&) = delete;
+
+private:
+    void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth)
+    {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
         if ((xm_ = open("/dev/xmem", O_RDWR)) < 0)
@@ -38,8 +52,10 @@ public:
         if (r < 0)
             throw std::runtime_error("cpu issuer: open BAR0");
         void* regs = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
-        if (regs == MAP_FAILED)
+        if (regs == MAP_FAILED) {
+            close(r);
             throw std::runtime_error("cpu issuer: map BAR0");
+        }
         const uint32_t stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);
         munmap(regs, 4096);
         db_len_ = ((2 * (qid0 + nq) + 2) * stride + 4095) / 4096 * 4096;
@@ -79,15 +95,16 @@ public:
             q_.push_back(std::move(q));
         }
     }
-    ~CpuP2P() override
+    void release()
     {
-        if (xm_ >= 0) close(xm_);  // deletes the queues first, then unpins (kernel/xmem.c)
+        if (xm_ >= 0) close(xm_), xm_ = -1;  // deletes the queues first, then unpins (kernel/xmem.c)
         if (db_ && db_ != MAP_FAILED) munmap(db_, db_len_);
+        db_ = nullptr;
         // host_ is never freed: if a queue could not be deleted, xmem keeps its pages pinned and the drive may still
         // write there, so they must not go back to this process's allocator (released at process exit)
     }
-    CpuP2P(const CpuP2P&) = delete;
-    CpuP2P& operator=(const CpuP2P&) = delete;
+
+public:
 
     bool submit(const Cmd& c, double now_ns) override
     {

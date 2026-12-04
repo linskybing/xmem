@@ -126,6 +126,8 @@ inline namespace_info probe(const std::string& sys, const std::string& part, con
     char real[PATH_MAX];
     const std::string found = realpath((disk + "/device/device").c_str(), real) ? strrchr(real, '/') + 1 : "";
     n.bdf = given.empty() ? found : given;
+    if (!pci_id(n.bdf, n.pci))  // before it names a sysfs path
+        fail(n.bdf.empty() ? "sysfs names no controller; set XMEM_NVME, e.g. 0000:01:00.0" : "XMEM_NVME " + n.bdf + " is not a PCI address");
     if (!found.empty() && n.bdf != found)
         fail("XMEM_NVME " + n.bdf + " is not its controller (" + found + ")");
     if (found.empty()) {  // multipath head: given must be one of the subsystem's controllers
@@ -139,8 +141,6 @@ inline namespace_info probe(const std::string& sys, const std::string& part, con
         if (!ours)
             fail("sysfs names no controller; set XMEM_NVME to a controller of its subsystem, e.g. 0000:01:00.0");
     }
-    if (!pci_id(n.bdf, n.pci))
-        fail("no PCI address; set XMEM_NVME, e.g. 0000:01:00.0");
     if (DIR* d = opendir((disk + "/mq").c_str())) {
         n.linux_queues = 0;
         while (dirent* e = readdir(d))
