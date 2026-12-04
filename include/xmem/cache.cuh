@@ -290,11 +290,14 @@ __device__ inline bool evict_l1(const cache& c, uint32_t i, uint32_t q, unsigned
 {
     uint32_t to = SSD;
     unsigned s = 0;
-    const uint8_t d = vload(c.l1_dirty[i]);
+    // The leader's reads decide for the warp: it rewrites both words below, and a lane that read them after that would
+    // take another path, whose barriers on mask (matched by mask, not by place) would release the others out of step.
+    // (Every lane loads, so no lane-dependent select: the variant that loaded in the leader only took 5 more registers.)
+    const unsigned d = shfl(mask, unsigned{vload(c.l1_dirty[i])}, leader);
     const bool dirty = d == 1;
     bool from_vram = !c.n2 || d == BAD;  // BAD: never written (dirty is false)
     if (!from_vram) {
-        const uint32_t shadow = vload(c.l1_shadow[i]);
+        const uint32_t shadow = shfl(mask, vload(c.l1_shadow[i]), leader);
         const uint32_t j = shadow ? shadow - 1 : l2_victim(c, mask, leader, q, !dirty);
         if (j == NO_ROOM)
             from_vram = true;  // no L2 slot now: a dirty page is written from VRAM, as without a host tier
@@ -775,13 +778,16 @@ __global__ void flush_l1(cache c)
 {
     const unsigned warps = gridDim.x * blockDim.x / WARP;
     for (uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) / WARP; i < c.n1; i += warps) {
-        const uint32_t o = vload(c.l1_owner[i]);
-        uint32_t got = 0;
-        if (lane_id() == 0 && o && o != CLAIMED && vload(c.l1_dirty[i]) && lock(c, o - 1, L1 | i))
-            got = 1, c.l1_owner[i] = CLAIMED;
+        uint32_t o = 0, got = 0, bad = 0;  // lane 0 reads and decides for the warp (see evict_l1)
+        if (lane_id() == 0) {
+            o = vload(c.l1_owner[i]);
+            if (o && o != CLAIMED && vload(c.l1_dirty[i]) && lock(c, o - 1, L1 | i))
+                got = 1, bad = vload(c.l1_dirty[i]) == BAD, c.l1_owner[i] = CLAIMED;
+        }
         if (!__shfl_sync(~0u, got, 0))
             continue;
-        if (c.n2 || vload(c.l1_dirty[i]) == BAD) {
+        o = __shfl_sync(~0u, o, 0);
+        if (c.n2 || __shfl_sync(~0u, bad, 0)) {
             if (evict_l1(c, i, o - 1, ~0u, 0) && lane_id() == 0)  // false: a write timed out, the page keeps the slot
                 atomicExch(&c.l1_owner[i], 0u);
         } else if (lane_id() == 0) {

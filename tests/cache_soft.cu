@@ -86,8 +86,11 @@ __global__ void runs(xmem::cache c, uint64_t pages, unsigned n, unsigned writers
 
 // As a graph traversal reads adjacency lists: each warp walks n runs of words, of lengths and from starts that vary,
 // its lanes reading consecutive words through a cursor. At a page boundary and at the end of a run the lanes part, and
-// each group then calls the cache with its own lanes while the others do the same.
-__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong)
+// each group then calls the cache with its own lanes while the others do the same. store: every fourth run is written
+// instead (the word already there, no cursor), so pages that move between L1, L2 and the SSD turn dirty; a copy made
+// with another group's slot numbers would put wrong words in the file. With the write branch compiled in, lanes of one
+// call left an eviction out of step (each read the slot's state itself; see evict_l1): run read-only, it hung.
+__global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long long* wrong, bool store = false)
 {
     uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;  // one per warp
     for (unsigned r = 0; r < n; r++) {
@@ -96,23 +99,10 @@ __global__ void walks(xmem::cache c, uint64_t pages, unsigned n, unsigned long l
                        end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
         xmem::cursor cur(c);
         for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
-            if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
+            if (store && r % 4 == 0)
+                xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
+            else if (cur.read<uint64_t>(k) != word(k / words(c), k % words(c)))
                 atomicAdd(wrong, 1ull);
-    }
-}
-
-// The same runs written (the word already there, no cursor): groups of one warp make pages that move between L1, L2 and
-// the SSD dirty; a copy made with another group's slot numbers would put wrong words in the file.
-// Its own kernel: a write branch inside walks changes walks' code, and that code hangs (docs/errors-and-limits.md).
-__global__ void walk_writes(xmem::cache c, uint64_t pages, unsigned n)
-{
-    uint64_t x = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 0x9E3779B97F4A7C15ull + 7;
-    for (unsigned r = 0; r < n; r++) {
-        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
-        const uint64_t first = (x >> 8) % (pages * words(c)),
-                       end = min(first + 1 + (x >> 44) % words(c), pages * words(c));
-        for (uint64_t k = first + xmem::lane_id(); k < end; k += 32)
-            xmem::write<uint64_t>(c, k, word(k / words(c), k % words(c)));
     }
 }
 
@@ -441,7 +431,7 @@ bool read_ahead(size_t page_len)
 }
 
 // Groups of one warp in the cache at the same time (see walks), with L1 a quarter of the pages and L2 holding all, so
-// pages keep moving between the two: reading, writing (walk_writes), reading again: true if every word read right, the
+// pages keep moving between the two: reading, reading and writing, reading again: true if every word read right, the
 // file holds what was written and no warp was left waiting.
 bool parted(size_t page_len)
 {
@@ -455,7 +445,7 @@ bool parted(size_t page_len)
         soft_device d(fd, page_len, pages / 4, pages, pages);
         const xmem::cache& c = d.get();
         walks<<<1024, 128>>>(c, pages, 256, wrong);
-        walk_writes<<<1024, 128>>>(c, pages, 256);
+        walks<<<1024, 128>>>(c, pages, 256, wrong, true);
         walks<<<1024, 128>>>(c, pages, 256, wrong);
         xmem::flush(c, 0);
         finishes("groups of one warp");
