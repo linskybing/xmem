@@ -66,7 +66,7 @@ int main(int argc, char** argv)
     // VRAM: DEPTH read buffers of BYTES, exported and pinned as host.h does (works with the fd and the stock kernel paths).
     cuInit(0);
     CUdevice cd; CUcontext ctx;
-    cuDeviceGet(&cd, 0); cuCtxCreate(&ctx, nullptr, 0, cd);
+    cuDeviceGet(&cd, 0); cuDevicePrimaryCtxRetain(&ctx, cd); cuCtxSetCurrent(ctx);  // cuCtxCreate changed its arguments in CUDA 13
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
