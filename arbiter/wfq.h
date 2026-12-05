@@ -55,7 +55,7 @@ struct Config {
     double ewma_alpha = 0.02;      //   its weight per completion
     bool fifo = false;             // baseline: commands go in arrival order across tenants (no fairness, no caps)
     bool charge_to_cause = false;  // with calibrate: a read's extra time while writes are in flight is charged to the
-                                   //   writers (per-write interference cost), not to the reader (README)
+                                   //   writers (per-write interference cost), not to the reader
 };
 
 class Wfq {
