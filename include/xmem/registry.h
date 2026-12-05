@@ -2,9 +2,9 @@
 // constructor type(config&) that takes (erases) the keys it uses; open_path() builds one by name and refuses keys nobody
 // took. Registration runs during static initialisation, before main. Paths are compiled into the application, so a
 // plugin keeps its own repository and licence and needs no ABI.
-// Configuration: XMEM_PATHS="name:key=value,key=value;name:...", one entry per path instance, read only by entry points
-// (paths_from_env); values hold no ',' or ';'. The entries named `resources` are not paths: they hold the capacities and
-// alone rates of the resource model (xmem/split/model.h), which the entry point passes on as the string paths_spec().
+// Configuration: XMEM_PATHS="name:key=value,key=value;name:...", one entry per path instance (options::paths, given to
+// paths_of by entry points); values hold no ',' or ';'. The entries named `resources` are not paths: they hold the
+// capacities and alone rates of the resource model (xmem/split/model.h), which the entry point passes on as that string.
 #pragma once
 
 #include <algorithm>
@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "xmem/drives.h"
 #include "xmem/path.h"
 
 namespace xmem {
@@ -32,18 +33,22 @@ inline std::map<std::string, path_factory>& path_types()
     return types;
 }
 
-inline bool add_path_type(const char* name, path_factory make)
+// noexcept: runs in static initialisation, where no one could catch an exception; a failure there ends the program.
+inline bool add_path_type(const char* name, path_factory make) noexcept
 {
-    if (!path_types().emplace(name, make).second) {  // static initialisation: no one could catch an exception
+    try {
+        if (path_types().emplace(name, make).second)
+            return true;
         std::fprintf(stderr, "xmem: path type \"%s\" registered twice\n", name);
-        std::abort();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xmem: path type \"%s\": %s\n", name, e.what());
     }
-    return true;
+    std::abort();
 }
 
-#define XMEM_PATH(name, type)                                                                                         \
-    inline const bool xmem_path_registered_##type = ::xmem::add_path_type(                                            \
-        name, [](::xmem::config& c) -> std::unique_ptr<::xmem::path> { return std::make_unique<type>(c); })
+template <class T> std::unique_ptr<path> make_path(config& c) { return std::make_unique<T>(c); }
+
+#define XMEM_PATH(name, type) inline const bool xmem_path_registered_##type = ::xmem::add_path_type(name, &::xmem::make_path<type>)
 
 inline std::string path_type_names()
 {
@@ -101,16 +106,10 @@ inline std::vector<std::pair<std::string, config>> parse_paths(const std::string
     return paths;
 }
 
-// For entry points only: XMEM_PATHS ("" when unset), and its path entries (the `resources` entries left out).
-inline std::string paths_spec()
+// The path entries of spec (an XMEM_PATHS value: options::paths), the `resources` entries left out.
+inline std::vector<std::pair<std::string, config>> paths_of(const std::string& spec)
 {
-    const char* s = std::getenv("XMEM_PATHS");
-    return s ? s : "";
-}
-
-inline std::vector<std::pair<std::string, config>> paths_from_env()
-{
-    auto entries = parse_paths(paths_spec());
+    auto entries = parse_paths(spec);
     entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto& e) { return e.first == "resources"; }),
                   entries.end());
     return entries;
@@ -133,10 +132,8 @@ inline uint64_t take_u64(config& c, const std::string& key, uint64_t def)
     if (!c.count(key))
         return def;
     const std::string v = take_str(c, key, "");
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long x = v.empty() || v[0] < '0' || v[0] > '9' ? 0 : std::strtoull(v.c_str(), &end, 0);
-    if (!end || *end || errno == ERANGE)
+    uint64_t x;
+    if (!to_u64(v, x))
         throw std::invalid_argument("xmem: " + key + "=" + v + " is not an unsigned number");
     return x;
 }
@@ -159,6 +156,8 @@ inline double take_f64(config& c, const std::string& key, double def)
 inline std::vector<use> parse_uses(const std::string& s)
 {
     std::vector<use> uses;
+    if (s.empty())
+        throw std::invalid_argument("xmem: empty uses (a path declares at least one resource)");
     for (size_t at = 0, end = 0; end < s.size(); at = end + 1) {
         end = std::min(s.find('+', at), s.size());
         const std::string item = s.substr(at, end - at);

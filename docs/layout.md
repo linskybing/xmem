@@ -2,21 +2,36 @@
 
 ```
 include/xmem/        the header-only library
-  cache.cuh          tiers and device API
+  cache.cuh          tiers and device API: basic_cache<Policy, Backend>
+  backend.h          what the cache needs from a backend: the device operations, statuses, the wait limit
+  nvme_backend.cuh   GPU-issued NVMe as a backend: striping, queue choice, PRP slot tables
+  default_cache.cuh  xmem::cache, the clock policy over nvme_backend
   nvme.cuh           GPU NVMe queues
-  host.h             xmem::device: pins, queues and doorbells for a partition
+  cuda_compat.h      what device code spells per GPU vendor (CUDA only; docs/porting.md)
+  ptx.cuh            the inline PTX (lane and SM ids, the global timer, acquire atomics) and vload
+  policy.cuh         the cache's replacement, admission and promotion decisions
+  options.h          the configuration: every variable the library reads, parsed and checked in one place
+  drives.h           checks of the SSDs a configuration names, the queues on each, and number parsing
+  host.h             xmem::device: pins, GPU and stream queues, and doorbells for a partition
   store.h            xmem::store
+  stream.h           xmem::stream<T>: multi-home allocations (VRAM, pinned host, SSD) and split readers (copy_reader, path_reader, ssd_reader)
+  ring.cuh           xmem::ring_backend and ring_device: Level A cache backend over path plugins via Copy Engine DMA
+  ring_pump.h        xmem::ring_pump: host draining thread for Level A rings (slot-pipelined, load-following)
   emu.cuh            an NVMe controller played by the GPU
-  split.h            xmem::split: how work over data that a GPU and CPU threads both read in place is divided at each step
-  split_run.cuh      xmem::split::runner: runs such work; the caller gives the GPU and CPU halves of each sync point,
-                     the runner times them and tunes the division
+  split.h            xmem::split: how a step's work over data several readers can process is divided among them
+  split_run.cuh      xmem::split runners: runner (a GPU stream and the calling thread) and reader_runner (any
+                     split::reader); they report each step to the policy, with reader times if it reads them
   path.h             the contract of a path plugin: moves pages of a source into slots, declares the shared resources it uses
   registry.h         XMEM_PATH, xmem::open_path, XMEM_PATHS parsing
   paths/             path plugins; emu.h plays a source in host memory, rdma.h reads another host's memory into GPU or host slots by RDMA
   topology.h         PCIe routes and resource ids from a sysfs root
-  split/model.h      the resource model: pairs, capacities, make_plan, the resources that bind
-tools/               rdma_export.cpp: exports a region of host memory to rdma readers
+  split/model.h      the resource model: pairs, capacities, neighbours' load, make_plan over all pairs (an LP),
+                     plan_policy; split/lp.h: the small simplex make_plan uses; split/cache_load.h:
+                     samples xmem::counters() deltas into neighbour load (model::load) for plan_policy
+tools/               rdma_export.cpp: exports a region of host memory to rdma readers; rules.sh: the layering,
+                     configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module
+arbiter/             node-level P2P arbiter (`wfq.h`, `cuda_raii.h`, `zerosm_channel.h`, `emu_issuer.h`, `nvme_p2p_issuer.h`, `posix_io_baseline.h`, `test_zerosm_ring.cpp`, `bench_multireader.cu`)
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD
 ```

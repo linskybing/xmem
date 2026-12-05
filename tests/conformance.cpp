@@ -20,6 +20,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "xmem/main.h"
+#include "xmem/options.h"
 #include "xmem/paths/emu.h"
 #if XMEM_KIT_CUDA
 #include <cuda_runtime.h>
@@ -149,7 +151,7 @@ bool round_trip(xmem::path& p, uint64_t page0, uint32_t slot0, uint32_t n, bool 
         if (s < slot0 || s >= slot0 + 2 * n)
             CHECK(!memcmp(got.data() + s * page, sentinel.data() + s * page, page), "a slot no round named changed");
     for (uint32_t i = 1; i < n; i++)
-        if (memcmp(got.data() + (slot0 + n) * page, got.data() + (slot0 + n + i) * page, page))
+        if (memcmp(got.data() + (slot0 + n) * page, got.data() + (slot0 + n + i) * page, page) != 0)
             return true;
     return false;
 }
@@ -237,7 +239,7 @@ double check_path(const std::string& name, const xmem::config& cfg, bool allow_w
         CHECK(p->wait() == 0, "read round reported failed moves");
         rounds++;
     }
-    const double rate = rounds * double(full) * c.page_bytes / (xmem::steady_seconds() - s0);
+    const double rate = rounds * double(full) * static_cast<double>(c.page_bytes) / (xmem::steady_seconds() - s0);
     p.reset();
     auto q = xmem::open_path(name, cfg);
     q->read(r.data(), n);
@@ -272,7 +274,7 @@ void check_pair(const std::pair<std::string, xmem::config>& a, const std::pair<s
 
 }  // namespace
 
-int main()
+static int run()
 {
     signal(SIGALRM, [](int) {
         const char m[] = "conformance: timed out (a round or destructor hangs)\n";
@@ -283,7 +285,7 @@ int main()
     std::vector<std::pair<std::string, xmem::config>> entries;
     std::vector<bool> allow_write;  // per entry: its write=1 key
     try {
-        entries = xmem::paths_from_env();
+        entries = xmem::paths_of(xmem::options::from_env().paths);
         for (auto& e : entries) {
             const uint64_t w = xmem::take_u64(e.second, "write", 0);
             if (w > 1)
@@ -326,3 +328,5 @@ int main()
         std::printf("conformance: two-thread check skipped (one entry; give two, e.g. two devices)\n");
     return failed ? 1 : 0;
 }
+
+int main() { return xmem::guarded("conformance", run); }

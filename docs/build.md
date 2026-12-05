@@ -20,7 +20,9 @@ make rdma                                          # Linux, rdma-core + CUDA: pa
 
 Optional kernel flags (e.g. data-center GPUs with stock `nvidia.ko` and side-by-side NVMe driver):
 
-- `STOCK=1`: pin GPU pages via `nvidia_p2p_get_pages_persistent` on stock `nvidia.ko` (no `0002-nvidia-p2p-get-pages-fd.patch` needed).
+- `STOCK=1`: pin GPU pages via `nvidia_p2p_get_pages_persistent` on stock `nvidia.ko` (no `0002-nvidia-p2p-get-pages-fd.patch` needed). The call refuses `cuMemCreate` memory (EINVAL) unless it was
+  allocated with `allocFlags.gpuDirectRDMACapable`; `host.h` sets it where the GPU reports support. `tests/pins` does
+  not pass the address yet, so it fails under `STOCK=1`.
 - `ALT=1`: build the reserved-queue driver as `xmem_nvme.ko` beside the stock `nvme.ko` so only selected drives bind to it (patches provided for Linux 7.3 and 6.19-rc1).
 
 Load the modules:

@@ -15,8 +15,8 @@ xmem is a header-only CUDA library with a small Linux kernel side:
 - GeForce support: patches to Linux `nvme` and open-gpu-kernel-modules pin VRAM and reserve I/O queues the kernel
   never uses.
 - Path plugins add other sources (an emulated source, RDMA) behind one contract, with a conformance kit.
-- `xmem::split` divides work over data that a GPU and CPU threads both read in place, tuning the division from measured
-  step times; `split/model.h` plans it from PCIe routes and resource capacities.
+- `xmem::split` divides a step's work among readers (GPU streams, CPU threads, paths), tuning the division from measured
+  times; `split/model.h` plans it over all readers from PCIe routes, resource capacities and the neighbours' load.
 
 See [design](docs/design.md) for the diagram and the kernel side.
 
@@ -38,43 +38,44 @@ Load the modules, build the RDMA path, or boot with the reserved queues when the
 Quick start:
 
 ```cpp
+#include <vector>
+
 #include "xmem/store.h"
 
-__global__ void fill(xmem::cache c, uint64_t n)
+__global__ void scale(xmem::array<const float> in, xmem::array<float> out)
 {
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        xmem::write<uint64_t>(c, i, i);
+    for (uint64_t i = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x; i < in.size(); i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+        out[i] = 2 * in[i];
 }
 
 int main()
 {
-    setenv("CUDA_MODULE_LOADING", "EAGER", 1);  // XMEM_EMU=1: the emulator's kernel never ends, so load ours first
-    cudaFree(0);
-    const uint64_t pages = 1 << 20;
-    xmem::store st(pages);  // the SSD from XMEM_PART or XMEM_EMU=1; L1 and L2 sized from free VRAM and RAM
-    cudaStream_t s;
-    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    const uint64_t n = uint64_t{1} << 28;
+    std::vector<float> host(n, 1.0f);
+    xmem::store st;  // an SSD from XMEM_PART or XMEM_EMU=1, else none: host RAM then holds what VRAM does not
+    auto in = st.allocate<float>(n), out = st.allocate<float>(n);
     st.open();
-    st.start();
-    fill<<<256, 256, 0, s>>>(st.get(), pages * xmem::page_bytes(st.get()) / sizeof(uint64_t));
-    xmem::flush(st.get(), s);  // dirty pages to the SSD, then an NVMe Flush
-    cudaStreamSynchronize(s);
-    const unsigned err = st.error();
-    st.stop();
-    return err != 0;
+    const auto s = st.stream();
+    xmem::copy(host, in, s);
+    scale<<<1024, 256, 0, s.get()>>>(in.view(), out.view());
+    xmem::copy(out, host, s);
+    if (const std::error_code e = st.status())  // an I/O error, or a checked access outside its array
+        throw std::system_error(e);
 }
 ```
 
-The device API, `xmem::store` and error handling are in [usage](docs/usage.md) and
+Arrays, pins, the cache's own calls and error handling are in [usage](docs/usage.md) and
 [errors and limits](docs/errors-and-limits.md).
 
 ## Configuration
 
 xmem reads environment variables; the main ones:
 
-- `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted.
-- `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition.
-- `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues (default 8) and page bytes (default 4096).
+- `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted. Several on
+  different SSDs, comma-separated, stripe the array.
+- `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition (with
+  `CUDA_MODULE_LOADING=EAGER`: its kernel never ends, so kernels must be loaded before it starts).
+- `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues per SSD (default 8) and page bytes (default 4096).
 - `XMEM_PATHS`: path instances, `name:key=value,...;name:...`.
 
 All variables, with defaults: [configuration](docs/configuration.md).
@@ -82,6 +83,7 @@ All variables, with defaults: [configuration](docs/configuration.md).
 ## Tests
 
 ```sh
+export CUDA_MODULE_LOADING=EAGER  # the GPU programs refuse lazy loading
 make check-host          # path registry and conformance kit; no CUDA, no device
 build/tests/nvme_soft    # the GPU queue protocol against a CPU-played controller
 build/tests/cache_soft   # the three tiers against a CPU-played controller
@@ -96,8 +98,8 @@ Every test and benchmark: [tests](docs/tests.md).
 - `kernel/`: the patches and the `xmem` module
 - `tools/`: `rdma_export.cpp`
 - `tests/`, `bench/`: correctness tests and benchmarks
-- `docs/`: design, build, usage, configuration, tests, errors and limits; file-level layout in
-  [layout](docs/layout.md)
+- `docs/`: design, build, usage, configuration, tests, errors and limits, [porting](docs/porting.md) to other GPUs;
+  file-level layout in [layout](docs/layout.md)
 
 Tested on an RTX 4070 SUPER with a WD SN850, including NVMe writes from VRAM. Limits:
 [errors and limits](docs/errors-and-limits.md).

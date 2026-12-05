@@ -1,16 +1,24 @@
 # Configuration
 
 ```sh
-# Partition that holds the array; overwritten, and refused if mounted.
+# Partition that holds the array; overwritten, and refused if mounted. Several on different SSDs, comma-separated,
+# stripe the array by page: page p is page p / N of SSD p % N.
 # XMEM_PART=nvme0n1p3   (default: unset)
-# GPU queues; at most reserved_queues.
+# GPU queues per SSD; at most reserved_queues, and 16 over all SSDs (default: 8, or 16 / SSDs if fewer).
 XMEM_QUEUES=8
+# Host-issued stream queues per SSD, placed above the GPU queues (default: 0).
+XMEM_STREAM_QUEUES=0
 # Page bytes, a power of two from 512 to 65536, not below the drive's block.
+# Numbers here and in XMEM_PATHS are decimal or 0x-prefixed; 010 is ten, and signs, blanks or trailing text are refused.
 XMEM_PAGE=4096
-# Controller PCI address and first free queue ID, where sysfs lacks them (multipath); default: from sysfs.
+# Controller PCI address and first free queue ID, where sysfs lacks them (multipath), one per SSD in XMEM_PART's
+# order, comma-separated; an empty item, or none, takes sysfs's.
 # XMEM_NVME, XMEM_QID   (default: unset)
-# xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s).
+# xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s); 0 or 1, not with XMEM_PART.
+# Its kernel never ends, so kernels must be loaded before it starts: set CUDA_MODULE_LOADING=EAGER (checked).
 XMEM_EMU=0
+# xmem::store's tiers in bytes (whole pages): L1 in VRAM, L2 in pinned host RAM; unset: from free VRAM and MemAvailable.
+# XMEM_L1_BYTES, XMEM_L2_BYTES   (default: unset)
 # bench/ssd: any value (even 0) turns it on; it lets a CPU thread play the controller on any block device.
 # XMEM_SOFT=1           (default: unset)
 # Path instances, name:key=value,...;name:... (e.g. emu:page=16384,slots=64); read by entry points only.
@@ -22,3 +30,6 @@ rates (`resources:id=<reader>,rate=...`) for `split/model.h`. `tests/conformance
 may overwrite the first pages of that source.
 
 `XMEM_TIMEOUT_NS` (default 10 s) is set at build time.
+
+The library reads these in one place (`xmem/options.h`: `options::from_env`, or `options::parse` over any lookup) and
+never writes the environment. The soft-controller tests and the emulator benchmarks also need `CUDA_MODULE_LOADING=EAGER`.

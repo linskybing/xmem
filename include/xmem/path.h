@@ -95,7 +95,7 @@ inline void check_round(const caps& c, const move* m, size_t n, bool write, std:
     }
 }
 
-// The clock of done(); not now(), which nvme.cuh defines for the GPU.
+// The clock of done(); not now(), which ptx.cuh defines for the GPU.
 inline double steady_seconds()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
