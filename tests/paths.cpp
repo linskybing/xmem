@@ -48,6 +48,12 @@ static int run()
     for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"})
         CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", bad}}); }, "XMEM_QUEUES"));
     CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "8"}}).drives.queues == 8u);
+    CK(!parsed({}).drives.stream_queues);
+    CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_STREAM_QUEUES", "2"}}).drives.stream_queues == 2u);
+    CK(xmem::checked_stream_queues(std::nullopt, 8) == 0 && xmem::checked_stream_queues(3, 8) == 3);
+    for (const char* bad : {"x", "", "-1", "65536"})
+        CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", "a"}, {"XMEM_QUEUES", "1"}, {"XMEM_STREAM_QUEUES", bad}}); },
+                                      "XMEM_STREAM_QUEUES"));
     uint64_t x = 0;
     CK(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
     CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "0x4"}}).drives.queues == 4u);  // decimal or 0x; 010 above is ten

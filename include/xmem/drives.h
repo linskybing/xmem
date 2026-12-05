@@ -176,4 +176,17 @@ inline uint32_t checked_queues(std::optional<uint64_t> n, size_t nd)
     return *n;
 }
 
+// Host-issued stream queues on each SSD (follow GPU queues at qid0 + gpu_queues..): 0 when unset.
+inline uint32_t checked_stream_queues(std::optional<uint64_t> n, uint32_t gpu_queues)
+{
+    if (gpu_queues > 0xffffu)
+        throw std::runtime_error("xmem: GPU queue count exceeds 65535");
+    if (!n)
+        return 0;
+    const uint64_t most = 0xffffu - gpu_queues;
+    if (*n > most)
+        throw std::runtime_error("xmem: XMEM_STREAM_QUEUES must be 0 to " + std::to_string(most));
+    return static_cast<uint32_t>(*n);
+}
+
 }  // namespace xmem
