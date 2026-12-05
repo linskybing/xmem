@@ -58,13 +58,6 @@ xmem::flush(c, stream);  // writes every dirty page, then makes the device keep 
 xmem::error(c);          // the first failed I/O's status, 0 if none; xmem::misuse(c): indices refused by arrays
 ```
 
-For code written against earlier headers: the policy is a type (`basic_cache<Policy, Backend>`, `C::policy::PROMOTE`)
-instead of `XMEM_POLICY`; `cursor` and `ahead` are templates on the cache type (`xmem::cursor cur(c)` deduces it); the
-NVMe fields of the cache are in `c.io`; `xmem::io` takes `xmem::move::read` or `move::write`; `page_shift_of` and the
-environment readers are in `options.h`; `xmem::store` takes allocations instead of a page count (no put / commit,
-start / stop: open() starts the SSD); a `cursor` cannot be copied (nor can an `ahead`); `nvme_submit` takes the ring
-position `nvme_claim` returns.
-
 Driving a queue directly (`nvme_claim`, `nvme_submit`, then `nvme_take` in a later kernel, as `tests/nvme_soft.cu`):
 - A command submitted without `result` holds its id until it is taken, across kernel boundaries. Keep fewer than `IDS`
   such commands on one queue, and send nothing else on that queue meanwhile: a claim that needs one of those ids

@@ -1,101 +1,98 @@
-# arbiter: a node-level P2P issue point beside xmem
+# arbiter
 
-Tenants' NVMe commands for shared drives go through one issue point per node instead of each tenant ringing the drive
-from its own kernels. Data still moves SSD <-> VRAM by P2P: a command carries VRAM bus addresses, and the arbiter never
-touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this directory depends on it, not the reverse.
+A node-level P2P issue point beside xmem. Tenants' NVMe commands for a shared drive go through one issue point per
+node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses, the arbiter never touches the data).
+`include/xmem` is tenant-agnostic; this directory depends on it, not the reverse.
+
+## Files
 
 | File | What it is |
 |---|---|
-| `wfq.h` | Per-drive weighted fair queuing in device time (start-time fair queuing; cost = c0 + slope x bytes per class, a class being an op and a size bucket), a cap on commands in flight on the drive (`depth`), optional online calibration (EWMA of observed / predicted time per class, valid while the cap keeps the drive from queueing behind its channels), an in-flight budget in device time (`inflight_budget_us`), a FIFO baseline, and three switches for ablation: byte accounting, no lending (window cap), static partition (of the count slots and of the budget). |
-| `config.h` | The configuration file format and parser (settings and cost classes; parameters are inputs, not code). |
-| `issuer.h` | The issuer interface (`submit` / `reap`), the slack rule that picks one, the loop step between arbiter and issuer, and `serve()`, the loop from tenant rings through the arbiter to the issuer and back (at most N requests read and N queued per tenant per poll; a full completion ring loses the completion, counted, and never stalls the loop). |
-| `cli.h` | What the programs share: checked numbers from the environment and arguments, CPU pinning (default: the last CPUs the process may use). |
-| `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them, service time from its own cost classes; greedy, closed-loop QD-n and on / off tenants). |
-| `ring.h` | Per-tenant request / completion rings (single producer, single consumer) for shared memory; requests name a registered extent and an offset, never a bus address. |
-| `extent.h` | Tenants' registered VRAM extents (bus address per 64 KiB GPU page) and drive extents; every request is checked (owner, range, alignment, LBA range, size) before it becomes a command; PRP pieces from (extent, offset). |
-| `cpu_issuer.h` | The CPU-issued P2P issuer on xmem's queues (SQ / CQ in pinned host RAM on reserved queue ids, BAR0 doorbells, a PRP-list page per slot). Extents are pinned under the issuer's own `/dev/xmem` file (`pin`, or `adopt` for a tenant's pin), so closing it, also on a crash, deletes the queues before any pin goes. A completion for no command in flight stops it (the controller is not trusted any more). |
-| `bench_arbiter.cu` | One process: the issuer, the arbiter and tenants as threads (greedy, QD-n, idle); prints per-tenant IOPS, GB/s, p50 / p99, charged share, and per class dispatch -> completion. |
-| `xproc.h`, `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the drive's issuer and the arbiter; each tenant process (an MPS client or not) allocates a VMM extent, pins it through its own `/dev/xmem` file, and passes the VRAM export fd and that xmem fd over a unix socket (0600, or open to all users when tenants name their uid, checked with SO_PEERCRED). The server moves the pin into the issuer's file (`XMEM_ADOPT`), which also returns the bus addresses: a tenant never names one. Requests and completions go through a shared-memory ring named per server. A tenant whose socket closes is dropped (queued requests discarded, in-flight ones complete into memory the server still maps and keeps pinned). |
-| `test_extent.cpp` | Tests of the rings, the extent checks and the arbiter <-> issuer loop with a fake issuer. |
-| `test_zerosm_ring.cpp` | Multi-reader host concurrency (tagged completion verification) and 3:1 WFQ fairness test for cache-line isolated `Ring` + `Extents` + `serve()`. |
-| `cuda_raii.h` | Shared CUDA driver/runtime RAII guards, `FdGuard`, `MappedAtomicU64`, `lba_magic`, and bounded stream drain helpers used across the arbiter channel and benchmark tools. |
-| `zerosm_channel.h` | Multi-reader CUDA stream I/O channel using Copy-Engine batch transfers and front-end `WriteValue64`/`WaitValue64` without SM kernels (`ZeroSmChannel` is the zero-SM control plane decoupled from the data path so multi-drive `CpuP2P` kernel-bypass Storage-to-VRAM P2P DMA can saturate multi-SSD bandwidth without consuming SMs). |
-| `emu_issuer.h` | Emulated P2P SSD issuer enforcing drive channel parallelism and issuing coalesced H2D DMA checksum stamps. |
-| `nvme_p2p_issuer.h` | Multi-drive `CpuP2P` kernel-bypass Storage-to-VRAM P2P DMA issuer (`MultiDriveCpuP2P`) and raw partition `lba_magic` seeder (`seed_nvme_pattern`) over `/dev/xmem` reserved queues. |
-| `posix_io_baseline.h` | Traditional Linux CPU storage I/O baseline (`O_DIRECT pread` -> host bounce buffer -> `cudaMemcpyHtoDAsync` -> sync). |
-| `bench_multireader.cu` | Multi-reader control-plane and real-SSD P2P throughput, tail-latency, consumer checksum, and co-scheduled FP16 GEMM (`--co_gemm 1`) benchmark comparing `zerosm` against `stream_submit`, `cpu_sync`, `persistent_2sm`, `copilot_split`, and `linux_cpu_io` across `--issuer emu|nvme`. |
-| `test_wfq.cpp` | Tests against the simulated drive: weighted shares (read / read, read / write, 4 KiB / 128 KiB), the byte-accounting ablation, lending and a returning tenant, a depth-cap sweep (throughput and a QD1 tenant's p99 beside a greedy one), model mismatch with and without online calibration, read-under-write interference, the static-partition ablation, input validation. |
+| `wfq.h` | Per-drive weighted fair queuing in device time, with an in-flight cap, an in-flight budget, optional online calibration, a FIFO baseline and ablation switches. |
+| `config.h` | Parser of the configuration file (settings and cost classes). |
+| `issuer.h` | The issuer interface (`submit`, `reap`), the issuer kinds, and `serve()`: tenant rings -> arbiter -> issuer -> completion rings. |
+| `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
+| `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
+| `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
+| `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
+| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file. |
+| `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
+| `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
+| `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
+| `zerosm_channel.h` | Multi-reader CUDA stream channel: copy-engine batch transfers with `WriteValue64` / `WaitValue64`, no SM kernels. |
+| `cuda_raii.h` | CUDA RAII guards and bounded stream-drain helpers. |
+| `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`. |
+| `bench_arbiter.cu` | One process: issuer, arbiter and tenants as threads. |
+| `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the issuer and arbiter; each tenant is a process. |
+| `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
+| `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
+| `test_extent.cpp` | Ring, extent-check and arbiter-issuer loop tests with a fake issuer. |
+| `test_zerosm_ring.cpp` | Multi-reader host concurrency and weighted-fairness tests of `Ring`, `Extents` and `serve()`. |
+
+## Build and run
 
 ```sh
-make check-host
-make arbiter
+make check-host                       # test_wfq, test_extent, test_zerosm_ring; no CUDA, no device
+make arbiter                          # test_zerosm_ring and bench_multireader
+make build/arbiter/bench_arbiter      # likewise arb_server, arb_tenant (generic build/%: %.cu rule; needs nvcc)
 CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_MODULE_LOADING=EAGER build/arbiter/bench_multireader \
   --mode readers --method zerosm --consumer kernel --readers 8 --batch 64 --depth 4
 ```
 
-Set `CUDA_DEVICE_MAX_CONNECTIONS=32` when running `K >= 4` concurrent reader streams so Hyper-Q hardware work queues do not alias across readers.
+Set `CUDA_DEVICE_MAX_CONNECTIONS=32` for 4 or more concurrent reader streams. `bench_arbiter` and `arb_server` run as
+root, on a drive bound to `xmem_nvme`; their arguments are in the header comments.
 
-## Setting `depth`: cap the drive's in-flight commands at its channel-saturation point
+`bench_multireader` flags (defaults in brackets):
 
-`depth` is the most commands the arbiter lets onto a drive at once. Set it to the smallest value that still gives the
-drive's full rate (the knee of throughput against in-flight commands, measured per drive model), not to the drive's queue
-limit. That one setting does two jobs:
-- It bounds a light tenant's wait. Commands beyond the drive's internal parallelism queue inside the drive in arrival
-  order, where the arbiter cannot reorder them; a light tenant's command waits behind all of them. In the test drive,
-  a cap of 32 (its channels) keeps 97% of peak and a QD1 tenant's p99 at 0.08 ms beside a greedy one, against 50 ms with
-  16384 in flight.
-- It makes calibration valid. The arbiter sees dispatch -> completion time; that equals the command's device time only
-  while nothing queues inside the drive, which the cap ensures.
-Condition: the knee must exist and be stable for the drive and the command mix (a drive whose rate keeps rising with
-depth up to its queue limit gives no such cap, and then calibration from completion times is biased by queueing).
+```
+--mode readers|mps_gemm [readers]      --method zerosm|stream_submit|cpu_sync|persistent_2sm|copilot_split|linux_cpu_io [zerosm]
+--issuer emu|nvme [emu]                --parts P1,P2,...  (else ARB_PART)
+--workload scale|qos [scale]           --consumer none|kernel [none]
+--readers 1..16 [4]  --batch 1..128 [4]  --depth 1..16 [4]  --req_bytes 4096..131072 [4096]
+--delay_us 0..10000 [0]  --dur_ms 50..60000 [2500]  --warm_ms 0..10000 [300]
+--dma_payload 0|1 [0]  --seed_ssd 0|1 [0]  --co_gemm 0|1 [0]  --n 128..16384 [4096]  --out FILE [stdout]
+```
 
-## Charging interference: to the victim or to the cause
+## Environment
 
-With `charge_to_cause 0` (the default; the ablation arm) calibration folds every observation into its class, so extra
-time a read spends behind writes is charged to the reader. With `charge_to_cause 1` a read's base cost is calibrated
-only from reads that complete while no write is in flight, and the extra time of reads that overlap a write is charged
-to the writers as a per-write interference cost (EWMA). Only the read-behind-write pair is modelled.
+| Variable | Meaning (default) |
+|---|---|
+| `ARB_PART` | Partition or namespace of the drive, not mounted; a comma-separated list for `bench_multireader`. |
+| `ARB_QUEUES` | Reserved queues the issuer uses (6). |
+| `ARB_QDEPTH` | Queue depth (63, at most `IDS`). |
+| `ARB_CORE` | CPU of the serving thread in `arb_server`, of the process in `arb_tenant` (unset: not pinned). |
+| `ARB_CORES` | Comma-separated CPUs for the arbiter, then the tenants (default: the last CPUs the process may use). |
+| `ARB_EXTENT_MB` | `arb_tenant`: VRAM extent size in MiB (64). |
+| `ARB_SOCK` | `arb_server`, `arb_tenant`: unix socket path (required). |
+| `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
 
-## Measured on one drive
+## Configuration
 
-Run on one Gen4 drive of the H100 box with the CPU-issued issuer: the knee (504 in flight), the count cap and the in-flight
-budget (B = 324 us of work in flight keeps 0.999 of fifo throughput with a light QD1 4 KiB tenant at ~9x its solo p99
-beside a greedy 128 KiB one; 2x solo was not reachable at full throughput), ablations at that B, and the cross-process
-server under MPS beside a GEMM tenant. Cost classes are work units fitted on that drive (1 / solo command rate).
-Known limits: a static partition of the budget gave a lower light p99 than the fair queue on the W1 mix; calibration from
-completion times did not hold on read / write mixes. Those runs took the tenants' bus addresses on trust and let a
-command that did not fit the budget be passed over by smaller ones (both changed since, see below).
+One `key value` per line, `#` starts a comment.
 
-## Reserved floor with lending (`reserve`, `reserve_inflight`)
-
-`reserve 1` gives each tenant a reserved slice B x w_t / sum(w) of in-flight cost that it may fill while it is not ahead
-in virtual time, lends unused slices of tenants with nothing queued, and keeps WFQ order within each allowance: close to
-mClock's reservation + share, in work units. A tenant ahead of its share waits its turn as without `reserve`; otherwise a
-greedy small-command tenant would hold its slice beside a greedy large-command one and, since its commands finish sooner,
-take more device time (sim, B0, 4 KiB vs 128 KiB greedy 1:1: 0.81 / 0.19 before, 0.50 / 0.50 now). The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
-tenant process goes through). On a drive that queues behind its channels the sim shows `reserve` matching the plain budget
-on a QD1 tenant's p99 (its slice is lent whenever its one command is in flight) and `reserve_inflight` matching the static
-partition. On that drive (91 W1 repetitions): `reserve` equals the plain budget (620 vs 623 us), `reserve_inflight`
-gives 422 us at 0.944 throughput, and the static partition lands on the budget's B = 162 point. Every arm measured lies on or
-above the plain budget's frontier (light p99 against throughput): on this drive no issue-point policy gets below it; policies
-only choose the operating point. B ~200-240 us is a better point than 324 (0.982 at 320 us, 0.997 at 384 us).
-
-## Budget: no passing over
-
-Under `inflight_budget_us` the next command in tag order waits for room; smaller commands of other tenants may not take
-the room it waits for (they would refill every freed bit and a large command's start tag would stop mattering). Sim, B0,
-greedy 4 KiB beside greedy 128 KiB, 1:1: device time 0.72 / 0.28 (32 channels) and 0.58 / 0.42 (8) when passing over was
-allowed, 0.50 / 0.50 now; every other test row is unchanged.
+| Key | Behaviour |
+|---|---|
+| `depth N` | Most commands in flight on the drive; set it at the drive's channel-saturation point, not its queue limit. |
+| `inflight_budget_us X` | Cap on the summed cost of commands in flight; a command that does not fit waits, and smaller commands do not pass it. 0: off. |
+| `reserve 0\|1` | With a budget, each tenant owns a slice of it proportional to its weight; unused slices are lent. |
+| `reserve_inflight 0\|1` | Variant of `reserve`: a tenant with commands in flight also keeps its slice. |
+| `calibrate 0\|1` | Scale each class's cost by an EWMA of observed over predicted time. |
+| `ewma_alpha X` | Weight of one completion in that average, in (0, 1]. |
+| `charge_to_cause 0\|1` | With `calibrate`: charge the extra time of a read behind writes to the writers, not the reader. |
+| `device_rate X` | Device time the drive serves per ns of wall time. |
+| `lending 0\|1` | 0: cap each tenant at its weight's share of every `window_ns`, even when others are idle. |
+| `window_ns X` | The window of that cap. |
+| `static_partition 0\|1` | Tenant t gets only its weight's share of the depth and of the budget. |
+| `bytes_only 0\|1` | Account bytes instead of device time. |
+| `fifo 0\|1` | Baseline: arrival order, no fairness. |
+| `class read\|write MAX_BYTES C0_NS NS_PER_BYTE` | Cost of a command of that op up to MAX_BYTES: `C0_NS + NS_PER_BYTE x bytes`; the first matching class wins. |
 
 ## Pins and addresses
 
-Requests name (extent, offset); the issuer builds every PRP from addresses the kernel gave it. In-process (bench) the
-issuer pins the extents itself; cross-process the tenant pins (stock `nvidia_p2p_get_pages_persistent` refuses imported
-VMM memory, so only the allocating process can pin) and the server adopts the pin (`XMEM_ADOPT`: the pins of the
-tenant's `/dev/xmem` file, mapped for this controller and exactly the extent's size, move to the issuer's file and their
-addresses come back from the kernel; a file with queues of its own is refused). A tenant can only aim the drive at memory
-it pinned itself. Limit: the server maps the exported memory and DMAs into the adopted pin; a tenant that pins one of its
-allocations and exports another hurts only itself (its data land in its own pinned memory).
+Requests name (extent, offset); the issuer builds every PRP from addresses the kernel gave it. In-process, the issuer
+pins the extents. Cross-process, the tenant pins (only the allocating process can pin imported VMM memory) and the
+server adopts the pin (`XMEM_ADOPT`), so a tenant can only aim the drive at memory it pinned itself.
 
-Not written yet: the `Resident` issuer (a persistent block in a green context of reserved SMs) and `Stream` (wraps
-`host.h`'s `nvme_wait` path).
+## Limits
+
+Not implemented: the `Resident` and `Stream` issuers (`issuer.h` declares the kinds).

@@ -23,9 +23,8 @@
   one size, and VRAM and host RAM are pinned once per SSD.
 - Bus addresses go through the DMA API, but only systems without an IOMMU have been tested.
 - A controller reset deletes the GPU's queues.
-- On an H100 host with three SSDs, threads waiting in `nvme_take` for completions not yet posted once hit the command
-  timeout when many waited at once (8 blocks of 63 threads per SSD); the stream-ordered path (`nvme_wait`, then take)
-  never did. Cause not found; not re-tested since every waiting thread takes completions.
+- Threads waiting in `nvme_take` for completions not yet posted can hit the command timeout when many wait at once;
+  use `nvme_wait`, then take.
 - With fewer L1 slots than warps using the cache, warps wait for slots.
 - A read sent ahead keeps its slot, and any warp that needs its page waits, until the sender's `finish()`; a sender
   that uses the cache before then (other than pages its cursor holds) can wait on itself forever. Its command id is

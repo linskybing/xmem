@@ -36,7 +36,7 @@ make check-model TLA2TOOLS=path/to/tla2tools.jar
 ```
 
 A plugin is compiled into the conformance kit with `make KIT_PLUGINS=its.h host`. `make check-host` also runs
-`tools/rules.sh` (layering, configuration and logging rules); `make check` adds the compile-fail cases (needs nvcc). On
+`tools/rules.sh` (layering, configuration and logging rules) and the arbiter host tests (`arbiter/test_wfq`, `test_extent`, `test_zerosm_ring`); `make check` adds the compile-fail cases (needs nvcc). On
 a CUDA host, `tools/regs.sh A B` compares the registers of every kernel in two trees and `tools/sass.py` their SASS.
 
 Memory and race checks before a merge: `compute-sanitizer --target-processes application-only --tool T` with T =
@@ -60,6 +60,7 @@ sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and rando
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
 build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies
+build/bench/ring LANES READS PAGES LAT_NS MBPS BATCH REPS   # the Level A ring against the path emulator used directly (page size: XMEM_PAGE)
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
 sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT
 ```

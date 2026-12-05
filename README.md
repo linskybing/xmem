@@ -22,18 +22,14 @@ See [design](docs/design.md) for the diagram and the kernel side.
 
 ## Getting Started
 
-Requirements: Linux 7.3 source, open-gpu-kernel-modules 595.112.07 source matching the installed driver, the CUDA
-toolkit, and an NVMe SSD with a partition no filesystem uses (or none: see `XMEM_EMU` and `XMEM_SOFT`).
-`NVSRC` and `LINUX_SRC` are the two source trees.
+Requirements and the full build: [build](docs/build.md). `NVSRC` and `LINUX_SRC` are the open-gpu-kernel-modules and
+Linux source trees.
 
 ```sh
 patch -d "$NVSRC" -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C "$NVSRC" modules -j
 make -C kernel NVSRC="$NVSRC" KSRC="$LINUX_SRC"   # kernel/nvme/*.ko and kernel/xmem.ko
 make                                               # tests and benchmarks into build/
 ```
-
-Load the modules, build the RDMA path, or boot with the reserved queues when the root filesystem is on the SSD:
-[build](docs/build.md).
 
 Quick start:
 
@@ -69,25 +65,12 @@ Arrays, pins, the cache's own calls and error handling are in [usage](docs/usage
 
 ## Configuration
 
-xmem reads environment variables; the main ones:
-
-- `XMEM_PART`: partition that holds the array, e.g. `nvme0n1p3`; overwritten, and refused if mounted. Several on
-  different SSDs, comma-separated, stripe the array.
-- `XMEM_EMU=1`: an SSD played by the GPU over host RAM, for trying xmem without a spare partition (with
-  `CUDA_MODULE_LOADING=EAGER`: its kernel never ends, so kernels must be loaded before it starts).
-- `XMEM_QUEUES`, `XMEM_PAGE`: GPU queues per SSD (default 8) and page bytes (default 4096).
-- `XMEM_PATHS`: path instances, `name:key=value,...;name:...`.
-
-All variables, with defaults: [configuration](docs/configuration.md).
+xmem reads environment variables (`XMEM_PART`, `XMEM_EMU`, `XMEM_PATHS`, ...): [configuration](docs/configuration.md).
 
 ## Tests
 
 ```sh
-export CUDA_MODULE_LOADING=EAGER  # the GPU programs refuse lazy loading
-make check-host          # path registry and conformance kit; no CUDA, no device
-build/tests/nvme_soft    # the GPU queue protocol against a CPU-played controller
-build/tests/cache_soft   # the three tiers against a CPU-played controller
-build/tests/store 65536  # xmem::store end to end, on the SSD the environment names
+make check-host    # no CUDA, no device
 ```
 
 Every test and benchmark: [tests](docs/tests.md).
@@ -96,10 +79,10 @@ Every test and benchmark: [tests](docs/tests.md).
 
 - `include/xmem/`: the header-only library
 - `kernel/`: the patches and the `xmem` module
-- `tools/`: `rdma_export.cpp`
+- `arbiter/`: node-level P2P issue point ([arbiter/README.md](arbiter/README.md))
+- `tools/`: `rdma_export.cpp` (exports host memory to path `rdma` readers), `rules.sh` (repository rules, run by `make check-host`), `regs.sh` and `sass.py` (register and SASS comparison of two trees)
 - `tests/`, `bench/`: correctness tests and benchmarks
 - `docs/`: design, build, usage, configuration, tests, errors and limits, [porting](docs/porting.md) to other GPUs;
   file-level layout in [layout](docs/layout.md)
 
-Tested on an RTX 4070 SUPER with a WD SN850, including NVMe writes from VRAM. Limits:
-[errors and limits](docs/errors-and-limits.md).
+Limits: [errors and limits](docs/errors-and-limits.md).
