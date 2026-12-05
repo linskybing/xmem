@@ -15,6 +15,10 @@ include/xmem/        the header-only library
   host.h             xmem::device: pins, GPU and stream queues, and doorbells for a partition
   store.h            xmem::store
   stream.h           xmem::stream<T>: multi-home allocations (VRAM, pinned host, SSD) and split readers (copy_reader, path_reader, ssd_reader)
+  array.cuh          xmem::array<T> and checked_array<T>: typed element access for kernels (an mdspan over the cache)
+  error.h            xmem::errc and the error category of std::error_code / std::system_error
+  main.h             xmem::guarded: runs a program's body and turns an escaping exception into a message and exit status 1
+  process.h          process checks (eager module loading, GPUDirect write-ordering warning) and freeing in destructors
   ring.cuh           xmem::ring_backend and ring_device: Level A cache backend over path plugins via Copy Engine DMA
   ring_pump.h        xmem::ring_pump: host draining thread for Level A rings (slot-pipelined, load-following)
   emu.cuh            an NVMe controller played by the GPU
@@ -24,6 +28,8 @@ include/xmem/        the header-only library
   path.h             the contract of a path plugin: moves pages of a source into slots, declares the shared resources it uses
   registry.h         XMEM_PATH, xmem::open_path, XMEM_PATHS parsing
   paths/             path plugins; emu.h plays a source in host memory, rdma.h reads another host's memory into GPU or host slots by RDMA
+  paths/rdma_core.h  the NIC-free part of path rdma: options, uses, connection message, TCP exchange, round loop
+  paths/rdma_verbs.h libibverbs set-up shared by path rdma and tools/rdma_export.cpp
   topology.h         PCIe routes and resource ids from a sysfs root
   split/model.h      the resource model: pairs, capacities, neighbours' load, make_plan over all pairs (an LP),
                      plan_policy; split/lp.h: the small simplex make_plan uses; split/cache_load.h:
@@ -31,7 +37,7 @@ include/xmem/        the header-only library
 tools/               rdma_export.cpp: exports a region of host memory to rdma readers; rules.sh: the layering,
                      configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module
-arbiter/             node-level P2P arbiter (`wfq.h`, `cuda_raii.h`, `zerosm_channel.h`, `emu_issuer.h`, `nvme_p2p_issuer.h`, `posix_io_baseline.h`, `test_zerosm_ring.cpp`, `bench_multireader.cu`)
+arbiter/             node-level P2P issue point: arbiter/README.md
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD
 ```

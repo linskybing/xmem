@@ -132,7 +132,7 @@ Kernel side:
 ## Split
 
 - A step's units go to readers in order (reader 0 the first units). `split::runner` drives a GPU stream and the
-  calling thread (lambdas, one event per sync point, as before); `split::reader_runner` any list of `split::reader`
+  calling thread (lambdas, one event per sync point); `split::reader_runner` any list of `split::reader`
   (start / finished / took). Every step reports its time and which of readers 0 and 1 finished first; a policy whose
   `timed()` is true also gets each reader's time at the step's second sync point (`step.done`), measured with events
   around the reader's work (GPU) or the host clock.

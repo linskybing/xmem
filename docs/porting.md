@@ -1,11 +1,10 @@
 # Porting to other GPUs
 
-NVIDIA is the target; another vendor's GPU (e.g. AMD MI210, CDNA2, gfx90a) is a port to come. The layout follows
+NVIDIA is the target; another vendor's GPU (HIP / ROCm) is not ported. The layout follows
 vLLM's: one CUDA source tree, the vendor-specific device spellings in one header (`include/xmem/cuda_compat.h`, CUDA
 only today, which also holds the one vendor check), the inline PTX in a file of its own (`include/xmem/ptx.cuh`), and
 HIP produced by hipify (hipify-perl or hipify-clang, see the
-[HIP porting guide](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_porting_guide.html)) once a card is
-there. No HIP code is kept until then.
+[HIP porting guide](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_porting_guide.html)) when a port is made. No HIP code is kept.
 
 References: [HIP C++ extensions](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_cpp_language_extensions.html)
 (cross-lane functions, `warpSize`, `wall_clock64`, fences),
@@ -18,7 +17,7 @@ and the HIP headers
 
 ## Device code
 
-| Where | What | HIP / ROCm counterpart | Blocks a port to MI210 |
+| Where | What | HIP / ROCm counterpart | Blocks a HIP port |
 |---|---|---|---|
 | `ptx.cuh` `lane_id`, `sm_id` | `%laneid`, `%smid` | `__lane_id()`, `__smid()` | no |
 | `ptx.cuh` `warp_slot` (queue choice in `nvme_backend.cuh` `queue_index`) | `%warpid` | none; hash the block and warp index instead | no |
@@ -36,7 +35,7 @@ and the HIP headers
 
 ## Host code and the kernel module
 
-| Where | What | HIP / ROCm counterpart | Blocks a port to MI210 |
+| Where | What | HIP / ROCm counterpart | Blocks a HIP port |
 |---|---|---|---|
 | `host.h` | VRAM by `cuMemCreate` (`gpuDirectRDMACapable`), exported as a POSIX fd; `cuMemsetD8` | `hipMemCreate`, `hipMemExportToShareableHandle` (`hipMemHandleTypePosixFileDescriptor`) | no |
 | `host.h` `nvme_wait` | `cuStreamWaitValue32` (AND / NOR on the phase bit) | `hipStreamWaitValue32` with a mask | no |

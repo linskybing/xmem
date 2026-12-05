@@ -12,7 +12,7 @@ PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/con
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the split policies, the path registry, the conformance kit,
 # topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring
+HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -28,6 +28,8 @@ check-host: host
 	build/tests/model
 	build/tests/ring_pump
 	build/arbiter/test_zerosm_ring
+	build/arbiter/test_extent
+	build/arbiter/test_wfq
 	XMEM_PATHS='emu:write=1;emu:pages=512,page=16384,slots=64,batch=32,lat_ns=50000,mbps=4000,write=1' build/tests/conformance
 
 # Only the default copy is fetched; a CCCL=DIR without the headers is an error, never touched.
