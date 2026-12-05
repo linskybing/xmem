@@ -26,7 +26,8 @@ include/xmem/        the header-only library
   paths/             path plugins; emu.h plays a source in host memory, rdma.h reads another host's memory into GPU or host slots by RDMA
   topology.h         PCIe routes and resource ids from a sysfs root
   split/model.h      the resource model: pairs, capacities, neighbours' load, make_plan over all pairs (an LP),
-                     plan_policy; split/lp.h: the small simplex make_plan uses
+                     plan_policy; split/lp.h: the small simplex make_plan uses; split/cache_load.h:
+                     samples xmem::counters() deltas into neighbour load (model::load) for plan_policy
 tools/               rdma_export.cpp: exports a region of host memory to rdma readers; rules.sh: the layering,
                      configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module

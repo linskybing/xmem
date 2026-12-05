@@ -8,6 +8,7 @@
 
 #include "check.h"
 #include "fake_sysfs.h"
+#include "xmem/split/cache_load.h"
 #include "xmem/split/model.h"
 #include "xmem/main.h"
 
@@ -397,6 +398,90 @@ static void wide_ratios_and_validation()
     CK(throws([&] { split::make_plan(b, 0, 10); }, "resource use"));
 }
 
+static void cache_load_to_planner()
+{
+    split::cache_resources res;
+    res.l2_uses = {{"dimm:0", 1.0}, {"pcie/down:0", 1.0}};
+    res.ssd_read_uses = {{"ssd:0", 1.0}, {"pcie/down:0", 1.0}};
+    res.ssd_write_uses = {{"ssd:0", 1.0}};
+
+    CK(throws([&] { split::cache_load_tracker bad(0, res); (void) bad; }, "page_bytes"));
+    CK(throws([&] { split::cache_load_tracker bad(4096, res, 0.0); (void) bad; }, "alpha"));
+    split::cache_resources bad_res;
+    bad_res.l2_uses = {{"", 1.0}};
+    CK(throws([&] { split::cache_load_tracker bad(4096, bad_res); (void) bad; }, "non-empty"));
+
+    split::cache_load_tracker tracker(4096, res, 0.5, 128);
+    const unsigned long long c0[4] = {10, 100, 10, 0};
+    tracker.sample(c0, 1.0);
+    CK(tracker.loads().at("dimm:0") == 0.0 && tracker.loads().at("ssd:0") == 0.0);
+
+    // Same timestamp (dt == 0) is ignored; next dt = 0.5 s converts deltas directly on first EWMA interval.
+    const unsigned long long c1[4] = {20, 1100, 110, 25};
+    tracker.sample(c1, 1.0);
+    CK(tracker.loads().at("dimm:0") == 0.0);
+    tracker.sample(c1, 1.5);
+    const double l2_bps = 1000.0 * 128.0 / 0.5;
+    const double r_bps = 100.0 * 4096.0 / 0.5;
+    const double w_bps = 25.0 * 4096.0 / 0.5;
+    CK(std::abs(tracker.loads().at("dimm:0") - l2_bps) < 1e-6);
+    CK(std::abs(tracker.loads().at("ssd:0") - (r_bps + w_bps)) < 1e-6);
+    CK(std::abs(tracker.loads().at("pcie/down:0") - (l2_bps + r_bps)) < 1e-6);
+
+    // EWMA smoothing over another 1.0 s interval (0 deltas -> halves load under alpha = 0.5).
+    tracker.sample(c1, 2.5);
+    CK(std::abs(tracker.loads().at("dimm:0") - 0.5 * l2_bps) < 1e-6);
+
+    // Counter drop resets baseline safely, and the next sample deltas from the reset counters.
+    const unsigned long long c_reset[4] = {0, 5, 1, 0};
+    tracker.sample(c_reset, 3.0);
+    CK(std::abs(tracker.loads().at("dimm:0") - 0.5 * l2_bps) < 1e-6);
+    const unsigned long long c_post[4] = {0, 205, 1, 0};  // +200 L2 hits over 1.0 s -> 25600 B/s
+    tracker.sample(c_post, 4.0);
+    const double post_l2_bps = 200.0 * 128.0 / 1.0;
+    CK(std::abs(tracker.loads().at("dimm:0") - (0.5 * (0.5 * l2_bps) + 0.5 * post_l2_bps)) < 1e-6);
+
+    // Negative dt recovers via re-baseline; true subnormal dt (1e-320 from 0.0) overflows l2_bps and guards load_.
+    const double saved_dimm = tracker.loads().at("dimm:0");
+    tracker.sample(c_post, 2.0);  // backward timestamp re-baselines safely
+    CK(tracker.loads().at("dimm:0") == saved_dimm);
+    tracker.sample(c_post, 3.0);
+    CK(std::abs(tracker.loads().at("dimm:0") - 0.5 * saved_dimm) < 1e-6);
+
+    split::cache_load_tracker sub(4096, res, 0.5, 128);
+    const unsigned long long z0[4] = {0, 0, 0, 0};
+    const unsigned long long c_huge[4] = {0, 1000000000ull, 1, 0};
+    sub.sample(z0, 0.0);
+    sub.sample(c_huge, 1e-320);  // dt = 1e-320 > 0.0 overflows l2_bps to +inf and re-baselines cleanly to c_huge
+    CK(sub.loads().at("dimm:0") == 0.0);
+    const unsigned long long c_after_huge[4] = {0, 1000001000ull, 1, 0};
+    sub.sample(c_after_huge, 1.0);
+    CK(std::abs(sub.loads().at("dimm:0") - 1000.0 * 128.0 / 1.0) < 1e-6);
+
+    // Integration with model and plan_policy: heavy L2+SSD load on x:0 shifts demand from reader a to reader b.
+    split::model m;
+    m.pairs = {reader("a", 0, {{"x:0", 1.0}}), reader("b", 0, {{"y:0", 1.0}})};
+    m.pairs[0].rate = 100e6, m.pairs[1].rate = 100e6;
+    m.capacity = {{"x:0", 100e6}, {"y:0", 100e6}};
+    split::plan_policy pol(m, 0, false);
+    CK(pol.choose(0, 1000) == (std::vector<long>{500, 500}));
+
+    split::cache_load_tracker sat(4096, {{{"x:0", 1.0}}, {{"x:0", 1.0}}, {}}, 1.0, 128);
+    const unsigned long long s0[4] = {0, 0, 0, 0};
+    const unsigned long long s1[4] = {0, 0, 20000, 0};  // 20000 * 4096 B / 1.0 s = ~81.92 MB/s out of 100 MB/s
+    sat.sample(s0, 0.0);
+    sat.sample(s1, 1.0);
+    sat.apply(m);
+    CK(std::abs(m.load.at("x:0") - 20000.0 * 4096.0) < 1e-3);
+    CK(split::make_plan(m, 0, 1000).units[0] < 300);
+    sat.apply(pol);
+    const std::vector<long> shifted = pol.choose(0, 1000);
+    CK(shifted[0] < 300 && shifted[1] > 700 && shifted[0] + shifted[1] == 1000);
+    sat.reset();
+    sat.apply(pol);
+    CK(pol.choose(0, 1000) == (std::vector<long>{500, 500}));
+}
+
 static int run()
 {
     single_dimm();
@@ -409,6 +494,7 @@ static int run()
     two_pairs_as_the_closed_form();
     entry_skips_resources();
     wide_ratios_and_validation();
+    cache_load_to_planner();
     std::puts("model ok");
     return 0;
 }

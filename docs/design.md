@@ -144,5 +144,6 @@ Kernel side:
   a dense simplex); among equally good splits the mean of each pair's extremes; whole grains inside the bounds the
   other pairs leave. A resource at or above capacity is planned with `MIN_LEFT` of it.
 - `plan_policy` plans each step and learns each pair's rate from `step.done`; `fastest_of` picks among candidate
-  policies by measured step time. A learned rate includes contention the resource rows charge again (plans err toward
-  the slower split).
+  policies by measured step time. `cache_load_tracker` (`split/cache_load.h`) converts host-sampled `xmem::counters()`
+  deltas into per-resource neighbour load (`model::load` via `plan_policy::set_load`). A learned rate includes
+  contention the resource rows charge again (plans err toward the slower split).
