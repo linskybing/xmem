@@ -116,6 +116,11 @@ Kernel side:
   `l1_dirty` until written: evicted unwritten, it is `ZERO` again, so reading never-written data moves nothing. The
   checks sit on the miss and eviction paths, so a policy opts in (`with_zero_pages`, the store's cache); without it the
   code is compiled out.
+- `allocate_stream<T>(groups, units, unit_elems, homes)` (`xmem/stream.h`) reserves contiguous group-major VRAM,
+  pinned mapped host RAM, and post-cache SSD extents before `open()`; `open()` allocates all stream homes and SSD
+  transfer page sets first, then sizes L2 and L1 from remaining free memory. On a real SSD, `XMEM_STREAM_QUEUES`
+  reserves host-polled stream queues on the shared `xmem::device` above its GPU queues. `copy_reader`, `path_reader`,
+  and `ssd_reader` expose streamed homes to `xmem::split::reader_runner`.
 
 ## Checked build
 

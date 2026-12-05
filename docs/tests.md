@@ -15,6 +15,7 @@ build/tests/array            # xmem::array / pin through xmem::store: typed arra
                              # checked (checked_array: misuse counted), zero pages, unaligned loads over several
                              # chunks, ordering, unwinding, two policies
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
+build/tests/stream           # xmem::stream<T>: home reservation, views, copy_reader, path_reader over emu_path, and ssd_reader with XMEM_PART + XMEM_STREAM_QUEUES
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
 build/tests/ring_pump        # the ring's pump with host threads as lanes over the path emulator (`make check-tsan`)
 build/tests/ring             # the ring when the plugin stops answering: TIMEOUT, then NOT_SENT, no hang

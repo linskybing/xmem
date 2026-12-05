@@ -6,6 +6,8 @@
 # XMEM_PART=nvme0n1p3   (default: unset)
 # GPU queues per SSD; at most reserved_queues, and 16 over all SSDs (default: 8, or 16 / SSDs if fewer).
 XMEM_QUEUES=8
+# Host-issued stream queues per SSD, placed above the GPU queues (default: 0).
+XMEM_STREAM_QUEUES=0
 # Page bytes, a power of two from 512 to 65536, not below the drive's block.
 # Numbers here and in XMEM_PATHS are decimal or 0x-prefixed; 010 is ten, and signs, blanks or trailing text are refused.
 XMEM_PAGE=4096

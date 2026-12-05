@@ -72,16 +72,17 @@ inline uint32_t page_shift_of(std::optional<uint64_t> bytes)
 }
 
 // What xmem::device takes, for callers that name their drives themselves: parts as XMEM_PART; nvme and qid as
-// XMEM_NVME / XMEM_QID (an empty or missing item: from sysfs); queues per drive as XMEM_QUEUES and page bytes as
-// XMEM_PAGE (unset: the defaults). The device checks every field.
+// XMEM_NVME / XMEM_QID (an empty or missing item: from sysfs); queues per drive as XMEM_QUEUES, host stream queues as
+// XMEM_STREAM_QUEUES (unset: 0), and page bytes as XMEM_PAGE (unset: the defaults). The device checks every field.
 struct drive_options {
     std::vector<std::string> parts, nvme, qid;
     std::optional<uint64_t> queues, page;
+    std::optional<uint64_t> stream_queues;
     static drive_options from_env();
 };
 
 struct options {
-    drive_options drives;  // XMEM_PART, XMEM_NVME, XMEM_QID, XMEM_QUEUES, XMEM_PAGE
+    drive_options drives;  // XMEM_PART, XMEM_NVME, XMEM_QID, XMEM_QUEUES, XMEM_PAGE, XMEM_STREAM_QUEUES
     bool emu = false;      // XMEM_EMU=1: an SSD played by the GPU over host RAM
     std::optional<uint64_t> l1_bytes, l2_bytes;  // XMEM_L1_BYTES, XMEM_L2_BYTES: the store's tiers (unset: from free memory)
     std::string paths;     // XMEM_PATHS: path instances, for entry points (registry.h)
@@ -94,14 +95,19 @@ struct options {
         };
         options o;
         o.drives = {items("XMEM_PART", env("XMEM_PART")), items("XMEM_NVME", env("XMEM_NVME")),
-                    items("XMEM_QID", env("XMEM_QID")), number("XMEM_QUEUES"), number("XMEM_PAGE")};
+                    items("XMEM_QID", env("XMEM_QID")), number("XMEM_QUEUES"), number("XMEM_PAGE"),
+                    number("XMEM_STREAM_QUEUES")};
         const std::optional<std::string> emu = env("XMEM_EMU");
         o.emu = emu && u64_in(*emu, "XMEM_EMU", 0, 1);
         o.l1_bytes = number("XMEM_L1_BYTES"), o.l2_bytes = number("XMEM_L2_BYTES");
         o.paths = env("XMEM_PATHS").value_or("");
         (void) page_shift_of(o.drives.page);  // these three only check (they throw on a bad value)
-        if (!o.drives.parts.empty())
-            (void) checked_queues(o.drives.queues, checked_parts(o.drives.parts).size());
+        if (!o.drives.parts.empty()) {
+            const uint32_t nq = checked_queues(o.drives.queues, checked_parts(o.drives.parts).size());
+            (void) checked_stream_queues(o.drives.stream_queues, nq);
+        } else if (o.drives.stream_queues) {
+            (void) checked_stream_queues(o.drives.stream_queues, 0);
+        }
         if (!o.drives.parts.empty() && o.emu)
             throw std::runtime_error("xmem: set XMEM_PART (a real SSD) or XMEM_EMU=1 (an emulated one), not both");
         return o;

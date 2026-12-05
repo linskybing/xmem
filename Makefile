@@ -8,7 +8,7 @@ CCCL_DEFAULT := build/_deps/cccl-$(CCCL_VERSION)
 CCCL ?= $(CCCL_DEFAULT)
 SHA256 ?= $(shell command -v sha256sum > /dev/null && echo sha256sum || echo shasum -a 256)
 CCCL_INC := -I$(CCCL)/libcudacxx/include -I$(CCCL)/cub -I$(CCCL)/thrust
-PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
+PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring tests/stream bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the split policies, the path registry, the conformance kit,
 # topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
@@ -53,6 +53,7 @@ check-gpu: all
 	CUDA_MODULE_LOADING=EAGER XMEM_EMU=1 build/tests/store 65536
 	CUDA_MODULE_LOADING=EAGER build/tests/array
 	CUDA_MODULE_LOADING=EAGER XMEM_EMU=1 build/tests/array
+	CUDA_MODULE_LOADING=EAGER build/tests/stream
 
 # The NVMe queue and Level A ring TLA+ models with TLC: TLA2TOOLS=path/to/tla2tools.jar.
 check-model:
