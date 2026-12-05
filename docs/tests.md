@@ -16,6 +16,8 @@ build/tests/array            # xmem::array / pin through xmem::store: typed arra
                              # chunks, ordering, unwinding, two policies
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
+build/tests/ring_pump        # the ring's pump with host threads as lanes over the path emulator (`make check-tsan`)
+build/tests/ring             # the ring when the plugin stops answering: TIMEOUT, then NOT_SENT, no hang
 build/tests/paths            # path registry, configuration parsing, emu faults and pacing
 build/tests/rdma_core        # path rdma without a NIC: options, uses, connection message, TCP exchange, round loop
 build/tests/topology         # routes on fake sysfs trees
