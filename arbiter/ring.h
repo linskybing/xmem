@@ -26,8 +26,13 @@ constexpr uint16_t REJECTED = 0xffff;
 
 template <class T, unsigned N> struct Ring {
     static_assert((N & (N - 1)) == 0 && std::is_trivially_copyable_v<T>, "power-of-two capacity, plain entries");
-    std::atomic<uint64_t> head{0}, tail{0};  // consumer advances head, producer advances tail
-    T slot[N] = {};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free &&
+                      sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) &&
+                      alignof(std::atomic<uint64_t>) >= sizeof(uint64_t),
+                  "Ring counters must be lock-free 64-bit atomics");
+    alignas(64) std::atomic<uint64_t> head{0};  // consumer advances head (cache-line isolated for CPU/GPU sharing)
+    alignas(64) std::atomic<uint64_t> tail{0};  // producer advances tail
+    alignas(64) T slot[N] = {};
 
     bool push(const T& x)
     {
