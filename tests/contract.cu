@@ -4,10 +4,12 @@
 // again, pages are read ahead, the cache is flushed: every word must read right and the device must hold what was
 // written (and the image backend must have seen every submitted move waited for). Then a read-only backend (reads
 // right; a written page NOT_SENT) and failing ones (a device status, or a move that never completes, on some reads): the
-// cache keeps the first failure and every other page reads right.
+// cache keeps the first failure and every other page reads right. A path plugin (the path emulator) behind the Level A
+// ring passes the same suite (no read-ahead).
 // Usage: contract   (page size: XMEM_PAGE)
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -18,6 +20,8 @@
 #include "xmem/cache.cuh"
 #include "xmem/main.h"
 #include "xmem/options.h"
+#include "xmem/paths/emu.h"
+#include "xmem/ring.cuh"
 
 enum { SUBMITS, WAITS, FLUSHES };
 enum class fault : uint8_t { none, status, timeout };  // what the image backend answers for a faulty page's read
@@ -145,11 +149,12 @@ constexpr uint64_t PAGES = 1024;
 template <class Cache, class Device>
 bool suite(const char* name, const Cache& c, unsigned long long* wrong, Device device)
 {
-    const uint64_t words = PAGES * xmem::page_bytes(c) / 8;
+    const uint64_t words = c.pages * xmem::page_bytes(c) / 8;
     wrong[0] = wrong[1] = wrong[2] = 0;
     read_write<<<64, 256>>>(c, words, false, wrong);
     read_write<<<64, 256>>>(c, words, true, wrong + 1);
-    ahead_reads<<<8, 128>>>(c, PAGES, wrong + 2);
+    if constexpr (xmem::can_read_ahead<typename Cache::backend>)
+        ahead_reads<<<8, 128>>>(c, c.pages, wrong + 2);
     xmem::flush(c, 0);
     CK(cudaDeviceSynchronize() == cudaSuccess);
     unsigned long long n[4];
@@ -204,11 +209,37 @@ struct image_device {
     }
 };
 
+constexpr uint32_t RING_ENTRIES = 64;
+constexpr uint64_t RING_PAGES = 512;  // each move a host round: fewer pages keep the sanitizers' runs short
+
+// The path's pages through its own rounds: written with word(i) (fill), else read back.
+static std::vector<uint64_t> through_path(xmem::emu_path& p, bool fill)
+{
+    const xmem::caps& c = p.capabilities();
+    const uint64_t per = c.page_bytes / 8;
+    std::vector<uint64_t> words(c.pages * per);
+    std::vector<xmem::move> m(c.batch);
+    for (uint64_t first = 0; first < c.pages; first += c.batch) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(c.batch, c.pages - first));
+        for (size_t k = 0; k < n; k++) {
+            m[k] = {first + k, static_cast<uint32_t>(k)};
+            uint64_t* slot = reinterpret_cast<uint64_t*>(p.slots() + k * c.page_bytes);
+            for (uint64_t w = 0; fill && w < per; w++)
+                slot[w] = word((first + k) * per + w);
+        }
+        fill ? p.write(m.data(), n) : p.read(m.data(), n);
+        CK(p.wait() == 0);
+        for (size_t k = 0; !fill && k < n; k++)
+            std::memcpy(&words[(first + k) * per], p.slots() + k * c.page_bytes, c.page_bytes);
+    }
+    return words;
+}
+
 // A read-only cache over the image as d holds it, or a cache over a failing image; the first error, wrong reads.
 template <class Cache> static unsigned checked_reads(const Cache& c, bool flipped, bool skip_faulty, unsigned long long* wrong)
 {
     *wrong = 0;
-    reads<<<64, 256>>>(c, PAGES * xmem::page_bytes(c) / 8, flipped, skip_faulty, wrong);
+    reads<<<64, 256>>>(c, c.pages * xmem::page_bytes(c) / 8, flipped, skip_faulty, wrong);
     xmem::flush(c, 0);
     CK(cudaDeviceSynchronize() == cudaSuccess);
     return xmem::error(c);
@@ -260,6 +291,35 @@ static int run()
             }) && ok;
         }
         CK(close(fd) == 0);
+    }
+    {
+        xmem::config cfg = {{"pages", std::to_string(RING_PAGES)}, {"page", std::to_string(page)}, {"slots", "64"}, {"batch", "32"}};
+        xmem::emu_path p(cfg);
+        through_path(p, true);
+        uint64_t rounds = 0, moves = 0;
+        {
+            xmem::ring_device<> d(p, &p, N1, N2, RING_ENTRIES);
+            ok = suite("ring backend (path emulator)", d.cache(), wrong, [&] {
+                const std::vector<uint64_t> h = d.pump().rounds_by_size();
+                for (size_t k = 0; k < h.size(); k++)
+                    rounds += h[k], moves += h[k] * k;
+                d.stop();
+                return through_path(p, false);
+            }) && ok;
+        }
+        printf("ring backend: %llu rounds, %.1f moves per round\n", (unsigned long long) rounds, rounds ? double(moves) / double(rounds) : 0.0);
+        {
+            xmem::ring_device<> ro(p, nullptr, N1, N2, RING_ENTRIES);
+            const unsigned e_read = checked_reads(ro.cache(), true, false, wrong);
+            const unsigned long long ro_wrong = *wrong;
+            write_first<<<1, 32>>>(ro.cache());
+            xmem::flush(ro.cache(), 0);
+            CK(cudaDeviceSynchronize() == cudaSuccess);
+            const unsigned e_write = xmem::error(ro.cache());
+            printf("read-only ring: wrong reads %llu, error 0x%x after reads and flush, 0x%x after write\n",
+                   ro_wrong, e_read, e_write);
+            ok = ok && !ro_wrong && !e_read && e_write == xmem::NOT_SENT;
+        }
     }
     for (fault f : {fault::status, fault::timeout}) {
         image_device d(f);

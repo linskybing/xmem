@@ -49,6 +49,21 @@ Kernel side:
 - A backend without `submit_write` and `flush` is read-only: the cache starts no write on it, and a dirty page that must reach the device is dropped as `NOT_SENT` (see `xmem::error`). Both must be plain static functions, not overloaded and not templates; a writing backend asserts `can_write<B>` after its definition.
 - `submit` and `wait` never wait on anything a waiter may hold; while they wait they complete moves for other lanes.
 
+## Ring (Level A)
+
+- `ring_backend` (`ring.cuh`) serves a cache from any path plugin: active lanes in a warp take consecutive tickets
+  (one VRAM atomic per warp, requiring `entries >= WARP`), wait for each entry in a ring of pinned host memory to
+  be free, write (op, page, slot) and publish it, then poll the entry's done word and free the entry. The pump
+  (`ring_pump.h`, one host thread) drains the published prefix of up to the path's batch as one round, copies pages
+  between the path's slots and the cache's via async Copy Engine transfers (zero SMs), and writes the done words;
+  when the path provides at least two batches of slots, the pump starts the next read round into the alternate slot
+  half before copying and waking lanes for the current round. Read-only paths (`w == nullptr`) drop writes as
+  `NOT_SENT` without crashing the pump.
+- Timeouts as on an NVMe queue: a lane that gives up marks the ring dead, and nothing more is sent (NOT_SENT); a lane
+  that gave up before publishing would stop the pump at its ticket. The cache reports TIMEOUT (errc::timeout).
+  Protocol model: `tests/tla/ring.tla` (no deadlock, entries exclusive, a done word kept until read, pages used only
+  after their round; with and without timeouts).
+
 ## NVMe queues
 
 - A slot's PRP1 is the first piece of its memory; PRP2 is 0 up to 4 KiB pages, the second 4 KiB piece for 8 KiB pages, otherwise a PRP list (128 B of host RAM per slot, pages up to 64 KiB). The slot table is read only on the GPU.

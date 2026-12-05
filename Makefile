@@ -8,11 +8,11 @@ CCCL_DEFAULT := build/_deps/cccl-$(CCCL_VERSION)
 CCCL ?= $(CCCL_DEFAULT)
 SHA256 ?= $(shell command -v sha256sum > /dev/null && echo sha256sum || echo shasum -a 256)
 CCCL_INC := -I$(CCCL)/libcudacxx/include -I$(CCCL)/cub -I$(CCCL)/thrust
-PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store
+PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the split policies, the path registry, the conformance kit,
 # topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model
+HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -26,6 +26,7 @@ check-host: host
 	build/tests/rdma_core
 	build/tests/topology
 	build/tests/model
+	build/tests/ring_pump
 	XMEM_PATHS='emu:write=1;emu:pages=512,page=16384,slots=64,batch=32,lat_ns=50000,mbps=4000,write=1' build/tests/conformance
 
 # Only the default copy is fetched; a CCCL=DIR without the headers is an error, never touched.
@@ -45,6 +46,7 @@ print-cccl:
 check-gpu: all
 	CUDA_MODULE_LOADING=EAGER build/tests/nvme_soft
 	CUDA_MODULE_LOADING=EAGER build/tests/contract
+	CUDA_MODULE_LOADING=EAGER build/tests/ring
 	CUDA_MODULE_LOADING=EAGER build/tests/cache_soft
 	CUDA_MODULE_LOADING=EAGER build/tests/cache_plain
 	CUDA_MODULE_LOADING=EAGER build/tests/store 65536
@@ -52,10 +54,15 @@ check-gpu: all
 	CUDA_MODULE_LOADING=EAGER build/tests/array
 	CUDA_MODULE_LOADING=EAGER XMEM_EMU=1 build/tests/array
 
-# The NVMe queue protocol's TLA+ model with TLC: TLA2TOOLS=path/to/tla2tools.jar.
+# The NVMe queue and Level A ring TLA+ models with TLC: TLA2TOOLS=path/to/tla2tools.jar.
 check-model:
 	@[ -n "$(TLA2TOOLS)" ] || { echo "set TLA2TOOLS to tla2tools.jar"; exit 2; }
 	cd tests/tla && for c in nvme_queue nvme_queue_timeout; do java -cp "$(TLA2TOOLS)" tlc2.TLC -workers auto -config $$c.cfg nvme_queue.tla || exit 1; done
+	cd tests/tla && for c in ring ring_pipelined ring_timeout; do java -cp "$(TLA2TOOLS)" tlc2.TLC -workers auto -config $$c.cfg ring.tla || exit 1; done
+
+check-tsan: clean
+	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread" check-host
+	$(MAKE) clean
 
 build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.cuh) | cccl
 	@mkdir -p $(@D)

@@ -14,6 +14,8 @@ include/xmem/        the header-only library
   drives.h           checks of the SSDs a configuration names, the queues on each, and number parsing
   host.h             xmem::device: pins, queues and doorbells for a partition
   store.h            xmem::store
+  ring.cuh           xmem::ring_backend and ring_device: Level A cache backend over path plugins via Copy Engine DMA
+  ring_pump.h        xmem::ring_pump: host draining thread for Level A rings (slot-pipelined, load-following)
   emu.cuh            an NVMe controller played by the GPU
   split.h            xmem::split: how a step's work over data several readers can process is divided among them
   split_run.cuh      xmem::split runners: runner (a GPU stream and the calling thread) and reader_runner (any
