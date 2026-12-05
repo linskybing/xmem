@@ -15,8 +15,8 @@ xmem is a header-only CUDA library with a small Linux kernel side:
 - GeForce support: patches to Linux `nvme` and open-gpu-kernel-modules pin VRAM and reserve I/O queues the kernel
   never uses.
 - Path plugins add other sources (an emulated source, RDMA) behind one contract, with a conformance kit.
-- `xmem::split` divides work over data that a GPU and CPU threads both read in place, tuning the division from measured
-  step times; `split/model.h` plans it from PCIe routes and resource capacities.
+- `xmem::split` divides a step's work among readers (GPU streams, CPU threads, paths), tuning the division from measured
+  times; `split/model.h` plans it over all readers from PCIe routes, resource capacities and the neighbours' load.
 
 See [design](docs/design.md) for the diagram and the kernel side.
 

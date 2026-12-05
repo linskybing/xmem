@@ -1,6 +1,6 @@
-// xmem::split: how `total` units of work over data that two readers can process in place (reader 0 takes the first
-// units, reader 1 the rest, e.g. a GPU over PCIe and CPU threads over pinned host RAM) are divided at each step, per
-// context `key` (any small integer whose steps behave alike). After a step the caller reports what it measured.
+// xmem::split: how `total` units of work over data that several readers can process (reader 0 takes the first units,
+// reader 1 the next, ..., e.g. a GPU over PCIe and CPU threads over pinned host RAM) are divided at each step, per
+// context `key` (any small integer whose steps behave alike). After a step the runner reports what it measured.
 #pragma once
 
 #include <algorithm>
@@ -16,20 +16,25 @@ struct step {
     std::vector<long> counts;   // units per reader
     double first_done = 0;      // share of the step's sync points at which reader 0 had finished before reader 1
     double seconds = 0;         // wall time of the whole step
+    std::vector<double> done;   // per reader: seconds from a sync point's start to its finish (the step's second sync
+                                // point, or its only one; NaN: not known)
 };
+
+constexpr double KEEP = 0.8;  // weight of the old value in the policies' moving averages
 
 class policy {
 public:
     virtual ~policy() = default;
     virtual std::vector<long> choose(int key, long total) = 0;
     virtual void observe(const step& s) = 0;
+    virtual bool timed() const { return false; }  // observe() reads step.done: the runner times readers at sync points
 };
 
 inline long grains(long units, long total, long grain) { return std::clamp(units, 0L, total) / grain * grain; }
 
 inline std::vector<long> two(long first, long total) { return {first, total - first}; }
 
-// Reader 0 gets `first` units at every step (negative: all of them).
+// Two readers. Reader 0 gets `first` units at every step (negative: all of them).
 class fixed : public policy {
 public:
     explicit fixed(long first, long grain = 1) : first_(first), grain_(grain) {}
@@ -43,8 +48,9 @@ private:
     long first_, grain_;
 };
 
-// Per key (shared: one for every key), units move toward the reader that finished later, the move halving whenever its
-// direction flips, so both finish together; a new key starts on the line through the two nearest tuned keys.
+// Two readers. Per key (shared: one for every key), units move toward the reader that finished later, the move
+// halving whenever its direction flips, so both finish together; a new key starts on the line through the two nearest
+// tuned keys.
 class finish_order : public policy {
 public:
     explicit finish_order(long start, bool shared = false, long grain = 1) : start_(start), shared_(shared), grain_(grain) {}
@@ -96,7 +102,6 @@ private:
 class fastest_of : public policy {
 public:
     static constexpr long FIRST = 16, EVERY = 64, LATEST = 256;
-    static constexpr double KEEP = 0.8;  // weight of the old time in a candidate's moving average
 
     explicit fastest_of(std::vector<std::shared_ptr<policy>> candidates) : candidates_(std::move(candidates)) {}
 
@@ -106,10 +111,10 @@ public:
         if (fresh)
             for (int i = 1; i < int(candidates_.size()); i++) s.due[i] = FIRST + i - 1;
         s.seen++;
-        int best = argmin(costs(key));
-        last_ = best, probe_ = false;
+        const int chosen = argmin(costs(key));
+        last_ = chosen, probe_ = false;
         for (auto [i, at] : s.due)
-            if (at <= s.seen && i != best) { last_ = i, probe_ = true; break; }
+            if (at <= s.seen && i != chosen) { last_ = i, probe_ = true; break; }
         return candidates_[last_]->choose(key, total);
     }
 
@@ -118,10 +123,10 @@ public:
         int i = last_;
         bool fresh = probe_ || !s.cost.count(i);
         s.cost[i] = fresh ? st.seconds : KEEP * s.cost[i] + (1 - KEEP) * st.seconds;
-        int best = argmin(costs(st.key));
-        if (probe_) s.gap[i] = best != i ? std::min(LATEST, (s.gap.count(i) ? s.gap[i] : EVERY / 2) * 2) : EVERY;
+        const int chosen = argmin(costs(st.key));
+        if (probe_) s.gap[i] = chosen != i ? std::min(LATEST, (s.gap.count(i) ? s.gap[i] : EVERY / 2) * 2) : EVERY;
         for (int j = 0; j < int(candidates_.size()); j++)
-            if (j != best && (j == i || !s.due.count(j))) s.due[j] = s.seen + (s.gap.count(j) ? s.gap[j] : EVERY);
+            if (j != chosen && (j == i || !s.due.count(j))) s.due[j] = s.seen + (s.gap.count(j) ? s.gap[j] : EVERY);
         candidates_[i]->observe(st);
     }
 
@@ -150,6 +155,13 @@ public:
     }
 
     const policy& candidate(int i) const { return *candidates_[i]; }
+    bool timed() const override
+    {
+        for (const auto& c : candidates_)
+            if (c->timed())
+                return true;
+        return false;
+    }
 
 private:
     struct key_state {

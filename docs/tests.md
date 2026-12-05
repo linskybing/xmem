@@ -19,10 +19,10 @@ build/tests/split            # xmem::split policies on synthetic steps (no GPU w
 build/tests/paths            # path registry, configuration parsing, emu faults and pacing
 build/tests/rdma_core        # path rdma without a NIC: options, uses, connection message, TCP exchange, round loop
 build/tests/topology         # routes on fake sysfs trees
-build/tests/model            # the resource model on synthetic hosts
+build/tests/model            # the resource model on synthetic hosts; N readers against a grid; plan_policy
 build/tests/conformance      # the path contract on every XMEM_PATHS entry, and each path's throughput
 build/tests/split_run        # xmem::split::runner: a GPU kernel and a CPU loop sum one pinned host array exactly,
-                             # and the division converges
+                             # and the division converges; then two GPU streams and a CPU loop under plan_policy
 ```
 
 The NVMe queue protocol (`nvme.cuh`) as a TLA+ model, checked with TLC (tla2tools.jar, Java 11 or newer): no deadlock,

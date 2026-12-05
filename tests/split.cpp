@@ -8,7 +8,7 @@
 using namespace xmem::split;
 
 static step one(int key, std::vector<long> counts, double first_done, double seconds) {
-    return {key, counts, first_done, seconds};
+    return {key, counts, first_done, seconds, {}};
 }
 
 static int run() {
