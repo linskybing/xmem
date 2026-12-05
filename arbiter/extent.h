@@ -3,6 +3,7 @@
 // design-arbiter.md, buffer hand-over); `bus` holds its bus address per 64 KiB GPU page. The arbiter builds every PRP
 // from (extent, offset), so a tenant never passes a bus address.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -11,7 +12,22 @@
 
 namespace xmem::arbiter {
 
-constexpr uint64_t GPU_PAGE = 64 << 10, NVME_PAGE = 4096;
+constexpr uint64_t GPU_PAGE = 64 << 10, NVME_PAGE = 4096, STRIPE_4K = 64;
+
+struct StripeAddr { size_t drive; uint64_t lba; };
+
+inline constexpr StripeAddr stripe_global_to_local(uint64_t global_lba, uint64_t stripe_lbas, size_t num_drives)
+{
+    if (num_drives <= 1) return {0, global_lba};
+    const uint64_t stripe = global_lba / stripe_lbas;
+    return {static_cast<size_t>(stripe % num_drives), (stripe / num_drives) * stripe_lbas + (global_lba % stripe_lbas)};
+}
+
+inline constexpr uint64_t stripe_local_to_global_4k(uint64_t local_4k, size_t drive_idx, size_t num_drives)
+{
+    if (num_drives <= 1) return local_4k;
+    return ((local_4k / STRIPE_4K) * num_drives + drive_idx) * STRIPE_4K + (local_4k % STRIPE_4K);
+}
 
 struct Extent {
     uint32_t tenant = 0;

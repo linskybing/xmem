@@ -182,11 +182,37 @@ static void check_wfq_fairness()
     CK(got[0] > 2 * got[1] && got[0] < 4 * got[1]);
 }
 
+static void check_striping_bijection()
+{
+    for (size_t nd : {size_t{1}, size_t{2}, size_t{5}}) {
+        for (uint32_t lba_bytes : {512U, 4096U}) {
+            const uint32_t sec_per_4k = NVME_PAGE / lba_bytes;
+            const uint64_t stripe_lbas = STRIPE_4K * sec_per_4k;
+            for (uint32_t req_bytes : {4096U, 131072U}) {
+                const uint32_t req_secs = req_bytes / lba_bytes;
+                const uint32_t req_4ks = req_bytes / NVME_PAGE;
+                for (uint64_t tag = 0; tag < 256; ++tag) {
+                    const uint64_t g_lba = tag * req_secs;
+                    CK((g_lba % stripe_lbas) + req_secs <= stripe_lbas);
+                    const StripeAddr sa = stripe_global_to_local(g_lba, stripe_lbas, nd);
+                    CK(sa.drive < nd);
+                    for (uint32_t blk = 0; blk < req_4ks; ++blk) {
+                        const uint64_t local_4k = (sa.lba / sec_per_4k) + blk;
+                        const uint64_t g_4k = (g_lba / sec_per_4k) + blk;
+                        CK(stripe_local_to_global_4k(local_4k, sa.drive, nd) == g_4k);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency();
     check_wfq_fairness();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness)\n");
+    check_striping_bijection();
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection)\n");
     return 0;
 }
 
