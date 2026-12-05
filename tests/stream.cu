@@ -11,6 +11,7 @@
 #include "check.h"
 #include "xmem/main.h"
 #include "xmem/paths/emu.h"
+#include "xmem/split/cache_load.h"
 #include "xmem/split/model.h"
 #include "xmem/store.h"
 #include "xmem/stream.h"
@@ -51,6 +52,15 @@ __global__ void verify_units_k(const uint32_t* ptr, uint64_t g, uint64_t u_lo, u
         if (ptr[i] != stream_word(g, u, e))
             atomicAdd(wrong, 1ull);
     }
+}
+
+__global__ void read_cached_k(xmem::array<const uint32_t> a, unsigned long long* out)
+{
+    unsigned long long s = 0;
+    for (uint64_t i = blockIdx.x * static_cast<uint64_t>(blockDim.x) + threadIdx.x; i < a.size();
+         i += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+        s += a[i];
+    atomicAdd(out, s);
 }
 
 template <class F> static bool throws_any(F&& f)
@@ -258,6 +268,23 @@ static int run()
         rr.begin(0, static_cast<long>(H));
         for (int k = 0; k < 3; k++)
             CK(std::isfinite(plan_p->current().pairs[k].rate) && plan_p->current().pairs[k].rate > 0);
+        // Verify cache_load_tracker feeding real non-zero xmem::counters() deltas into plan_policy.
+        const size_t page_b = size_t{1} << xmem::page_shift_of(test_opts.drives.page);
+        xmem::split::cache_load_tracker tracker(page_b, {{{"dimm:0", 1.0}}, {{"ssd:0", 1.0}}, {{"ssd:0", 1.0}}}, 0.5);
+        std::vector<uint32_t> chost(4096, 42u);
+        xmem::copy(chost, cbuf, st.stream());
+        unsigned long long c_before[4]{}, c_after[4]{};
+        st.counters(c_before);
+        tracker.sample_store(st, 1.0);
+        sums[0] = 0;
+        read_cached_k<<<1, 128, 0, st.stream().get()>>>(cbuf.view(), &sums[0]);
+        st.stream().sync();
+        st.counters(c_after);
+        CK(sums[0] == 4096ull * 42ull && c_after[1] > c_before[1]);
+        tracker.sample_store(st, 2.0);
+        tracker.apply(*plan_p);
+        CK(plan_p->current().load.count("dimm:0") && plan_p->current().load.at("dimm:0") > 0.0);
+
         // Verify VRAM home values directly via GPU kernel.
         verify_units_k<<<1, 128, 0, st.stream().get()>>>(s2.vram(target_g).data(), target_g, 0, V, E, wrong);
         st.stream().sync();
