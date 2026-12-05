@@ -2,11 +2,14 @@
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -242,5 +245,35 @@ struct MappedAtomicU64 {
     std::atomic<uint64_t>* host() const { return h_ptr; }
     CUdeviceptr dev() const { return d_ptr; }
 };
+
+struct FdGuard {
+    int fd = -1;
+    FdGuard() = default;
+    explicit FdGuard(int f) : fd(f) {}
+    ~FdGuard() { reset(-1); }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+    FdGuard(FdGuard&& o) noexcept : fd(std::exchange(o.fd, -1)) {}
+    FdGuard& operator=(FdGuard&& o) noexcept
+    {
+        if (this != &o) reset(std::exchange(o.fd, -1));
+        return *this;
+    }
+    void reset(int next = -1) noexcept
+    {
+        if (fd >= 0 && fd != next && close(fd) != 0)
+            std::fprintf(stderr, "xmem::arbiter: close(%d) failed: %s\n", fd, std::strerror(errno));
+        fd = next;
+    }
+    int get() const { return fd; }
+};
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr uint64_t lba_magic(uint64_t blk_idx)
+{
+    return 0xd6e8feb86659fd93ULL ^ (blk_idx * 0x9e3779b97f4a7c15ULL) ^ ((blk_idx >> 16) * 0xbf58476d1ce4e5b9ULL);
+}
 
 }  // namespace xmem::arbiter
