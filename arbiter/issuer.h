@@ -28,7 +28,7 @@ struct Issuer {
 enum class Kind { CpuP2P, Resident, Stream };
 
 // idle_cores: cores no tenant uses now; rate: commands/s the node needs. shortcut: 3 M/s per core is the H100 box's
-// measured CPU issuer rate (EXP-H2: 41 GB/s at 16 KiB on one thread per drive), recalibrate per platform.
+// measured CPU issuer rate (41 GB/s at 16 KiB on one thread per drive), recalibrate per platform.
 inline Kind choose(double idle_cores, double rate)
 {
     return idle_cores * 3e6 >= rate ? Kind::CpuP2P : Kind::Resident;

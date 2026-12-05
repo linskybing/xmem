@@ -35,7 +35,7 @@ struct Cmd {
 struct Class { uint8_t op; uint32_t max_bytes; double c0_ns, ns_per_byte; };
 
 struct Config {
-    unsigned depth = 378;          // commands in flight on the drive (the matched depth of EXP-H2)
+    unsigned depth = 378;          // commands in flight on the drive (the depth matched on a Gen4 drive)
     double inflight_budget_ns = 0; // > 0: the sum of the per-class cost of commands in flight stays <= this (a command
                                    //   whose cost does not fit waits; one always goes when nothing is in flight)
     std::vector<Class> classes;    // at least one per op the tenants use; see config.h for the file format

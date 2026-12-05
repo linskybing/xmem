@@ -1,6 +1,6 @@
 // Tenants' registered VRAM extents and drive extents, and the checks every request passes before it becomes a command.
-// A VRAM extent is memory the arbiter imported from the tenant and pinned through xmem.ko (design: EXP-H2
-// design-arbiter.md, buffer hand-over); `bus` holds its bus address per 64 KiB GPU page. The arbiter builds every PRP
+// A VRAM extent is memory the arbiter imported from the tenant and pinned through xmem.ko;
+// `bus` holds its bus address per 64 KiB GPU page. The arbiter builds every PRP
 // from (extent, offset), so a tenant never passes a bus address.
 #pragma once
 #include <cstddef>

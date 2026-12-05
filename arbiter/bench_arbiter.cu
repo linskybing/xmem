@@ -33,7 +33,7 @@ using cli::now_ns;
 
 struct Spec { bool qd, idle; uint8_t op; uint32_t bytes; double w; unsigned n; uint64_t lo, hi; };
 
-// Records dispatch -> completion per (op, bytes) while measuring: the calibration-validity check (prereg-k2.md change b).
+// Records dispatch -> completion per (op, bytes) while measuring: the calibration-validity check.
 struct Recording : Issuer {
     Issuer& in; std::atomic<bool>& on;
     std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;

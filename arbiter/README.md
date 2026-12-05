@@ -8,7 +8,6 @@ touches the data. The xmem library (`include/xmem`) stays tenant-agnostic; this 
 |---|---|
 | `wfq.h` | Per-drive weighted fair queuing in device time (start-time fair queuing; cost = c0 + slope x bytes per class, a class being an op and a size bucket), a cap on commands in flight on the drive (`depth`), optional online calibration (EWMA of observed / predicted time per class, valid while the cap keeps the drive from queueing behind its channels), an in-flight budget in device time (`inflight_budget_us`), a FIFO baseline, and three switches for ablation: byte accounting, no lending (window cap), static partition (of the count slots and of the budget). |
 | `config.h` | The configuration file format and parser (settings and cost classes; parameters are inputs, not code). |
-| `placeholder.conf` | A configuration with placeholder values, not fitted on any drive. |
 | `issuer.h` | The issuer interface (`submit` / `reap`), the slack rule that picks one, the loop step between arbiter and issuer, and `serve()`, the loop from tenant rings through the arbiter to the issuer and back (at most N requests read and N queued per tenant per poll; a full completion ring loses the completion, counted, and never stalls the loop). |
 | `cli.h` | What the programs share: checked numbers from the environment and arguments, CPU pinning (default: the last CPUs the process may use). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them, service time from its own cost classes; greedy, closed-loop QD-n and on / off tenants). |
@@ -57,7 +56,7 @@ time a read spends behind writes is charged to the reader. With `charge_to_cause
 only from reads that complete while no write is in flight, and the extra time of reads that overlap a write is charged
 to the writers as a per-write interference cost (EWMA). Only the read-behind-write pair is modelled.
 
-## On the box (EXP-H2 K2, xmem-3tier prereg-k2.md; numbers there)
+## Measured on one drive
 
 Run on one Gen4 drive of the H100 box with the CPU-issued issuer: the knee (504 in flight), the count cap and the in-flight
 budget (B = 324 us of work in flight keeps 0.999 of fifo throughput with a light QD1 4 KiB tenant at ~9x its solo p99
@@ -76,7 +75,7 @@ greedy small-command tenant would hold its slice beside a greedy large-command o
 take more device time (sim, B0, 4 KiB vs 128 KiB greedy 1:1: 0.81 / 0.19 before, 0.50 / 0.50 now). The scheduler is not the GPU-specific part; the issue point is (one CPU-issued P2P path per drive that every
 tenant process goes through). On a drive that queues behind its channels the sim shows `reserve` matching the plain budget
 on a QD1 tenant's p99 (its slice is lent whenever its one command is in flight) and `reserve_inflight` matching the static
-partition. On the box (EXP-H2 change d, 91 W1 reps): `reserve` equals the plain budget (620 vs 623 us), `reserve_inflight`
+partition. On that drive (91 W1 repetitions): `reserve` equals the plain budget (620 vs 623 us), `reserve_inflight`
 gives 422 us at 0.944 throughput, and the static partition lands on the budget's B = 162 point. Every arm measured lies on or
 above the plain budget's frontier (light p99 against throughput): on this drive no issue-point policy gets below it; policies
 only choose the operating point. B ~200-240 us is a better point than 324 (0.982 at 320 us, 0.997 at 384 us).
