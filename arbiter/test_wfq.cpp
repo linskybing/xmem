@@ -114,7 +114,7 @@ static int run()
         }
         printf("  smallest cap with >= 95%% of peak: %u (light p99 %.3f ms) vs uncapped 16384 (light p99 %.3f ms): %.0fx lower\n",
                pick->depth, pick->p99 / 1e6, rows.back().p99 / 1e6, rows.back().p99 / pick->p99);
-        printf("  note: this simulated drive saturates at its 32 channels by construction; the real curve needs the box\n");
+        printf("  note: this simulated drive saturates at its 32 channels by construction; the real curve needs a real drive\n");
         check(pick->p99 * 10 < rows.back().p99, "capping device in-flight cuts the light tail > 10x at >= 95% of peak");
         check(bound_ok, "light p99 within the FIFO-depth bound at every cap >= 32");
     }
@@ -206,7 +206,7 @@ static int run()
         }
     }
 
-    puts("F. in-flight budget in device time (classes = work per command: 4K 0.3215 us, 128K 9.165 us, as fitted on the box)");
+    puts("F. in-flight budget in device time (classes = work per command: 4K 0.3215 us, 128K 9.165 us, as fitted on one real drive)");
     {
         std::istringstream in("depth 2016\nclass read 4096 321.5 0\nclass read 131072 9165 0\n");
         Config w = parse_config(in);
@@ -266,7 +266,7 @@ static int run()
         check(gb(rr) >= 0.95 * gb(rb), "W1: reserve keeps >= 0.95 of (b)'s greedy throughput");
         printf("  observation, the candidate's prediction: reserve's light p99 is %.2fx static's, %.2fx (b)'s\n",
                p99(rr.latency_ns[0]) / p99(rt.latency_ns[0]), p99(rr.latency_ns[0]) / p99(rb.latency_ns[0]));
-        // the drive queues behind its channels only when more is in flight than it has channels (the box drive does at
+        // the drive queues behind its channels only when more is in flight than it has channels (the measured drive does at
         // B = 324 us: ~35 x 128 KiB in flight); with 8 channels the sim does too
         for (unsigned ch : {8u, 4u}) {
             const Opts q8{ch, 2.05e8, 5e7};
