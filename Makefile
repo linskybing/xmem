@@ -12,7 +12,7 @@ PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/con
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the split policies, the path registry, the conformance kit,
 # topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump
+HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -27,6 +27,7 @@ check-host: host
 	build/tests/topology
 	build/tests/model
 	build/tests/ring_pump
+	build/arbiter/test_zerosm_ring
 	XMEM_PATHS='emu:write=1;emu:pages=512,page=16384,slots=64,batch=32,lat_ns=50000,mbps=4000,write=1' build/tests/conformance
 
 # Only the default copy is fetched; a CCCL=DIR without the headers is an error, never touched.
@@ -75,6 +76,16 @@ build/tests/%: tests/%.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -Iinclude $< -o $@
 
+build/arbiter/%: arbiter/%.cpp $(wildcard arbiter/*.h include/xmem/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -Iinclude -Iarbiter $< -o $@
+
+arbiter: build/arbiter/test_zerosm_ring build/arbiter/bench_multireader
+
+build/arbiter/bench_multireader: arbiter/bench_multireader.cu $(wildcard arbiter/*.h include/xmem/*.h) | cccl
+	@mkdir -p $(@D)
+	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude -Iarbiter $< -lcuda -lcublas -o $@
+
 build/tests/conformance: tests/conformance.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/*.h) $(KIT_PLUGINS)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -Iinclude $(addprefix -include ,$(KIT_PLUGINS)) $< -o $@
@@ -101,4 +112,4 @@ build/tests/conformance-rdma: tests/conformance.cpp $(wildcard include/xmem/*.h 
 	@mkdir -p $(@D)
 	$(NVCC) -O2 -std=c++17 $(CCCL_INC) -x cu -DXMEM_KIT_CUDA=1 -Xcompiler -pthread -Iinclude -include xmem/paths/rdma.h $< --library ibverbs -lcuda -o $@
 
-.PHONY: all host check check-host check-compile check-gpu check-model cccl print-cccl rdma clean
+.PHONY: all host arbiter check check-host check-compile check-gpu check-model cccl print-cccl rdma clean
