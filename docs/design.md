@@ -108,3 +108,21 @@ Kernel side:
   (`barrier(mask, site)`) trap, so a core dump shows the warp. (A ballot may name lanes of another group running the
   same call under independent thread scheduling; the core masks those, so they are not checked.) `cache_plain` runs
   the cache tests this way; without the wrapper the checks are compiled out.
+
+## Split
+
+- A step's units go to readers in order (reader 0 the first units). `split::runner` drives a GPU stream and the
+  calling thread (lambdas, one event per sync point, as before); `split::reader_runner` any list of `split::reader`
+  (start / finished / took). Every step reports its time and which of readers 0 and 1 finished first; a policy whose
+  `timed()` is true also gets each reader's time at the step's second sync point (`step.done`), measured with events
+  around the reader's work (GPU) or the host clock.
+- `split/model.h`: each (reader, GPU) pair has the resources a unit uses (`link_uses`, `cpu_uses`, a path's
+  `caps::uses` x bytes per unit) and an alone rate; resources have capacities (`resources:dimm:0=34.3e9,...` and
+  `resources:id=<reader>,rate=...` in XMEM_PATHS; a switch's inner hop `pcie/down:<port>` is a resource too) and the
+  neighbours' load (`model::load`, e.g. the cache's traffic). `make_plan` minimises T with x_i / rate_i <= T and
+  sum_i use_ir x_i <= (capacity_r - load_r) T, x_i in [lo_i, hi_i], sum x_i = demand: a linear program (`split/lp.h`,
+  a dense simplex); among equally good splits the mean of each pair's extremes; whole grains inside the bounds the
+  other pairs leave. A resource at or above capacity is planned with `MIN_LEFT` of it.
+- `plan_policy` plans each step and learns each pair's rate from `step.done`; `fastest_of` picks among candidate
+  policies by measured step time. A learned rate includes contention the resource rows charge again (plans err toward
+  the slower split).
