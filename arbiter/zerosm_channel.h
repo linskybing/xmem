@@ -45,8 +45,11 @@ public:
         d_cpl_tail_ = base + offsetof(TRings, cpl) + offsetof(CplRing, tail);
         d_cpl_head_ = base + offsetof(TRings, cpl) + offsetof(CplRing, head);
 
-        sub_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
-        wait_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
+        int least_prio = 0;
+        int greatest_prio = 0;
+        check_cu(cuCtxGetStreamPriorityRange(&least_prio, &greatest_prio), "cuCtxGetStreamPriorityRange");
+        sub_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING, greatest_prio);
+        wait_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING, greatest_prio);
         h_stage_ = PinnedHostGuard<Req>(batch_);
         d_req_stage_ = CuDevicePtrGuard(static_cast<size_t>(depth_) * batch_ * sizeof(Req));
         done_seq_ = MappedAtomicU64(0);
@@ -54,7 +57,7 @@ public:
         slot_target_.assign(depth_, 0);
         slot_inflight_.assign(depth_, false);
         if (!io_only_) {
-            comp_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
+            comp_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING, greatest_prio);
             io_done_.reserve(depth_);
             for (uint32_t i = 0; i < depth_; ++i) io_done_.emplace_back(CU_EVENT_DISABLE_TIMING);
         }

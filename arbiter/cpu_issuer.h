@@ -28,9 +28,13 @@ public:
     // (Linux's I/O queue count + 1); nq queues of `depth` (<= IDS) commands each; nsid of the namespace.
     CpuP2P(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth, uint32_t nsid,
            uint32_t lba_bytes, const Extents& ex)
-        : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
+        : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes),
+          lba_pow2_(lba_bytes != 0U && (lba_bytes & (lba_bytes - 1U)) == 0U),
+          lba_shift_(lba_pow2_ ? ctz_pow2(lba_bytes) : 0U),
+          depth_(depth), dma_(dma)
     {
         try {
+            if (!lba_bytes_) throw std::invalid_argument("cpu issuer: lba_bytes must be non-zero");
             setup(bdf, dma, qid0, nq, depth);
         } catch (...) {  // the destructor does not run for a constructor that throws
             release();
@@ -64,8 +68,10 @@ public:
     bool submit(const Cmd& c, double now_ns) override
     {
         Q* q = nullptr;
-        for (unsigned i = 0; i < q_.size() && !q; i++) {  // round robin over queues with a free id
-            Q& t = q_[next_++ % q_.size()];
+        const unsigned nq = static_cast<unsigned>(q_.size());
+        for (unsigned i = 0; i < nq && !q; i++) {  // round robin over queues with a free id
+            Q& t = q_[next_];
+            if (++next_ == nq) next_ = 0;
             if (!t.free.empty()) q = &t;
         }
         if (!q)
@@ -91,17 +97,36 @@ public:
         e[6] = uint32_t(piece[0]), e[7] = uint32_t(piece[0] >> 32);
         e[8] = uint32_t(prp2), e[9] = uint32_t(prp2 >> 32);
         e[10] = uint32_t(c.lba), e[11] = uint32_t(c.lba >> 32);
-        e[12] = c.bytes / lba_bytes_ - 1;
-        q->tail = (q->tail + 1) % QD;
+        e[12] = (lba_pow2_ ? (c.bytes >> lba_shift_) : (c.bytes / lba_bytes_)) - 1;
+        if (++q->tail == QD) q->tail = 0;
         q->cmd[id] = c;
         q->sent[id] = now_ns;
-        std::atomic_thread_fence(std::memory_order_release);
-        *q->sq_db = q->tail;  // shortcut: one doorbell per command; batch per step once measured
+        q->sq_dirty = true;
         return true;
+    }
+
+    void flush_submit() override
+    {
+        bool any_dirty = false;
+        for (const Q& q : q_) {
+            if (q.sq_dirty) {
+                any_dirty = true;
+                break;
+            }
+        }
+        if (!any_dirty) return;
+        std::atomic_thread_fence(std::memory_order_release);
+        for (Q& q : q_) {
+            if (q.sq_dirty) {
+                *q.sq_db = q.tail;
+                q.sq_dirty = false;
+            }
+        }
     }
 
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
+        flush_submit();
         unsigned n = 0;
         for (Q& q : q_) {
             unsigned got = 0;
@@ -194,12 +219,23 @@ private:
             free(host_), host_ = nullptr;
     }
 
+    static unsigned ctz_pow2(uint32_t v)
+    {
+        unsigned s = 0;
+        while ((v & 1U) == 0U) {
+            v >>= 1U;
+            ++s;
+        }
+        return s;
+    }
+
     struct Q {
         uint16_t qid = 0;
         uint32_t* sq = nullptr;
         const volatile uint32_t* cq = nullptr;
         volatile uint32_t *sq_db = nullptr, *cq_db = nullptr;
         unsigned tail = 0, head = 0, phase = 1;
+        bool sq_dirty = false;
         std::vector<uint64_t*> list;
         std::vector<uint64_t> list_bus;
         std::vector<unsigned> free;
@@ -209,6 +245,8 @@ private:
     };
     const Extents& ex_;
     uint32_t nsid_, lba_bytes_;
+    bool lba_pow2_ = false;
+    unsigned lba_shift_ = 0;
     unsigned depth_, next_ = 0, errors_ = 0;
     uint32_t dma_;
     int xm_ = -1;

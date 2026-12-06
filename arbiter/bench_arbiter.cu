@@ -39,12 +39,14 @@ struct Recording : Issuer {
     std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;
     Recording(Issuer& i, std::atomic<bool>& m) : in(i), on(m) {}
     bool submit(const Cmd& c, double t) override { return in.submit(c, t); }
+    void flush_submit() override { in.flush_submit(); }
     unsigned reap(Done* out, unsigned max, double t) override
     {
         const unsigned n = in.reap(out, max, t);
         if (on) for (unsigned i = 0; i < n; i++) { auto& o = obs[{out[i].c.op, out[i].c.bytes}]; o.first += out[i].observed_ns; o.second++; }
         return n;
     }
+    void flush_completions() override { in.flush_completions(); }
     unsigned errors() const override { return in.errors(); }
 };
 constexpr unsigned RING = 4096;

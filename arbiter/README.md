@@ -2,7 +2,7 @@
 
 A node-level P2P issue point beside xmem. Tenants' NVMe commands for a shared drive go through one issue point per
 node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses, the arbiter never touches the data).
-`include/xmem` is tenant-agnostic; this directory depends on it, not the reverse.
+`include/xmem` is tenant-agnostic; this directory depends on it, not the reverse. For hot-path batching and stream-scheduling notes see [docs/zerosm-tuning.md](../docs/zerosm-tuning.md).
 
 ## Files
 
@@ -47,7 +47,8 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 ```
 --mode readers|mps_gemm [readers]      --method zerosm|stream_submit|cpu_sync|persistent_2sm|copilot_split|linux_cpu_io [zerosm]
 --issuer emu|nvme [emu]                --parts P1,P2,...  (else ARB_PART)
---workload scale|qos [scale]           --consumer none|kernel [none]
+--workload scale|qos [scale]           --pattern seq|rand [seq]
+--consumer none|kernel [none]
 --readers 1..16 [4]  --batch 1..128 [4]  --depth 1..16 [4]  --req_bytes 4096..131072 [4096]
 --delay_us 0..10000 [0]  --dur_ms 50..60000 [2500]  --warm_ms 0..10000 [300]
 --dma_payload 0|1 [0]  --seed_ssd 0|1 [0]  --co_gemm 0|1 [0]  --n 128..16384 [4096]  --out FILE [stdout]

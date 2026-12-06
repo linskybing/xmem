@@ -407,13 +407,168 @@ static void check_ordered_commit()
     }
 }
 
+static void check_batched_commit_and_flush()
+{
+    constexpr unsigned SMALL_N = 16;
+
+    struct FlushSpyIssuer : Issuer {
+        const std::atomic<uint64_t>& observed_tail;
+        std::vector<Cmd> inflight;
+        unsigned allow_release = 0;
+        unsigned submit_calls = 0;
+        unsigned flush_submit_calls = 0;
+        unsigned flush_cpl_calls = 0;
+        std::vector<uint64_t> tail_before_flush;
+        explicit FlushSpyIssuer(const std::atomic<uint64_t>& tail) : observed_tail(tail) {}
+
+        bool submit(const Cmd& c, double) override
+        {
+            ++submit_calls;
+            inflight.push_back(c);
+            return true;
+        }
+        void flush_submit() override { ++flush_submit_calls; }
+        unsigned reap(Done* out, unsigned max, double) override
+        {
+            unsigned n = 0;
+            while (n < max && allow_release > 0 && !inflight.empty()) {
+                out[n++] = Done{inflight.front(), 100.0, 0};
+                inflight.erase(inflight.begin());
+                --allow_release;
+            }
+            return n;
+        }
+        void flush_completions() override
+        {
+            ++flush_cpl_calls;
+            tail_before_flush.push_back(observed_tail.load(std::memory_order_acquire));
+        }
+        unsigned errors() const override { return 0; }
+    };
+
+    // 1. Batched CommitRing publish: holds 1..3 while more in flight, flushes once strictly before advancing cpl.tail at 4,
+    //    then drains the partial tail wave (2 < 4) when head == next_seq.
+    {
+        TenantRings<SMALL_N> rings;
+        std::vector<TenantRings<SMALL_N>*> rp{&rings};
+        Extents ex(4096, 131072);
+        std::vector<uint64_t> bus(16, 1ULL << 24);
+        ex.add({0, 16 * GPU_PAGE, bus});
+        ex.drive(0, {0, 100000ULL});
+
+        Config cfg;
+        cfg.depth = 16;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+        Wfq q(cfg, {1.0});
+        std::vector<TenantStats> st(1);
+        std::vector<CommitRing<SMALL_N>> cr(1);
+        cr[0].publish_batch = 4;
+
+        FlushSpyIssuer spy(rings.cpl.tail);
+        for (uint64_t i = 0; i < 6; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+
+        // Poll 1: submit all 6 commands with 1 batched flush_submit(), reap 0.
+        serve_ordered(rp, ex, q, spy, 0.0, st, cr);
+        CK(spy.submit_calls == 6 && spy.flush_submit_calls == 1 && spy.flush_cpl_calls == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+
+        // Poll 2: reap 3 of 6 -> pending=3 < publish_batch=4 and head != next_seq -> stays unpublished, no flush.
+        spy.allow_release = 3;
+        serve_ordered(rp, ex, q, spy, 1.0, st, cr);
+        CK(spy.flush_submit_calls == 1 && spy.flush_cpl_calls == 0);
+        CK(cr[0].pending() == 3);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+
+        // Poll 3: reap 1 more -> pending=4 == publish_batch -> 1 flush strictly before cpl.tail advances to 4.
+        spy.allow_release = 1;
+        serve_ordered(rp, ex, q, spy, 2.0, st, cr);
+        CK(spy.flush_cpl_calls == 1);
+        CK(spy.tail_before_flush.size() == 1 && spy.tail_before_flush[0] == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 4);
+        CK(cr[0].pending() == 0);
+
+        // Poll 4: reap remaining 2 -> head == next_seq partial-wave drain publishes immediately after flush.
+        spy.allow_release = 2;
+        serve_ordered(rp, ex, q, spy, 3.0, st, cr);
+        CK(spy.flush_cpl_calls == 2);
+        CK(spy.tail_before_flush.size() == 2 && spy.tail_before_flush[1] == 4);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 6);
+        for (uint64_t i = 0; i < 6; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c) && c.tag == i && c.status == 0);
+        }
+        CK(st[0].lost == 0);
+    }
+
+    // 2. Half-ring threshold prevents starvation without premature flush when pending == 0,
+    //    and has_room() stays false while head == N && published == 0 until publish() frees slots.
+    {
+        TenantRings<SMALL_N> rings;
+        CommitRing<SMALL_N> cr;
+        cr.publish_batch = SMALL_N;
+        for (uint64_t i = 0; i < 8; ++i) CK(cr.assign() == i);
+        CK(cr.pending() == 0 && !cr.should_publish());
+        cr.stage(0, Cpl{0, 0});
+        CK(cr.should_publish());
+        CK(cr.publish(rings.cpl) == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 1);
+
+        TenantRings<SMALL_N> rings2;
+        CommitRing<SMALL_N> cr2;
+        cr2.publish_batch = SMALL_N * 2;
+        for (uint64_t i = 0; i < SMALL_N; ++i) CK(cr2.assign() == i);
+        for (uint64_t i = 0; i < SMALL_N; ++i) cr2.stage(i, Cpl{i + 100, 0});
+        CK(!cr2.has_room());
+        CK(cr2.pending() == SMALL_N);
+        CK(cr2.publish(rings2.cpl) == 0);
+        CK(cr2.has_room());
+        for (uint64_t i = 0; i < SMALL_N; ++i) {
+            Cpl c{};
+            CK(rings2.cpl.pop(c) && c.tag == i + 100 && c.status == 0);
+        }
+    }
+
+    // 3. Unordered serve() flushes submit once and flushes completions strictly before advancing cpl.tail.
+    {
+        TenantRings<SMALL_N> rings;
+        std::vector<TenantRings<SMALL_N>*> rp{&rings};
+        Extents ex(4096, 131072);
+        std::vector<uint64_t> bus(16, 1ULL << 24);
+        ex.add({0, 16 * GPU_PAGE, bus});
+        ex.drive(0, {0, 100000ULL});
+
+        Config cfg;
+        cfg.depth = 16;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+        Wfq q(cfg, {1.0});
+        std::vector<TenantStats> st(1);
+        FlushSpyIssuer spy(rings.cpl.tail);
+
+        for (uint64_t i = 0; i < 5; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve(rp, ex, q, spy, 0.0, st);
+        CK(spy.submit_calls == 5 && spy.flush_submit_calls == 1 && spy.flush_cpl_calls == 0);
+
+        spy.allow_release = 5;
+        serve(rp, ex, q, spy, 1.0, st);
+        CK(spy.flush_cpl_calls == 1);
+        CK(spy.tail_before_flush.size() == 1 && spy.tail_before_flush[0] == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 5);
+        for (uint64_t i = 0; i < 5; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c) && c.tag == i && c.status == 0);
+        }
+        CK(st[0].lost == 0);
+    }
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency();
     check_wfq_fairness();
     check_striping_bijection();
     check_ordered_commit();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit)\n");
+    check_batched_commit_and_flush();
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit + batched flush)\n");
     return 0;
 }
 

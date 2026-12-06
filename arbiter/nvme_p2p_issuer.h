@@ -195,21 +195,36 @@ public:
         return drives_[sa.drive].issuer->submit(dc, now_ns);
     }
 
+    void flush_submit() override
+    {
+        for (Drive& dr : drives_) dr.issuer->flush_submit();
+    }
+
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         unsigned total = 0;
         const size_t nd = drives_.size();
-        for (size_t k = 0; k < nd && total < max; ++k) {
-            const size_t idx = (reap_next_ + k) % nd;
-            total += drives_[idx].issuer->reap(out + total, max - total, now_ns);
+        if (nd == 1) {
+            total = drives_[0].issuer->reap(out, max, now_ns);
+        } else {
+            size_t idx = reap_next_;
+            for (size_t k = 0; k < nd && total < max; ++k) {
+                total += drives_[idx].issuer->reap(out + total, max - total, now_ns);
+                if (++idx == nd) idx = 0;
+            }
+            if (++reap_next_ == nd) reap_next_ = 0;
         }
-        if (nd > 1) reap_next_ = (reap_next_ + 1) % nd;
-        if (total > 0 && needs_p2p_flush_) {
-            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
-                     "cuFlushGPUDirectRDMAWrites");
-        }
+        if (total > 0 && needs_p2p_flush_) dirty_p2p_writes_ = true;
         return total;
+    }
+
+    void flush_completions() override
+    {
+        if (!dirty_p2p_writes_) return;
+        check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                            CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                 "cuFlushGPUDirectRDMAWrites");
+        dirty_p2p_writes_ = false;
     }
 
     unsigned errors() const override
@@ -242,6 +257,7 @@ private:
     unsigned min_drive_qd_ = 0;
     size_t reap_next_ = 0;
     bool needs_p2p_flush_ = false;
+    bool dirty_p2p_writes_ = false;
     std::vector<Drive> drives_;
 };
 
