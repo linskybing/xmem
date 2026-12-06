@@ -62,6 +62,7 @@ Benchmarks:
 
 ```sh
 sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and random reads on XMEM_PART
+sudo -E build/bench/ssd io DEPTH SECONDS FIRST LEN [WARM]   # per-read latency on the GPU's queues, cache off, reads only, in [FIRST, FIRST + LEN)
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
 build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies
@@ -71,6 +72,12 @@ sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem
 ```
 
 `XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
+
+Per-request latency (`ssd io`, and the other programs that name `bench/latency.h`) is printed as p50 / p99 / p99.9 in
+microseconds; `XMEM_LAT_DUMP=FILE` also writes every sample (float32, in completion order) and `XMEM_LAT_SAMPLES` sizes
+the store before the run (2^24; a run that needs more prints nan percentiles). The loops are closed (a request goes out when an
+earlier one completes), so the tail an open-loop client would see is understated (coordinated omission). `ssd io` times
+on the GPU's global timer, whose update step depends on the GPU (the dump shows it).
 
 Validation on hardware, in order:
 
