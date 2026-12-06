@@ -1,12 +1,24 @@
 // The limits xmem.ko checks for a claim (kernel/claim.h): its uid, queue ids, byte budgets and the BAR0 pages its node
-// may map; no device.
+// may map, and the first queue id clear of Linux's doorbells (xmem/doorbell.h); no device.
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 #include "../kernel/claim.h"
 #include "check.h"
 #include "xmem/main.h"
+
+// Do queues a and b have doorbells in one XMEM_DB_BLOCK at doorbell stride s? Queue q's are the 4-byte words 2q·s and
+// (2q + 1)·s past XMEM_DB0.
+static bool share_block(uint64_t a, uint64_t b, uint64_t s)
+{
+    for (uint64_t x : {2 * a * s, (2 * a + 1) * s})
+        for (uint64_t y : {2 * b * s, (2 * b + 1) * s})
+            if ((XMEM_DB0 + x) / XMEM_DB_BLOCK == (XMEM_DB0 + y) / XMEM_DB_BLOCK)
+                return true;
+    return false;
+}
 
 static int run()
 {
@@ -19,6 +31,23 @@ static int run()
     CK(!claim_qids_ok(0, 1) && !claim_qids_ok(2, 0xffff) && !claim_qids_ok(0xffff, 2));  // admin queue; past 65535
     CK(claim_has_qid(100, 4, 100) && claim_has_qid(100, 4, 103) && claim_has_qid(0xffff, 1, 0xffff));
     CK(!claim_has_qid(100, 4, 99) && !claim_has_qid(100, 4, 104) && !claim_has_qid(5, 0, 5));  // nq 0: no queue at all
+    // first id clear of the admin queue's and Linux's I/O queues' doorbells (1..n)
+    CK(xmem_first_qid(0) == 16 && xmem_first_qid(1) == 16 && xmem_first_qid(15) == 16 && xmem_first_qid(16) == 32);
+    CK(xmem_first_qid(17) == 32 && xmem_first_qid(31) == 32 && xmem_first_qid(32) == 48 && xmem_first_qid(65535) == 65536);
+    CK(XMEM_DB0 % XMEM_DB_BLOCK == 0 && XMEM_DB_BLOCK % 8 == 0);
+    for (uint32_t n = 0; n <= 200; n++) {
+        const uint32_t first = xmem_first_qid(n);
+        for (uint64_t s : {4, 8, 16, 32, 64, 128, 4096})  // any stride: no id from first on shares a block with Linux's
+            for (uint32_t q = first; q < first + 40; q++)
+                for (uint32_t o = 0; o <= n; o++)
+                    CK(!share_block(q, o, s));
+        CK(first - 1 <= n || share_block(first - 1, n, 4));  // the smallest such id at the smallest stride
+    }
+    // refused: ids among Linux's, ids beside Linux's in one block; nq 0 holds no doorbells
+    CK(claim_qids_isolated(16, 32, 8) && claim_qids_isolated(15, 16, 1) && claim_qids_isolated(16, 1, 0) &&
+       claim_qids_isolated(16, 40, 1));
+    CK(!claim_qids_isolated(16, 1, 1) && !claim_qids_isolated(16, 16, 1) && !claim_qids_isolated(16, 17, 8) &&
+       !claim_qids_isolated(16, 31, 1) && !claim_qids_isolated(16, 0, 1) && !claim_qids_isolated(65535, 0xffff, 1));
     CK(claim_qids_overlap(100, 4, 103, 1) && claim_qids_overlap(103, 1, 100, 4) && claim_qids_overlap(0xfff0, 16, 0xfff8, 8));
     CK(!claim_qids_overlap(100, 4, 104, 4) && !claim_qids_overlap(104, 4, 100, 4) && !claim_qids_overlap(100, 0, 100, 4));
 

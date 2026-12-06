@@ -30,7 +30,7 @@ namespace xmem::arbiter {
 class CpuP2P : public Issuer {
 public:
     // bdf: the controller's PCI address; dma: domain << 16 | bus << 8 | devfn; qid0: the first reserved queue id
-    // (Linux's I/O queue count + 1); nq queues of `depth` (<= IDS) commands each; nsid of the namespace.
+    // (xmem_first_qid, clear of Linux's doorbells); nq queues of `depth` (<= IDS) commands each; nsid of the namespace.
     CpuP2P(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth, uint32_t nsid,
            uint32_t lba_bytes, const Extents& ex)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
@@ -214,7 +214,7 @@ private:
             q.busy.resize(depth);
             xmem_queue x{dma, q.qid, (uint16_t) QD, bus[(k * per) / 4096], bus[(k * per) / 4096 + 1]};
             if (ioctl(xm_, XMEM_QUEUE, &x))
-                throw std::runtime_error("cpu issuer: create queue " + std::to_string(q.qid));
+                throw std::runtime_error("cpu issuer: create queue " + std::to_string(q.qid) + ": " + strerror(errno));
             q_.push_back(std::move(q));
         }
     }

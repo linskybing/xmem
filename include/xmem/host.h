@@ -4,10 +4,10 @@
 // The drives come from a drive_options (options.h: XMEM_PART, the partition or whole namespace that holds the array,
 // e.g. nvme0n1p3, not mounted, or several on different SSDs to stripe the array over them by page; XMEM_QUEUES, GPU
 // queues per SSD; XMEM_PAGE, page bytes). The rest comes from sysfs: start LBA, LBA size, largest transfer, namespace,
-// controller PCI address and the first queue ID above Linux's own; XMEM_NVME (PCI address) and XMEM_QID override the
-// last two where sysfs lacks them (multipath namespace nodes), as lists in XMEM_PART's order. XMEM_DEV, a claim's node
-// (/dev/xmem-<uid>), replaces /dev/xmem, the partition's block device and the controller's sysfs resource0: the claim
-// names the drive, the first queue ID and the doorbell stride, and maps its own doorbells.
+// controller PCI address and the first queue ID clear of Linux's doorbells (doorbell.h); XMEM_NVME (PCI address) and
+// XMEM_QID override the last two where sysfs lacks them (multipath namespace nodes), as lists in XMEM_PART's order.
+// XMEM_DEV, a claim's node (/dev/xmem-<uid>), replaces /dev/xmem, the partition's block device and the controller's
+// sysfs resource0: the claim names the drive, the first queue ID and the doorbell stride, and maps its own doorbells.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "xmem/default_cache.cuh"
+#include "xmem/doorbell.h"
 #include "xmem/options.h"
 
 namespace xmem {
@@ -312,8 +313,10 @@ private:
                     const uint16_t qid = dr.qid0 + k;
                     const size_t n = size_t{d} * drv.nq + k;
                     xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
-                    if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail_sys("create queue " + std::to_string(qid), errno, "nvme loaded with reserved_queues >= XMEM_QUEUES?");
+                    if (ioctl(fd_, XMEM_QUEUE, &x)) {
+                        const int e = errno;
+                        fail_sys("create queue " + std::to_string(qid), e, queue_hint(e));
+                    }
                     memset(&q[n], 0, sizeof(q[n]));
                     q[n].sq = reinterpret_cast<uint4*>(host_dev + n * MPS);
                     q[n].cq = reinterpret_cast<const uint32_t*>(vram_.ptr + n * MPS);
@@ -359,8 +362,10 @@ private:
                     const std::vector<uint64_t> hbus = pin_host(h, hlen, dr.pci);
                     const uint16_t qid = static_cast<uint16_t>(dr.qid0 + drv.nq + k);
                     xmem_queue x{dr.pci, qid, QD, hbus[0], hbus[1]};
-                    if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail_sys("create stream queue " + std::to_string(qid), errno, "nvme loaded with enough reserved_queues?");
+                    if (ioctl(fd_, XMEM_QUEUE, &x)) {
+                        const int e = errno;
+                        fail_sys("create stream queue " + std::to_string(qid), e, queue_hint(e));
+                    }
                     stream_queue_info& qi = stream_queues_[static_cast<size_t>(d) * stream_nq_ + k];
                     qi.sq = reinterpret_cast<uint32_t*>(h);
                     qi.cq = reinterpret_cast<volatile uint32_t*>(h + MPS);
@@ -386,8 +391,6 @@ private:
         }
     }
 
-    static constexpr size_t DB0 = 0x1000;  // NVMe: BAR0 offset of the doorbells, the registers below
-
     struct drive {
         detail::unique_fd blk;    // the partition, held O_EXCL
         void* bar = nullptr;      // the controller's doorbells, from BAR0 offset bar_at
@@ -395,8 +398,8 @@ private:
         size_t bar_len = 0, bar_at = 0;
         std::string bdf;          // the controller's PCI address
         uint32_t pci = 0, stride = 0;  // the controller: addresses are mapped for it; bytes between doorbells
-        uint16_t qid0 = 0;        // first queue ID above Linux's own
-        size_t db(uint32_t qid) const { return DB0 + 2ul * qid * stride - bar_at; }  // queue qid's SQ doorbell in bar
+        uint16_t qid0 = 0;        // first queue ID, clear of Linux's doorbells
+        size_t db(uint32_t qid) const { return XMEM_DB0 + 2ul * qid * stride - bar_at; }  // queue qid's SQ doorbell in bar
     };
 
     // Drive d on partition part: checked against the array, opened (refused while mounted), its place and
@@ -432,8 +435,8 @@ private:
             first = claim_->qid0;
         } else if (qid.empty()) {
             if (n.linux_queues < 0)
-                fail("cannot count Linux's queues of " + part + "; set XMEM_QID to Linux's I/O queue count + 1");
-            first = n.linux_queues + 1;  // Linux: 1..N
+                fail("cannot count Linux's queues of " + part + "; set XMEM_QID (docs/configuration.md)");
+            first = xmem_first_qid(n.linux_queues);
         } else if (!to_u64(qid, first))
             fail("XMEM_QID " + qid + " is not an unsigned number");
         if (total_q > 0 && (first == 0 || first > 0xffff || first + total_q - 1 > 0xffff))
@@ -442,15 +445,15 @@ private:
         dr.qid0 = static_cast<uint16_t>(first);
         c_.dev.lba0[d] = n.lba0, c_.dev.lbas = page / n.lba_bytes, c_.dev.nsid[d] = n.nsid;
 
-        // Doorbells of BAR0 mapped into the GPU; the registers below DB0 (CC, AQA, ...) stay out of its reach. A claim's
-        // node maps only the pages of its own doorbells (BAR0 offsets, as resource0) and knows the stride.
+        // Doorbells of BAR0 mapped into the GPU; the registers below XMEM_DB0 (CC, AQA, ...) stay out of its reach. A
+        // claim's node maps only the pages of its own doorbells (BAR0 offsets, as resource0) and knows the stride.
         const std::string res = claim_ ? "the node of claim " + std::string(claim_->uid) : "/sys/bus/pci/devices/" + n.bdf + "/resource0";
         const uint32_t end_q = dr.qid0 + std::max<uint32_t>(total_q, 1);  // one past the last queue
         int r = fd_;
         if (claim_) {
             dr.stride = claim_->stride;
-            dr.bar_at = (DB0 + 2ul * dr.qid0 * dr.stride) / 4096 * 4096;
-            dr.bar_len = (DB0 + (2ul * end_q - 1) * dr.stride + 4 - dr.bar_at + 4095) / 4096 * 4096;
+            dr.bar_at = (XMEM_DB0 + 2ul * dr.qid0 * dr.stride) / 4096 * 4096;
+            dr.bar_len = (XMEM_DB0 + (2ul * end_q - 1) * dr.stride + 4 - dr.bar_at + 4095) / 4096 * 4096;
         } else {
             r = open(res.c_str(), O_RDWR | O_SYNC);
             void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
@@ -460,7 +463,7 @@ private:
             }
             dr.stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
             munmap(regs, 4096);
-            dr.bar_at = DB0;
+            dr.bar_at = XMEM_DB0;
             dr.bar_len = ((2ul * end_q + 2) * dr.stride + 4095) / 4096 * 4096;
         }
         void* bar = mmap(nullptr, dr.bar_len, PROT_READ | PROT_WRITE, MAP_SHARED, r, dr.bar_at);
@@ -482,6 +485,12 @@ private:
     [[noreturn]] static void fail_sys(const std::string& what, int e, const char* hint = nullptr)
     {
         fail(what + ": " + strerror(e) + (hint && e != EACCES && e != EDQUOT ? std::string(" (") + hint + ")" : ""));
+    }
+    // Why the module refused a queue with error e (ERANGE: the doorbell rule, against the queues Linux may use).
+    static const char* queue_hint(int e)
+    {
+        return e == ERANGE ? "its doorbells share a block with Linux's (doorbell.h); set XMEM_QID higher"
+                           : "nvme reserved_queues too few to reach this id?";
     }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }

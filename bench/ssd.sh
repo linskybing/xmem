@@ -27,7 +27,7 @@ done
 [ -e /dev/xmem ] || fail "/dev/xmem missing: insmod kernel/xmem.ko"
 grep -qw nvidia_p2p_get_pages_fd /proc/kallsyms || fail "nvidia.ko lacks kernel/0002-nvidia-p2p-get-pages-fd.patch"
 rq=$(cat /sys/module/nvme/parameters/reserved_queues 2>/dev/null || echo 0)
-[ "$rq" -ge "${XMEM_QUEUES:-1}" ] || fail "nvme reserved_queues=$rq: fewer than XMEM_QUEUES (kernel/0001 patch)"
+[ "$rq" -ge "${XMEM_QUEUES:-1}" ] || fail "nvme reserved_queues=$rq: fewer than XMEM_QUEUES (kernel/0001 patch; how many: docs/configuration.md)"
 command -v "$nvcc" > /dev/null || fail "no $nvcc: set NVCC"
 
 echo "# xmem $(git -c safe.directory="$repo" -C "$repo" describe --always --dirty 2>/dev/null || echo '?'), $(date -u +%FT%TZ)"
