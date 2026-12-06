@@ -10,9 +10,9 @@ SHA256 ?= $(shell command -v sha256sum > /dev/null && echo sha256sum || echo sha
 CCCL_INC := -I$(CCCL)/libcudacxx/include -I$(CCCL)/cub -I$(CCCL)/thrust
 PROGS := tests/pins tests/claim_node tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring tests/stream bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the claim limits of xmem.ko, the split policies, the path registry, the conformance kit,
-# topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
+# topology, the resource model and the benchmarks' latency summary; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq
+HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/bench_serve
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -28,6 +28,7 @@ check-host: host
 	build/tests/topology
 	build/tests/model
 	build/tests/ring_pump
+	build/tests/latency
 	build/arbiter/test_zerosm_ring
 	build/arbiter/test_extent
 	build/arbiter/test_wfq
@@ -69,7 +70,7 @@ check-tsan: clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread" check-host
 	$(MAKE) clean
 
-build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.cuh) | cccl
+build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.h bench/*.cuh) | cccl
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude $< -lcuda -o $@
 
@@ -77,11 +78,11 @@ build/tests/cache_plain: tests/cache_soft.cu
 
 build/tests/claim: kernel/claim.h
 
-build/tests/%: tests/%.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/*.h)
+build/tests/%: tests/%.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/*.h bench/*.h)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -Iinclude $< -o $@
 
-build/arbiter/%: arbiter/%.cpp $(wildcard arbiter/*.h include/xmem/*.h)
+build/arbiter/%: arbiter/%.cpp $(wildcard arbiter/*.h include/xmem/*.h bench/*.h)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -Iinclude -Iarbiter $< -o $@
 

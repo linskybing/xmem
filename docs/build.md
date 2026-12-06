@@ -2,7 +2,8 @@
 
 ## Requirements
 
-- Linux 7.3 source, and open-gpu-kernel-modules 595.112.07 source matching the installed driver.
+- Linux 7.3 source, and the open-gpu-kernel-modules source of the installed driver's version (the kernel module must match
+  the user-space driver). `0002-nvidia-p2p-get-pages-fd.patch` is made against 595.112.07; tested with 615.71.09.
 - CUDA toolkit.
 - An NVMe SSD with a partition no filesystem uses, or none (see `XMEM_EMU` and `XMEM_SOFT`).
 

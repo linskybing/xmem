@@ -39,6 +39,7 @@ struct Recording : Issuer {
     std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;
     Recording(Issuer& i, std::atomic<bool>& m) : in(i), on(m) {}
     bool submit(const Cmd& c, double t) override { return in.submit(c, t); }
+    void kick() override { in.kick(); }
     unsigned reap(Done* out, unsigned max, double t) override
     {
         const unsigned n = in.reap(out, max, t);
@@ -140,6 +141,7 @@ static int run(int argc, char** argv)
     std::thread arb([&]() {
         cli::pin_to(cores[0]);
         try {
+            if (cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");  // the issuer's reap may flush
             while (!stop) serve(rp, ex, q, rec, now_ns(), st);
         } catch (const std::exception& e) {  // no way back to main from this thread: report and end the process
             fprintf(stderr, "bench_arbiter: %s\n", e.what());

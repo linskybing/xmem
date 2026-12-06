@@ -97,6 +97,7 @@ public:
         return true;
     }
     size_t queued(uint32_t tenant) const { return t_.at(tenant).q.size(); }
+    unsigned inflight(uint32_t tenant) const { return t_.at(tenant).inflight; }
 
     // The next command to send, or false when none may go now (drive full, all empty, or every backlogged tenant capped).
     bool pick(double now_ns, Cmd& out)
