@@ -5,6 +5,9 @@ the GPU tests on the CPU-played controller and on the store without an SSD and w
 
 ```sh
 sudo build/tests/pins 64     # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules)
+sudo build/tests/claim_node BDF  # claims: create, list, destroy and their refusals; a claim node's drive, budgets,
+                             # queue ids and doorbell pages (needs xmem.ko and the NVMe controller at BDF; no I/O)
+build/tests/claim            # the claim limits xmem.ko checks (kernel/claim.h), no device
 build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
                              # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
 build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead, groups of one warp

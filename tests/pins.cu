@@ -25,12 +25,12 @@ struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci,
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; };
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
 #define XMEM_RW _IOWR('x', 2, xmem_rw)
 #define XMEM_HOST _IOW('x', 3, xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem_queue)
-#define XMEM_ADOPT _IOW('x', 5, xmem_adopt)
+#define XMEM_ADOPT _IOWR('x', 5, xmem_adopt)
 
 static constexpr uint64_t HOST_BYTES = 4ull * 4096;
 static const uint64_t PAGE = 64 << 10, WORDS = PAGE / 8;  // one probed word per 64 KiB P2P page
@@ -175,8 +175,9 @@ static int run(int argc, char** argv)
         other_dev{a, gpu, part, (uint64_t) bpa.data()}, self{b, 0, part, (uint64_t) bpa.data()}, good{a, 0, part, (uint64_t) bpa.data()};
     const bool adopt_refused = ioctl(b, XMEM_ADOPT, &not_xmem) != 0 && errno == EINVAL && ioctl(b, XMEM_ADOPT, &longer) != 0 &&
                                errno == EINVAL && ioctl(b, XMEM_ADOPT, &other_dev) != 0 && ioctl(b, XMEM_ADOPT, &self) != 0;
+    good.uid[0] = 'x';
     const bool adopted = ioctl(b, XMEM_ADOPT, &good) == 0 && std::equal(apa.data(), apa.data() + parts, bpa.data()) &&
-                         ioctl(b, XMEM_ADOPT, &good) != 0;  // nothing left in a
+                         !good.uid[0] && ioctl(b, XMEM_ADOPT, &good) != 0;  // a is no claim's; nothing left in a
     close(a), close(null_fd);
     size_t awrong = !adopted;
     for (size_t i = 0; adopted && i < parts; i++) {

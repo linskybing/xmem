@@ -36,7 +36,7 @@ include/xmem/        the header-only library
                      samples xmem::counters() deltas into neighbour load (model::load) for plan_policy
 tools/               rdma_export.cpp: exports a region of host memory to rdma readers; rules.sh: the layering,
                      configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
-kernel/              the patches and the xmem module
+kernel/              the patches and the xmem module; claim.h: a claim's limits (also tests/claim.cpp)
 arbiter/             node-level P2P issue point: arbiter/README.md
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD
