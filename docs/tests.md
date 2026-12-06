@@ -5,7 +5,8 @@ the GPU tests on the CPU-played controller and on the store without an SSD and w
 
 ```sh
 sudo build/tests/pins 64 [BDF]  # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules);
-                             # with an NVMe controller's BDF, a claim's pin adopted from its node, uid and EBUSY
+                             # with an NVMe controller's BDF, a claim's pin adopted from its node, uid and EBUSY, and
+                             # a pin through a claim node (no queues) by the sudo user without privileges, adopted
 sudo build/tests/claim_node BDF  # claims: create, list, destroy and their refusals; a claim node's drive, budgets,
                              # queue ids and doorbell pages (needs xmem.ko and the NVMe controller at BDF; no I/O)
 build/tests/claim            # the claim limits xmem.ko checks (kernel/claim.h), no device

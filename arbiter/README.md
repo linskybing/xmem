@@ -65,6 +65,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_EXTENT_MB` | `arb_tenant`: VRAM extent size in MiB (64). |
 | `ARB_SOCK` | `arb_server`, `arb_tenant`: unix socket path (required). |
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
+| `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`). |
 
 ## Configuration
 
