@@ -313,8 +313,10 @@ private:
                     const uint16_t qid = dr.qid0 + k;
                     const size_t n = size_t{d} * drv.nq + k;
                     xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
-                    if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail_sys("create queue " + std::to_string(qid), errno, "nvme reserved_queues too few to reach this id?");
+                    if (ioctl(fd_, XMEM_QUEUE, &x)) {
+                        const int e = errno;
+                        fail_sys("create queue " + std::to_string(qid), e, queue_hint(e));
+                    }
                     memset(&q[n], 0, sizeof(q[n]));
                     q[n].sq = reinterpret_cast<uint4*>(host_dev + n * MPS);
                     q[n].cq = reinterpret_cast<const uint32_t*>(vram_.ptr + n * MPS);
@@ -360,8 +362,10 @@ private:
                     const std::vector<uint64_t> hbus = pin_host(h, hlen, dr.pci);
                     const uint16_t qid = static_cast<uint16_t>(dr.qid0 + drv.nq + k);
                     xmem_queue x{dr.pci, qid, QD, hbus[0], hbus[1]};
-                    if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail_sys("create stream queue " + std::to_string(qid), errno, "nvme reserved_queues too few to reach this id?");
+                    if (ioctl(fd_, XMEM_QUEUE, &x)) {
+                        const int e = errno;
+                        fail_sys("create stream queue " + std::to_string(qid), e, queue_hint(e));
+                    }
                     stream_queue_info& qi = stream_queues_[static_cast<size_t>(d) * stream_nq_ + k];
                     qi.sq = reinterpret_cast<uint32_t*>(h);
                     qi.cq = reinterpret_cast<volatile uint32_t*>(h + MPS);
@@ -477,14 +481,16 @@ private:
     }
 
     [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem: " + what); }
-    // A call the module (or mmap) refused with error e; hint only where a claim's limit (EACCES, EDQUOT) or the doorbell
-    // rule (ERANGE) did not refuse it.
+    // A call the module (or mmap) refused with error e; hint only where a claim's limit (EACCES, EDQUOT) did not refuse it.
     [[noreturn]] static void fail_sys(const std::string& what, int e, const char* hint = nullptr)
     {
-        const char* why = e == ERANGE                  ? "its doorbells share a block with Linux's (doorbell.h)"
-                          : e == EACCES || e == EDQUOT ? nullptr
-                                                       : hint;
-        fail(what + ": " + strerror(e) + (why ? std::string(" (") + why + ")" : ""));
+        fail(what + ": " + strerror(e) + (hint && e != EACCES && e != EDQUOT ? std::string(" (") + hint + ")" : ""));
+    }
+    // Why the module refused a queue with error e (ERANGE: the doorbell rule, against the queues Linux may use).
+    static const char* queue_hint(int e)
+    {
+        return e == ERANGE ? "its doorbells share a block with Linux's (doorbell.h); set XMEM_QID higher"
+                           : "nvme reserved_queues too few to reach this id?";
     }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }

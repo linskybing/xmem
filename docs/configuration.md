@@ -5,9 +5,9 @@
 # stripe the array by page: page p is page p / N of SSD p % N.
 # XMEM_PART=nvme0n1p3   (default: unset)
 # GPU queues per SSD, 16 over all SSDs at most (default: 8, or 16 / SSDs if fewer). Queue ids start at the first id
-# whose doorbells share no 128-byte block with Linux's: the next multiple of 16 above Linux's I/O queue count (16 Linux
-# queues: id 32), so nvme's reserved_queues must reach that id - 1 + XMEM_QUEUES + XMEM_STREAM_QUEUES (16 Linux queues,
-# 8 GPU queues: 23 or more; docs/design.md, NVMe queues).
+# whose doorbells share no 128-byte block with Linux's: the next multiple of 16 above Linux's I/O queue count L (16
+# Linux queues: id 32), so nvme's reserved_queues must be at least that id - 1 - L + XMEM_QUEUES + XMEM_STREAM_QUEUES
+# (16 Linux queues, 8 GPU queues: 23; docs/design.md, NVMe queues).
 XMEM_QUEUES=8
 # Host-issued stream queues per SSD, placed above the GPU queues (default: 0).
 XMEM_STREAM_QUEUES=0
