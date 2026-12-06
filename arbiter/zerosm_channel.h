@@ -1,5 +1,6 @@
 // Zero-SM multi-reader channel bridging CUDA stream async I/O to Arbiter shared rings:
-// io_stream executes Copy-Engine batch Req transfers and batched Front-End WriteValue64/WaitValue64 without SM kernels;
+// sub_stream executes Copy-Engine batch Req transfers + WriteValue64(req.tail) while wait_stream pipelines
+// WaitValue64(cpl.tail)/WriteValue64(cpl.head) without blocking subsequent wave submissions;
 // comp_stream runs downstream consumer kernels overlapped via GPU-side events and mapped 64-bit completion sequences.
 #pragma once
 #include <cuda.h>
@@ -44,7 +45,8 @@ public:
         d_cpl_tail_ = base + offsetof(TRings, cpl) + offsetof(CplRing, tail);
         d_cpl_head_ = base + offsetof(TRings, cpl) + offsetof(CplRing, head);
 
-        io_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
+        sub_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
+        wait_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING);
         h_stage_ = PinnedHostGuard<Req>(batch_);
         d_req_stage_ = CuDevicePtrGuard(static_cast<size_t>(depth_) * batch_ * sizeof(Req));
         done_seq_ = MappedAtomicU64(0);
@@ -60,10 +62,11 @@ public:
 
     ~ZeroSmChannel()
     {
-        if (!drain_stream_nothrow(io_stream_.s) && rings_) {
+        static constexpr uint32_t UNBLOCK_DRAIN_MS = 1000;
+        drain_stream_nothrow(sub_stream_.s);
+        if (!drain_stream_nothrow(wait_stream_.s) && rings_) {
             rings_->cpl.tail.store(UINT64_MAX, std::memory_order_release);
-            if (done_seq_.host()) done_seq_.host()->store(UINT64_MAX, std::memory_order_release);
-            drain_stream_nothrow(io_stream_.s, 1000);
+            drain_stream_nothrow(wait_stream_.s, UNBLOCK_DRAIN_MS);
         }
         drain_stream_nothrow(comp_stream_.s);
     }
@@ -71,13 +74,13 @@ public:
     ZeroSmChannel(const ZeroSmChannel&) = delete;
     ZeroSmChannel& operator=(const ZeroSmChannel&) = delete;
 
-    // Upload batch descriptors into device staging slot via pinned buffer on io_stream_ so Stream 0 is never touched.
+    // Upload batch descriptors into device staging slot via pinned buffer on sub_stream_ so Stream 0 is never touched.
     void stage_host_reqs(uint32_t slot, const Req* reqs)
     {
         std::memcpy(h_stage_.ptr, reqs, batch_ * sizeof(Req));
-        check_cu(cuMemcpyHtoDAsync(slot_dev_ptr(slot), h_stage_.ptr, batch_ * sizeof(Req), io_stream_.s),
+        check_cu(cuMemcpyHtoDAsync(slot_dev_ptr(slot), h_stage_.ptr, batch_ * sizeof(Req), sub_stream_.s),
                  "stage_host_reqs");
-        drain_stream_nonblocking(io_stream_.s);
+        drain_stream_nonblocking(sub_stream_.s);
     }
 
     CUdeviceptr slot_dev_ptr(uint32_t slot) const
@@ -94,24 +97,21 @@ public:
         return done_seq_.host()->load(std::memory_order_acquire) >= slot_target_[slot];
     }
 
-    // Zero-kernel submission and completion wait on io_stream_:
-    //   CE D2H batch -> batched FE {Write(req.tail), Wait(cpl.tail >= target), [Write(cpl.head)], [Write(done_seq)]}
+    // Zero-kernel pipelined submission and completion wait across decoupled sub_stream_ and wait_stream_:
+    //   sub_stream_: CE D2H batch -> WriteValue64(req.tail)
+    //   wait_stream_: WaitValue64(cpl.tail >= next) -> [WriteValue64(cpl.head)] -> [WriteValue64(done_seq)]
     uint64_t enqueue_io_wave(uint32_t slot)
     {
         const uint64_t cur = submitted_;
         const uint64_t next = cur + batch_;
         const uint64_t ring_idx = cur & (N - 1);
-        check_cu(cuMemcpyDtoHAsync(&rings_->req.slot[ring_idx], slot_dev_ptr(slot), batch_ * sizeof(Req), io_stream_.s),
+        check_cu(cuMemcpyDtoHAsync(&rings_->req.slot[ring_idx], slot_dev_ptr(slot), batch_ * sizeof(Req), sub_stream_.s),
                  "ce dtoh req");
+        check_cu(cuStreamWriteValue64(sub_stream_.s, d_req_tail_, next, CU_STREAM_WRITE_VALUE_DEFAULT),
+                 "fe write req_tail");
 
-        CUstreamBatchMemOpParams ops[4]{};
+        CUstreamBatchMemOpParams ops[3]{};
         unsigned int n_ops = 0;
-
-        ops[n_ops].operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-        ops[n_ops].writeValue.address = d_req_tail_;
-        ops[n_ops].writeValue.value64 = next;
-        ops[n_ops].writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
-        ++n_ops;
 
         ops[n_ops].operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
         ops[n_ops].waitValue.address = d_cpl_tail_;
@@ -136,8 +136,8 @@ public:
             ++n_ops;
         }
 
-        check_cu(cuStreamBatchMemOp(io_stream_.s, n_ops, ops, 0), "fe batch mem ops");
-        if (!io_only_) check_cu(cuEventRecord(io_done_[slot].e, io_stream_.s), "record io_done");
+        check_cu(cuStreamBatchMemOp(wait_stream_.s, n_ops, ops, 0), "fe batch wait ops");
+        if (!io_only_) check_cu(cuEventRecord(io_done_[slot].e, wait_stream_.s), "record io_done");
         slot_target_[slot] = next;
         slot_inflight_[slot] = true;
         submitted_ = next;
@@ -160,16 +160,16 @@ public:
 
     void sync_all()
     {
-        if (io_stream_.s && submitted_ != last_cpl_head_) {
-            check_cu(cuStreamWriteValue64(io_stream_.s, d_cpl_head_, submitted_, CU_STREAM_WRITE_VALUE_DEFAULT),
+        drain_stream_nonblocking(sub_stream_.s);
+        if (wait_stream_.s && submitted_ != last_cpl_head_) {
+            check_cu(cuStreamWriteValue64(wait_stream_.s, d_cpl_head_, submitted_, CU_STREAM_WRITE_VALUE_DEFAULT),
                      "flush cpl_head");
             last_cpl_head_ = submitted_;
         }
-        drain_stream_nonblocking(io_stream_.s);
+        drain_stream_nonblocking(wait_stream_.s);
         if (!io_only_) drain_stream_nonblocking(comp_stream_.s);
     }
 
-    CUstream io_stream() const { return io_stream_.s; }
     CUstream comp_stream() const { return comp_stream_.s; }
     uint64_t submitted() const { return submitted_; }
 
@@ -187,7 +187,8 @@ private:
     PinnedHostGuard<Req> h_stage_;
     MappedAtomicU64 done_seq_;
     CuDevicePtrGuard d_req_stage_;
-    StreamGuard io_stream_;
+    StreamGuard sub_stream_;
+    StreamGuard wait_stream_;
     StreamGuard comp_stream_;
     std::vector<EventGuard> io_done_;
     std::vector<uint64_t> slot_target_;

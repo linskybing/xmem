@@ -29,6 +29,7 @@ struct Cmd {
     uint64_t offset = 0;   //   builds the PRPs (VRAM bus addresses, P2P) from them; the arbiter never touches data
     uint64_t tag = 0;      // caller's id, returned on completion
     double charged = 0;    // set by the arbiter at dispatch: the cost it counts against the in-flight budget
+    uint64_t seq = 0;      // optional per-tenant submission sequence for in-order completion commit
 };
 
 // One cost class: commands with this op and bytes <= max_bytes cost c0_ns + ns_per_byte x bytes. The first match wins.
