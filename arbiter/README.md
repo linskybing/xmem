@@ -15,7 +15,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
 | `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
-| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file. |
+| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; flushes peer writes before it returns completions on GPUs without write ordering. |
 | `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |

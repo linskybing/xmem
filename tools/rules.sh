@@ -4,7 +4,7 @@
 # nvme_backend.cuh includes nvme.cuh; backends include no container; array.cuh builds on the core and default_cache.cuh
 # only; the library includes only its own headers and system ones (so no plugin's header). Configuration: the
 # environment is read only in options.h; setenv / putenv / unsetenv nowhere; no XMEM_POLICY. Logs: the library prints
-# only on error or warning paths (the allow-list below, each with its reason).
+# only on error or warning paths (the allow-list below, each with its reason). Ordering: the CPU issuer flushes in reap.
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 fail() { echo "rules: $*"; bad=1; }
@@ -56,5 +56,9 @@ code_of "${lib[@]}" | grep -E '\benv_(str|u64|f64|list)\b' | grep -v '^include/x
 allowed='^include/xmem/main\.h:.*fprintf\(stderr|^include/xmem/registry\.h:.*fprintf\(stderr, "xmem: path type|^include/xmem/process\.h:.*fprintf\(stderr, "xmem: (GPU %d has no GPUDirect|freeing %s failed)|^include/xmem/host\.h:.*(perror\("xmem: munmap|fprintf\(stderr, "xmem: (unmapping|releasing) pinned VRAM failed)'
 code_of "${lib[@]}" | grep -E '\b(printf|puts|fprintf|fputs|perror|vprintf|vfprintf|putchar)\b|std::(cout|cerr|clog)' | grep -vE "$allowed" &&
   fail "library prints above (only errors and warnings may, see allowed)"
+
+# Ordering: the CPU issuer flushes peer writes inside reap, before it returns completions (GPUs without write ordering)
+code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(/, /return n;/' | grep -q 'cuFlushGPUDirectRDMAWrites(' ||
+  fail "arbiter/cpu_issuer.h: reap returns completions without cuFlushGPUDirectRDMAWrites"
 [ $bad = 0 ] && echo "rules ok"
 exit $bad

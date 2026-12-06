@@ -3,6 +3,8 @@
 // per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
+// On a GPU without GPUDirect RDMA write ordering (GeForce) reap flushes the peer writes before it returns completions, so
+// the issuer is made, and reaps, with that GPU's context current.
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -16,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "cuda_raii.h"
 #include "extent.h"
 #include "issuer.h"
 #include "xmem/host.h"  // xmem_host, xmem_queue, XMEM_HOST, XMEM_QUEUE, QD, IDS, NVME_* opcodes
@@ -123,6 +126,10 @@ public:
             if (got)
                 *q.cq_db = q.head;
         }
+        if (n && flush_)  // else a GPU consumer could see a completion before its data
+            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                     "cuFlushGPUDirectRDMAWrites");
         return n;
     }
     unsigned errors() const override { return errors_; }
@@ -132,6 +139,19 @@ private:
     {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
+        CUdevice dev = 0;
+        int order = 0;
+        check_cu(cuCtxGetDevice(&dev), "cpu issuer: current CUDA device");
+        check_cu(cuDeviceGetAttribute(&order, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev),
+                 "gpu direct rdma ordering");
+        flush_ = order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;
+        if (flush_) {
+            int flush_opts = 0;
+            check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),
+                     "gpu direct rdma flush opts");
+            if (!(flush_opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST))
+                throw std::runtime_error("cpu issuer: GPU lacks GPUDirect RDMA ordering and host flush");
+        }
         xm_ = open("/dev/xmem", O_RDWR);
         if (xm_ < 0)
             throw std::runtime_error("cpu issuer: open /dev/xmem");
@@ -215,7 +235,7 @@ private:
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
     uint8_t* host_ = nullptr;
-    bool host_pinned_ = false;
+    bool host_pinned_ = false, flush_ = false;
     std::vector<Q> q_;
 };
 

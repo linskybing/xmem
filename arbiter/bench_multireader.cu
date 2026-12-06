@@ -1048,7 +1048,7 @@ int run_readers(const Options& opt)
         uint64_t eff_lba_span = lba_span;
 
         if (use_nvme) {
-            nvme_issuer = std::make_unique<MultiDriveCpuP2P>(cu_dev, opt.parts, opt.nvme_bdf, opt.arb_queues, opt.arb_qdepth);
+            nvme_issuer = std::make_unique<MultiDriveCpuP2P>(opt.parts, opt.nvme_bdf, opt.arb_queues, opt.arb_qdepth);
             max_xfer = nvme_issuer->max_transfer();
             eff_lba_bytes = nvme_issuer->lba_bytes();
             sectors_per_4k = LBA_BYTES / eff_lba_bytes;

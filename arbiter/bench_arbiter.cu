@@ -140,6 +140,7 @@ static int run(int argc, char** argv)
     std::thread arb([&]() {
         cli::pin_to(cores[0]);
         try {
+            if (cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");  // the issuer's reap may flush
             while (!stop) serve(rp, ex, q, rec, now_ns(), st);
         } catch (const std::exception& e) {  // no way back to main from this thread: report and end the process
             fprintf(stderr, "bench_arbiter: %s\n", e.what());
