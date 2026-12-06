@@ -56,6 +56,8 @@ on `/dev/xmem`; each holds a module reference, so `rmmod` is refused while one e
 
 A doorbell mapping is not revoked when the NVMe controller is unbound or removed; it lasts until it is unmapped.
 A path to a claim's node kept past its destroy can open a later claim that reuses the minor: stop the containers first.
+On a stock-configured NVIDIA driver, registering the doorbell mapping with CUDA needs CAP_SYS_ADMIN, so a claim with
+queues serves a privileged process only; unprivileged tenants take the mediated path.
 
 ## Backend
 

@@ -233,7 +233,7 @@ public:
         for (uint32_t d = 0; d < c_.dev.nd; d++) {
             xmem_pin pin{vfd, 0, len, reinterpret_cast<uint64_t>(bus[d].data()), drives_[d].pci, 0, static_cast<uint64_t>(ptr)};
             if (ioctl(fd_, XMEM_PIN, &pin))
-                fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
+                fail_sys("pin VRAM", errno, "patched nvidia.ko loaded? BAR1 large enough?");
         }
         return bus;
     }
@@ -274,7 +274,7 @@ private:
             std::vector<uint64_t> bus(len / MPS);
             xmem_host hp{reinterpret_cast<uint64_t>(p), len, reinterpret_cast<uint64_t>(bus.data()), pci, 0};
             if (ioctl(fd_, XMEM_HOST, &hp))
-                fail("pin host RAM");
+                fail_sys("pin host RAM", errno);
             return bus;
         };
 
@@ -313,7 +313,7 @@ private:
                     const size_t n = size_t{d} * drv.nq + k;
                     xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
                     if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
+                        fail_sys("create queue " + std::to_string(qid), errno, "nvme loaded with reserved_queues >= XMEM_QUEUES?");
                     memset(&q[n], 0, sizeof(q[n]));
                     q[n].sq = reinterpret_cast<uint4*>(host_dev + n * MPS);
                     q[n].cq = reinterpret_cast<const uint32_t*>(vram_.ptr + n * MPS);
@@ -360,7 +360,7 @@ private:
                     const uint16_t qid = static_cast<uint16_t>(dr.qid0 + drv.nq + k);
                     xmem_queue x{dr.pci, qid, QD, hbus[0], hbus[1]};
                     if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail("create stream queue " + std::to_string(qid) + " (nvme loaded with enough reserved_queues?)");
+                        fail_sys("create stream queue " + std::to_string(qid), errno, "nvme loaded with enough reserved_queues?");
                     stream_queue_info& qi = stream_queues_[static_cast<size_t>(d) * stream_nq_ + k];
                     qi.sq = reinterpret_cast<uint32_t*>(h);
                     qi.cq = reinterpret_cast<volatile uint32_t*>(h + MPS);
@@ -464,16 +464,25 @@ private:
             dr.bar_len = ((2ul * end_q + 2) * dr.stride + 4095) / 4096 * 4096;
         }
         void* bar = mmap(nullptr, dr.bar_len, PROT_READ | PROT_WRITE, MAP_SHARED, r, dr.bar_at);
+        const int map_errno = errno;
         if (!claim_)
             close(r);
         if (bar == MAP_FAILED)
-            fail("map the doorbells of " + res);
+            fail_sys("map the doorbells of " + res, map_errno);
+        const cudaError_t reg = cudaHostRegister(bar, dr.bar_len, cudaHostRegisterIoMemory | cudaHostRegisterMapped);
+        if (reg != cudaSuccess)
+            munmap(bar, dr.bar_len);  // release() unregisters only what dr.bar names, so a mapping CUDA refused goes here
+        ck(reg, "register BAR0");
         dr.bar = bar;
-        ck(cudaHostRegister(dr.bar, dr.bar_len, cudaHostRegisterIoMemory | cudaHostRegisterMapped), "register BAR0");
         ck(cudaHostGetDevicePointer(&dr.bar_dev, dr.bar, 0), "BAR0 device pointer");
     }
 
     [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem: " + what); }
+    // A call the module (or mmap) refused with error e; hint only where a claim's limit (EACCES, EDQUOT) did not refuse it.
+    [[noreturn]] static void fail_sys(const std::string& what, int e, const char* hint = nullptr)
+    {
+        fail(what + ": " + strerror(e) + (hint && e != EACCES && e != EDQUOT ? std::string(" (") + hint + ")" : ""));
+    }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }
 
