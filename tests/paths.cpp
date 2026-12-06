@@ -70,7 +70,8 @@ static int run()
     CK(parsed({{"XMEM_PATHS", "emu:page=8192"}}).paths == "emu:page=8192");
     // drive_options: what device takes; unset numbers stay unset (the defaults); a set 0 is refused by name
     const xmem::drive_options o = parsed({{"XMEM_PART", "p1,p2"}}).drives;
-    CK(o.parts.size() == 2 && !o.queues && !o.page && o.nvme.empty());
+    CK(o.parts.size() == 2 && !o.queues && !o.page && o.nvme.empty() && o.dev.empty());
+    CK(parsed({{"XMEM_DEV", "/dev/xmem-a"}}).drives.dev == "/dev/xmem-a");
     CK(throws<std::runtime_error>([] { parsed({{"XMEM_PART", "p1,p2"}, {"XMEM_QUEUES", "0"}}); }, "XMEM_QUEUES"));
     CK(throws<std::runtime_error>([] { xmem::checked_parts({"a", ""}); }, "XMEM_PART"));
     uint32_t id = 0;

@@ -14,6 +14,9 @@ XMEM_PAGE=4096
 # Controller PCI address and first free queue ID, where sysfs lacks them (multipath), one per SSD in XMEM_PART's
 # order, comma-separated; an empty item, or none, takes sysfs's.
 # XMEM_NVME, XMEM_QID   (default: unset)
+# A claim's node (/dev/xmem-<uid>) in place of /dev/xmem, for the one partition in XMEM_PART on the claim's drive: the
+# partition's block device and the controller's resource0 are not opened, and XMEM_QID defaults to the claim's first id.
+# XMEM_DEV              (default: unset)
 # xmem::store: 1 runs an SSD played by the GPU over host RAM (70 us, 330 K IOPS, 680 MB/s); 0 or 1, not with XMEM_PART.
 # Its kernel never ends, so kernels must be loaded before it starts: set CUDA_MODULE_LOADING=EAGER (checked).
 XMEM_EMU=0
