@@ -1,0 +1,58 @@
+// Arm iii, the BaM class: xmem direct. GPU threads write the commands, ring the doorbells and poll the completions on
+// the GPU's reserved queues (xmem::device; XMEM_DEV: through a claim's node), each page by P2P into its slot of the
+// device's VRAM. Root. Reads only: every command is NVME_READ of a page of the plan, inside the range.
+#pragma once
+#include <cuda.h>
+
+#include "cuda_raii.h"
+#include "reader.h"
+#include "xmem/host.h"
+
+namespace vsearch {
+
+// Thread i of depth keeps one read in flight on queue i % nq: pages i, i + depth, ...
+__global__ void gpu_reads(xmem::cache c, const uint64_t* page, uint64_t n, unsigned depth, uint64_t page0, unsigned long long* failed)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= depth) return;
+    xmem::nvme_queue& q = c.dev.q[i % c.dev.nq];  // at most IDS threads per queue (depth <= nq * IDS)
+    for (uint64_t j = i; j < n; j += depth)
+        if (xmem::nvme_io(q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + (page0 + page[j]) * c.dev.lbas, c.dev.lbas,
+                          c.dev.bus[j], c.dev.bus[c.dev.slots + j])) {
+            atomicAdd(failed, 1ull);
+            return;
+        }
+}
+
+class gpu_reader : public reader {
+public:
+    gpu_reader(const xmem::drive_options& o, size_t pages, unsigned depth, uint64_t first)
+        : hw_(uint32_t(pages), 0, 0, nullptr, o), depth_(depth), page0_(first / PAGE), failed_(1)
+    {
+        if (xmem::page_bytes(hw_.get()) != PAGE) throw std::runtime_error("gpu: XMEM_PAGE must be 4096");
+        if (!depth || depth > hw_.get().dev.nq * xmem::IDS) throw std::runtime_error("gpu: VSEARCH_DEPTH from 1 to XMEM_QUEUES x 63");
+        xmem::arbiter::check_rt(cudaMemset(failed_.ptr, 0, sizeof(unsigned long long)), "gpu: clear the failure count");
+    }
+    const char* base() const override { return reinterpret_cast<const char*>(hw_.get().l1); }
+    void read(const plan& p, const uint64_t* dev_page) override
+    {
+        const uint64_t n = p.page.size();
+        gpu_reads<<<(depth_ + 127) / 128, std::min(depth_, 128u)>>>(hw_.get(), dev_page, n, depth_, page0_, failed_.ptr);
+        xmem::arbiter::check_rt(cudaDeviceSynchronize(), "gpu: read kernel");
+        unsigned long long failed = 0;
+        xmem::arbiter::check_rt(cudaMemcpy(&failed, failed_.ptr, sizeof failed, cudaMemcpyDeviceToHost), "gpu: failure count");
+        if (failed) throw std::runtime_error("gpu: " + std::to_string(failed) + " reads failed or timed out");
+        if (hw_.needs_p2p_flush())  // this GPU may show a completion before the data it follows
+            xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                               CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "gpu: flush peer writes");
+        drive_bytes = n * PAGE;
+    }
+
+private:
+    xmem::device hw_;
+    unsigned depth_;
+    uint64_t page0_;
+    xmem::arbiter::RtDeviceMem<unsigned long long> failed_;
+};
+
+}  // namespace vsearch

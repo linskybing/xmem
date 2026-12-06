@@ -29,6 +29,7 @@ build/tests/rdma_core        # path rdma without a NIC: options, uses, connectio
 build/tests/topology         # routes on fake sysfs trees
 build/tests/model            # the resource model on synthetic hosts; N readers against a grid; plan_policy
 build/tests/conformance      # the path contract on every XMEM_PATHS entry, and each path's throughput
+build/apps/vsearch/vsearch_host --selftest  # the vector-search application's packing, page list and recall scoring
 build/tests/split_run        # xmem::split::runner: a GPU kernel and a CPU loop sum one pinned host array exactly,
                              # and the division converges; then two GPU streams and a CPU loop under plan_policy
 ```

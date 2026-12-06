@@ -19,7 +19,7 @@ inc() { sed -nE 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]([^>"]+)[>"]
 code_of() { awk '{sub(/\/\/.*/, ""); print FILENAME ":" FNR ": " $0}' "$@"; }  # file:line: code, comments dropped
 lib=() code=()
 while IFS= read -r f; do lib+=("$f"); done < <(files 'include/*' | grep -E '\.(h|cuh|hpp)$')
-while IFS= read -r f; do code+=("$f"); done < <(files 'include/*' 'tests/*' 'bench/*' 'arbiter/*' 'tools/*' 'kernel/*' | grep -E '\.(h|cuh|hpp|cu|cpp|cc|cxx|c)$')
+while IFS= read -r f; do code+=("$f"); done < <(files 'include/*' 'tests/*' 'bench/*' 'arbiter/*' 'apps/*' 'tools/*' 'kernel/*' | grep -E '\.(h|cuh|hpp|cu|cpp|cc|cxx|c)$')
 [ ${#lib[@]} -gt 0 ] || { echo "rules: no library files found under include/"; exit 2; }
 
 core=(include/xmem/cache.cuh include/xmem/policy.cuh include/xmem/backend.h include/xmem/cuda_compat.h include/xmem/ptx.cuh)

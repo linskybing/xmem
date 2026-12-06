@@ -38,6 +38,7 @@ tools/               rdma_export.cpp: exports a region of host memory to rdma re
                      configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module; claim.h: a claim's limits (also tests/claim.cpp)
 arbiter/             node-level P2P issue point: arbiter/README.md
+apps/vsearch/        vector search with the vectors on a drive, one read path per arm (FAISS, liburing; `make vsearch`)
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD
 ```

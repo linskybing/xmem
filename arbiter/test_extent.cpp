@@ -58,6 +58,14 @@ static int run()
     check(!ex.command(0, {9, 0, 0, a, 131072, 0x02}, c), "a command over the largest transfer is rejected");
     check(!ex.command(0, {9, 0, 0, 7, 4096, 0x02}, c), "an unknown extent is rejected");
     check(!ex.command(1, {9, 0, 0, b, 4096, 0x00}, c), "an unknown opcode is rejected");
+    Extents hx(512, 65536, Memory::host);  // pinned host RAM: one bus address per 4 KiB page
+    const uint32_t h = hx.add({0, 3 * NVME_PAGE, {0x1000ull, 0x9000ull, 0x5000ull}});
+    hx.drive(0, {0, 64});
+    check(!hx.vram() && ex.vram() && hx.command(0, {1, 8, NVME_PAGE, h, 8192, 0x02}, c) && hx.pieces(c, p, 16) == 2 &&
+          p[0] == 0x9000ull && p[1] == 0x5000ull, "a host extent's pieces follow its 4 KiB pages");
+    bool refused = false;
+    try { hx.add({0, GPU_PAGE, {0x1000ull}}); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "a host extent with one address per 64 KiB is refused");
 
     puts("arbiter <-> issuer loop");
     std::istringstream in("depth 8\nclass read 65536 80000 0.06\ncalibrate 1\n");
