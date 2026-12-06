@@ -12,14 +12,15 @@
 
 namespace vsearch {
 
-// Thread i of depth keeps one read in flight on queue i % nq: pages i, i + depth, ...
+// depth threads share the queues in whole warps (xmem::warp_queue), each with one read in flight; the thread of rank r
+// reads pages r, r + depth, ... on queue r % nq.
 __global__ void gpu_reads(xmem::cache c, const uint64_t* page, uint64_t n, unsigned depth, uint64_t page0, unsigned long long* failed)
 {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= depth) return;
-    xmem::nvme_queue& q = c.dev.q[i % c.dev.nq];  // at most IDS threads per queue (depth <= nq * IDS)
-    for (uint64_t j = i; j < n; j += depth)
-        if (xmem::nvme_io(q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + (page0 + page[j]) * c.dev.lbas, c.dev.lbas,
+    unsigned r = 0;
+    xmem::nvme_queue* q = xmem::warp_queue(c.dev, depth, blockIdx.x * blockDim.x + threadIdx.x, r);
+    if (!q) return;
+    for (uint64_t j = r; j < n; j += depth)
+        if (xmem::nvme_io(*q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + (page0 + page[j]) * c.dev.lbas, c.dev.lbas,
                           c.dev.bus[j], c.dev.bus[c.dev.slots + j])) {
             atomicAdd(failed, 1ull);
             return;
@@ -42,7 +43,8 @@ public:
     void read(const plan& p, const uint64_t* dev_page) override
     {
         const uint64_t n = p.page.size();
-        gpu_reads<<<(depth_ + 127) / 128, std::min(depth_, 128u)>>>(hw_.get(), dev_page, n, depth_, page0_, failed_.get());
+        const unsigned nq = hw_.get().dev.nq, t = nq * xmem::warp_queue_threads(depth_, nq);
+        gpu_reads<<<(t + 127) / 128, std::min(t, 128u)>>>(hw_.get(), dev_page, n, depth_, page0_, failed_.get());
         xmem::arbiter::check_rt(cudaDeviceSynchronize(), "gpu: read kernel");
         if (*failed_) throw std::runtime_error("gpu: " + std::to_string(*failed_) + " reads failed or timed out");
         if (hw_.needs_p2p_flush())  // this GPU may show a completion before the data it follows

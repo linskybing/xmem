@@ -88,6 +88,25 @@ private:
 };
 static_assert(can_write<nvme_backend>, "the NVMe backend writes");
 
+// Threads per queue when depth GPU threads, one command each in flight, share nq queues in whole warps.
+__host__ __device__ inline unsigned warp_queue_threads(unsigned depth, unsigned nq)
+{
+    return ((depth + nq - 1) / nq + WARP - 1) / WARP * WARP;
+}
+
+// Thread i's queue of drive 0 in a grid of nq * warp_queue_threads(depth, nq) threads (depth >= 1) in blocks of whole
+// warps: queue j takes threads [j * per_q, (j + 1) * per_q), so the lanes of one warp never write two queues' doorbells
+// (docs/design.md, NVMe queues), and runs the first depth / nq of them (+1 for j < depth % nq); nullptr for the rest.
+// rank: the thread's place in [0, depth), with rank % nq its queue. At most IDS run per queue while depth <= nq * IDS.
+__device__ inline nvme_queue* warp_queue(const nvme_backend::state& s, unsigned depth, unsigned i, unsigned& rank)
+{
+    const unsigned per_q = warp_queue_threads(depth, s.nq), j = i / per_q, k = i % per_q;
+    if (j >= s.nq || k >= depth / s.nq + (j < depth % s.nq))
+        return nullptr;
+    rank = k * s.nq + j;
+    return &s.q[j];
+}
+
 // 4 KiB pieces of memory that n slots of 1 << shift bytes take (pages under 4 KiB share them).
 inline size_t pieces(uint32_t shift, size_t n) { return ((n << shift) + MPS - 1) / MPS; }
 

@@ -73,10 +73,11 @@ code_of "${code[@]}" | grep -E '\btake_unflushed\(' | grep -vE '^arbiter/(cpu_is
 code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|arb_server\.cu):' &&
   fail "skip_flush_for_timing() called above (only arb_server may, for ARB_FLUSH=0)"
 # Doorbells: the lanes of one warp write the doorbells of one queue per SSD (docs/design.md, NVMe queues). Reviewed:
-# nvme_backend.cuh (queue() per warp, flush() one thread), ssd io (whole warps per queue), the soft-controller tests.
+# nvme_backend.cuh (queue() per warp; warp_queue() whole warps per queue, for ssd io and apps/vsearch; flush() one
+# thread), the soft-controller tests.
 # A tripwire for new places that index the queue array, not a proof: a change inside these files needs its own review.
 code_of "${code[@]}" | grep -E '\b(dev|s)(\.|->)q *[[+]|nvme_queue *[&*] *[A-Za-z_]+ *= *[^;]*\[' |
-  grep -vE '^(include/xmem/nvme_backend\.cuh|bench/ssd\.cu|tests/(nvme_soft|cache_soft)\.cu):' &&
+  grep -vE '^(include/xmem/nvme_backend\.cuh|tests/(nvme_soft|cache_soft)\.cu):' &&
   fail "a GPU queue is picked above outside the reviewed places (one queue per warp)"
 [ $bad = 0 ] && echo "rules ok"
 exit $bad

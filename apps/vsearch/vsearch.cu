@@ -14,8 +14,9 @@
 //      VSEARCH_QPS (0: closed loop; else open loop, batch m arrives at m * BATCH / QPS s and its latency counts from then),
 //      VSEARCH_SYNTH (0; P: no index and no re-rank, each batch reads the pages of P uniform random vectors of
 //      VSEARCH_DIM (96) dims: the read phase alone), VSEARCH_DEPTH (reads in flight: io_uring entries, cpuq commands over
-//      XMEM_QUEUES queues, gpu threads; 256), VSEARCH_COPY (pages; records: uring and cpuq copy one vector per distinct
-//      candidate instead of its page), VSEARCH_CHUNK (pages per staged copy, 1024), VSEARCH_SQPOLL (uring: 1 = SQPOLL),
+//      XMEM_QUEUES queues, gpu threads over XMEM_QUEUES queues in whole warps, at most XMEM_QUEUES x 63; 256),
+//      VSEARCH_COPY (pages; records: uring and cpuq copy one vector per distinct candidate instead of its page),
+//      VSEARCH_CHUNK (pages per staged copy, 1024), VSEARCH_SQPOLL (uring: 1 = SQPOLL),
 //      VSEARCH_WAVE (arb: requests per wave, 512), VSEARCH_TOL (recall tie tolerance, 1e-5; recall.h),
 //      XMEM_QUEUES, XMEM_QID, XMEM_NVME, XMEM_DEV (a claim's node: gpu's queues, arb's pin), ARB_SOCK, ARB_TENANT (0),
 //      XMEM_LAT_DUMP (the batch latencies, us; bench/latency.h)
@@ -60,6 +61,7 @@
 #include "read_uring.h"
 #include "read_vram.h"
 #include "recall.h"
+#include "xmem/doorbell.h"
 #include "xmem/main.h"
 
 using namespace vsearch;
@@ -122,7 +124,7 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (s.arm == "cpuq") {
         const unsigned nq = xmem::checked_queues(s.o.queues, 1);
         if (s.ns.linux_queues < 0 && (s.o.qid.empty() || s.o.qid[0].empty())) throw std::runtime_error("set XMEM_QID: Linux's queue count is unknown");
-        const uint64_t qid0 = s.o.qid.empty() || s.o.qid[0].empty() ? uint64_t(s.ns.linux_queues) + 1 : xmem::u64_in(s.o.qid[0], "XMEM_QID", 1, 0xffff - nq + 1);
+        const uint64_t qid0 = s.o.qid.empty() || s.o.qid[0].empty() ? xmem_first_qid(uint32_t(s.ns.linux_queues)) : xmem::u64_in(s.o.qid[0], "XMEM_QID", 1, 0xffff - nq + 1);
         return std::make_unique<cpuq_reader>(s.ns, s.dev, s.first, s.len, s.cap, uint16_t(qid0), nq,
                                              std::min<unsigned>(xmem::IDS, (depth + nq - 1) / nq), chunk, how, l);
     }
