@@ -4,7 +4,7 @@
 //   bench_serve [SECONDS] [OUTSTANDING]     (1, 32); env ARB_LIVENESS_MS, ARB_SPIN_US as arb_server
 // prints per K in 1 4 16: serve,K,outstanding,requests_per_s,ns_per_request,p50_ns,p99_ns,p999_ns,cpu_ns_per_request
 //   ns_per_request: the arbiter's busy time per request; cpu_ns_per_request: its thread's CPU time per request;
-//   latency: push to pop as the client sees it
+//   latency: push to pop as the client sees it (its clock is read once per sweep over the rings)
 // then: idle,16,arbiter_cpu_s_per_s   (every tenant connected, none sending)
 // and with ARB_SPIN_US > 0: wake,1,1,p50_ns,p99_ns,p999_ns   (one request pushed while the server sleeps, to its completion)
 #include <sys/socket.h>

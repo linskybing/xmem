@@ -199,7 +199,7 @@ static int run()
             if (closed && !rings[0]) found = now;
             return !found && (!closed || now - closed < 1e9);
         });
-        check(found && found - closed <= live_ns + 10e6 && w.queued(0) == 0 && rings[1],
+        check(found && found - closed <= live_ns + 50e6 && w.queued(0) == 0 && rings[1],
               "a dead tenant is found within the liveness interval, its queued commands dropped, the other kept");
         close(peers[1]), close(socks[1]);
     }

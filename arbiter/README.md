@@ -70,7 +70,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
 | `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (100); a dead tenant is found within it, meanwhile at most `XRING` of its requests run. |
 | `ARB_NULL` | `arb_server`: 1 serves with the null issuer (pins as usual, no command reaches the drive) (0). |
-| `ARB_SPIN_US` | `arb_server`, `bench_serve`: microseconds the serving thread spins without work, with nothing queued or in flight, before it sleeps until a tenant pushes (0: never sleeps). Tenants that push without `wake()` (GPU-fed rings) wait up to `ARB_LIVENESS_MS` after such a sleep. |
+| `ARB_SPIN_US` | `arb_server`, `bench_serve`: microseconds the serving thread spins without work, with nothing queued or in flight, before it sleeps until a tenant pushes (0: never sleeps). A tenant that pushes without `wake()` (e.g. a GPU-fed ring) waits up to `ARB_LIVENESS_MS` after such a sleep. |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`). |
 
 ## Configuration
