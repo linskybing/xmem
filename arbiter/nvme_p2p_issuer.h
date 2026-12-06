@@ -115,24 +115,11 @@ inline void seed_nvme_pattern(const std::string& part, uint64_t seed_bytes, size
 // Striped multi-drive CpuP2P issuer over 1..DRIVES NVMe partitions bound to reserved GPU/arbiter queue ids.
 class MultiDriveCpuP2P : public Issuer {
 public:
-    MultiDriveCpuP2P(CUdevice dev, const std::vector<std::string>& parts, const std::string& nvme_given,
-                     unsigned nq, unsigned qd)
+    MultiDriveCpuP2P(const std::vector<std::string>& parts, const std::string& nvme_given, unsigned nq, unsigned qd)
         : min_drive_qd_(nq * qd)
     {
         if (parts.empty() || parts.size() > xmem::DRIVES)
             throw std::invalid_argument("nvme_p2p: 1..DRIVES partitions required");
-
-        int order = 0;
-        check_cu(cuDeviceGetAttribute(&order, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev),
-                 "gpu direct rdma ordering");
-        needs_p2p_flush_ = (order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER);
-        if (needs_p2p_flush_) {
-            int flush_opts = 0;
-            check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),
-                     "gpu direct rdma flush opts");
-            if (!(flush_opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST))
-                throw std::runtime_error("nvme_p2p: GPU lacks GPUDirect RDMA ordering and host flush");
-        }
 
         drives_.resize(parts.size());
         min_part_bytes_ = UINT64_MAX;
@@ -195,21 +182,19 @@ public:
         return drives_[sa.drive].issuer->submit(dc, now_ns);
     }
 
+    void kick() override
+    {
+        for (Drive& dr : drives_) dr.issuer->kick();
+    }
+
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         unsigned total = 0;
         const size_t nd = drives_.size();
-        for (size_t k = 0; k < nd && total < max; ++k) {
-            const size_t idx = (reap_next_ + k) % nd;
-            total += drives_[idx].issuer->reap(out + total, max - total, now_ns);
-        }
-        if (nd > 1) reap_next_ = (reap_next_ + 1) % nd;
-        if (total > 0 && needs_p2p_flush_) {
-            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
-                     "cuFlushGPUDirectRDMAWrites");
-        }
-        return total;
+        for (size_t k = 0, d = reap_next_; k < nd && total < max; ++k, d = d + 1 == nd ? 0 : d + 1)
+            total += drives_[d].issuer->take_unflushed(out + total, max - total, now_ns);
+        if (++reap_next_ == nd) reap_next_ = 0;
+        return drives_[0].issuer->flushed(total);  // one flush for all drives: they all write into the current context's GPU
     }
 
     unsigned errors() const override
@@ -241,7 +226,6 @@ private:
     unsigned total_qd_ = 0;
     unsigned min_drive_qd_ = 0;
     size_t reap_next_ = 0;
-    bool needs_p2p_flush_ = false;
     std::vector<Drive> drives_;
 };
 

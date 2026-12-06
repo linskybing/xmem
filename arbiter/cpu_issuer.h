@@ -3,21 +3,26 @@
 // per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
+// On a GPU without GPUDirect RDMA write ordering reap flushes the peer writes before it returns completions, so
+// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed. One SQ doorbell
+// write per queue and kick().
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "cuda_raii.h"
 #include "extent.h"
 #include "issuer.h"
+#include "queue_pair.h"
 #include "xmem/host.h"  // xmem_host, xmem_queue, XMEM_HOST, XMEM_QUEUE, QD, IDS, NVME_* opcodes
 
 namespace xmem::arbiter {
@@ -30,6 +35,8 @@ public:
            uint32_t lba_bytes, const Extents& ex)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
     {
+        if (!lba_bytes)
+            throw std::invalid_argument("cpu issuer: an LBA size of 0");
         try {
             setup(bdf, dma, qid0, nq, depth);
         } catch (...) {  // the destructor does not run for a constructor that throws
@@ -43,7 +50,8 @@ public:
 
     // Bus addresses (per 64 KiB) of len bytes of VRAM, pinned for the drive under the issuer's file: pin, memory this
     // process exported as vfd (mapped at va); adopt, the pins of another /dev/xmem file (a tenant's), which move here.
-    // Either way the addresses come from the kernel, never from a tenant.
+    // Either way the addresses come from the kernel, never from a tenant. claim: the uid of the claim the adopted pins
+    // stay charged to ("" for /dev/xmem).
     std::vector<uint64_t> pin(int vfd, uint64_t va, uint64_t len) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
@@ -52,12 +60,13 @@ public:
             throw std::runtime_error("cpu issuer: pin VRAM: " + std::string(strerror(errno)));
         return bus;
     }
-    std::vector<uint64_t> adopt(int xfd, uint64_t len) const
+    std::vector<uint64_t> adopt(int xfd, uint64_t len, std::string& claim) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
         xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}};
         if (len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
             throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
+        claim.assign(a.uid, strnlen(a.uid, sizeof a.uid));
         return bus;
     }
 
@@ -65,7 +74,8 @@ public:
     {
         Q* q = nullptr;
         for (unsigned i = 0; i < q_.size() && !q; i++) {  // round robin over queues with a free id
-            Q& t = q_[next_++ % q_.size()];
+            Q& t = q_[next_];
+            if (++next_ == q_.size()) next_ = 0;
             if (!t.free.empty()) q = &t;
         }
         if (!q)
@@ -84,54 +94,79 @@ public:
             memcpy(q->list[id], piece + 1, (n - 1) * sizeof(uint64_t));
             prp2 = q->list_bus[id];
         }
-        uint32_t* e = q->sq + 16ul * q->tail;
-        memset(e, 0, 64);
+        uint32_t* e = q->entry();
         e[0] = uint32_t(c.op) | id << 16;
         e[1] = nsid_;
         e[6] = uint32_t(piece[0]), e[7] = uint32_t(piece[0] >> 32);
         e[8] = uint32_t(prp2), e[9] = uint32_t(prp2 >> 32);
         e[10] = uint32_t(c.lba), e[11] = uint32_t(c.lba >> 32);
         e[12] = c.bytes / lba_bytes_ - 1;
-        q->tail = (q->tail + 1) % QD;
         q->cmd[id] = c;
         q->sent[id] = now_ns;
-        std::atomic_thread_fence(std::memory_order_release);
-        *q->sq_db = q->tail;  // shortcut: one doorbell per command; batch per step once measured
         return true;
     }
+    void kick() override
+    {
+        for (Q& q : q_) q.kick();
+    }
 
-    unsigned reap(Done* out, unsigned max, double now_ns) override
+    unsigned reap(Done* out, unsigned max, double now_ns) override { return flushed(take_unflushed(out, max, now_ns)); }
+    // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
+    // (MultiDriveCpuP2P: one flush covers all its drives)
+    unsigned take_unflushed(Done* out, unsigned max, double now_ns)
     {
         unsigned n = 0;
-        for (Q& q : q_) {
-            unsigned got = 0;
-            while (n < max) {
-                const uint32_t dw3 = q.cq[q.head * 4 + 3];
-                if ((dw3 >> 16 & 1) != q.phase)
-                    break;
-                const unsigned id = dw3 & 0xffff;
-                const uint16_t status = uint16_t(dw3 >> 17);
-                if (++q.head == QD) q.head = 0, q.phase ^= 1;
-                got++;
+        for (Q& q : q_)
+            q.reap(max - n, [&](unsigned id, uint16_t status) {
                 if (id >= depth_ || !q.busy[id])  // the real command is unknown: its count and budget would leak for good
                     throw std::runtime_error("cpu issuer: a completion for no command in flight; the controller is not trusted");
                 q.busy[id] = 0;
                 errors_ += status != 0;
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
-            }
-            if (got)
-                *q.cq_db = q.head;
+            });
+        return n;
+    }
+    // n completions just taken, returned once their data are visible to the GPU
+    unsigned flushed(unsigned n)
+    {
+        if (n && flush_ && !timing_only_) {  // else a GPU consumer could see a completion before its data
+            const auto t0 = std::chrono::steady_clock::now();
+            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                     "cuFlushGPUDirectRDMAWrites");
+            flush_ns_ += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+            flushes_++;
         }
         return n;
     }
     unsigned errors() const override { return errors_; }
+
+    // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
+    // completion before its data have landed.
+    void skip_flush_for_timing() { timing_only_ = true; }
+    bool needs_flush() const { return flush_; }
+    unsigned long long flushes() const { return flushes_; }
+    double flush_ns() const { return flush_ns_; }
 
 private:
     void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth)
     {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
+        CUdevice dev = 0;
+        int order = 0;
+        check_cu(cuCtxGetDevice(&dev), "cpu issuer: current CUDA device");
+        check_cu(cuDeviceGetAttribute(&order, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev),
+                 "gpu direct rdma ordering");
+        flush_ = order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;
+        if (flush_) {
+            int flush_opts = 0;
+            check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),
+                     "gpu direct rdma flush opts");
+            if (!(flush_opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST))
+                throw std::runtime_error("cpu issuer: GPU lacks GPUDirect RDMA ordering and host flush");
+        }
         xm_ = open("/dev/xmem", O_RDWR);
         if (xm_ < 0)
             throw std::runtime_error("cpu issuer: open /dev/xmem");
@@ -194,12 +229,8 @@ private:
             free(host_), host_ = nullptr;
     }
 
-    struct Q {
+    struct Q : QueuePair<QD> {  // at most depth <= IDS = QD - 1 ids in flight
         uint16_t qid = 0;
-        uint32_t* sq = nullptr;
-        const volatile uint32_t* cq = nullptr;
-        volatile uint32_t *sq_db = nullptr, *cq_db = nullptr;
-        unsigned tail = 0, head = 0, phase = 1;
         std::vector<uint64_t*> list;
         std::vector<uint64_t> list_bus;
         std::vector<unsigned> free;
@@ -215,7 +246,9 @@ private:
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
     uint8_t* host_ = nullptr;
-    bool host_pinned_ = false;
+    bool host_pinned_ = false, flush_ = false, timing_only_ = false;
+    unsigned long long flushes_ = 0;
+    double flush_ns_ = 0;
     std::vector<Q> q_;
 };
 

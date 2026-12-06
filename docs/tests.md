@@ -5,7 +5,8 @@ the GPU tests on the CPU-played controller and on the store without an SSD and w
 
 ```sh
 sudo build/tests/pins 64 [BDF]  # bus addresses of pinned VRAM and host pages, and refused requests (needs the modules);
-                             # with an NVMe controller's BDF, a claim's pin adopted from its node, uid and EBUSY
+                             # with an NVMe controller's BDF, a claim's pin adopted from its node, uid and EBUSY, and
+                             # a pin through a claim node (no queues) by the sudo user without privileges, adopted
 sudo build/tests/claim_node BDF  # claims: create, list, destroy and their refusals; a claim node's drive, budgets,
                              # queue ids and doorbell pages (needs xmem.ko and the NVMe controller at BDF; no I/O)
 build/tests/claim            # the claim limits xmem.ko checks (kernel/claim.h), no device
@@ -61,15 +62,24 @@ Benchmarks:
 
 ```sh
 sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and random reads on XMEM_PART
+sudo -E build/bench/ssd io DEPTH SECONDS FIRST LEN [WARM]   # per-read latency on the GPU's queues, cache off, reads only, in [FIRST, FIRST + LEN)
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
 build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies
 build/bench/ring LANES READS PAGES LAT_NS MBPS BATCH REPS   # the Level A ring against the path emulator used directly (page size: XMEM_PAGE)
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
-sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT
+sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT, per-read latency
+sudo -E build/bench/ssd_cpu ... host          # the same queue into pinned host RAM, each read then copied to VRAM; bytes copied
+                                              # (neither mode flushes GPUDirect RDMA writes; see its header)
 ```
 
 `XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
+
+Per-request latency (`ssd io`, `ssd_cpu`, and the other programs that name `bench/latency.h`) is printed as p50 / p99 / p99.9 in
+microseconds; `XMEM_LAT_DUMP=FILE` also writes every sample (float32, in completion order) and `XMEM_LAT_SAMPLES` sizes
+the store before the run (2^24; a run that needs more prints nan percentiles). The loops are closed (a request goes out when an
+earlier one completes), so the tail an open-loop client would see is understated (coordinated omission). `ssd io` times
+on the GPU's global timer, whose update step depends on the GPU (the dump shows it).
 
 Validation on hardware, in order:
 

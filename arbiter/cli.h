@@ -14,6 +14,7 @@ namespace xmem::arbiter::cli {
 
 inline double now_ns() { return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+#ifdef __linux__  // CPU affinity is Linux's; the clock also serves the host-only benchmark elsewhere
 // The calling thread on cpu.
 inline void pin_to(unsigned cpu)
 {
@@ -45,5 +46,6 @@ inline std::vector<unsigned> cpus(const char* name, size_t n)
                                  " given or allowed");
     return v;
 }
+#endif
 
 }  // namespace xmem::arbiter::cli

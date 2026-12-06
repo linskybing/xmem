@@ -2,9 +2,17 @@
 // but submits, rings the doorbell and polls completions itself (SQ and CQ in pinned host RAM). It separates what P2P
 // gives (no DRAM traffic for the data) from what GPU initiation gives. Reads only. Run as root; environment as
 // include/xmem/host.h: XMEM_PART (partition or namespace), XMEM_NVME / XMEM_QID where sysfs lacks them.
-//   ssd_cpu BYTES DEPTH SECONDS FIRST LEN    random BYTES-sized reads (4 KiB..64 KiB, a power of two) at DEPTH in
-//                                           flight (<= 63) from [FIRST, FIRST + LEN) bytes of the device; prints CSV:
-//                                           bytes,depth,seconds,reads,iops,gbps,errors,check
+//   ssd_cpu BYTES DEPTH SECONDS FIRST LEN [DEST]
+//        random BYTES-sized reads (4 KiB..64 KiB, a power of two) at DEPTH in flight (<= 63) from [FIRST, FIRST + LEN)
+//        bytes of the device. DEST vram (default): by P2P into the pinned VRAM buffers. DEST host: the same queue reads
+//        into pinned host RAM and each read is then copied to its VRAM buffer (cuMemcpyHtoDAsync on one stream), the
+//        polled user-space queue + copy path; the only difference is that bounce. Neither flushes GPUDirect RDMA writes:
+//        on a GPU without their ordering a vram read's completion may come before a kernel could see its bytes (arb_server
+//        pays that flush), while a host read's copy is ordered by its stream. Prints CSV:
+//        bytes,depth,seconds,reads,iops,gbps,errors,check,p50_us,p99_us,p999_us,host_bytes
+// Latency per read of the timed run: from writing its SQ entry (its doorbell follows the batch) to its completion entry
+// seen (vram) or its copy seen done (host), closed loop (XMEM_LAT_SAMPLES, XMEM_LAT_DUMP: bench/latency.h). host_bytes:
+// bytes copied from host RAM to VRAM (each one also written into host RAM by the drive); 0 for vram.
 // "check" compares 8 reads landed in VRAM with pread(O_DIRECT) of the same bytes (mismatching reads; 0 = all equal); the
 // buffers start as a pattern, so a read that never landed is caught even where the device holds zeros.
 #include <cuda.h>
@@ -25,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "latency.h"
 #include "xmem/host.h"
 #include "xmem/main.h"
 
@@ -33,8 +42,12 @@ using namespace xmem;
 
 static int run(int argc, char** argv)
 {
-    if (argc != 6)
-        fail("usage: ssd_cpu BYTES DEPTH SECONDS FIRST LEN");
+    if (argc != 6 && argc != 7)
+        fail("usage: ssd_cpu BYTES DEPTH SECONDS FIRST LEN [vram|host]");
+    const std::string dest = argc == 7 ? argv[6] : "vram";
+    if (dest != "vram" && dest != "host")
+        fail("DEST vram or host");
+    const bool to_host = dest == "host";
     const uint64_t bytes = u64_in(argv[1], "BYTES", 4096, 65536), first = u64_in(argv[4], "FIRST"), len = u64_in(argv[5], "LEN", bytes);
     const unsigned depth = u64_in(argv[2], "DEPTH", 1, IDS);
     const double seconds = f64_in(argv[3], "SECONDS", 0);
@@ -85,8 +98,8 @@ static int run(int argc, char** argv)
         fail("fill VRAM");
     auto vaddr = [&](uint64_t off) { return vbus[off >> 16] + (off & 0xffff); };
 
-    // Host RAM: SQ page, CQ page, one PRP list page per buffer.
-    const size_t hpages = 2 + depth, hlen = hpages * 4096;
+    // Host RAM: SQ page, CQ page, one PRP list page per buffer; for DEST host then the DEPTH read buffers.
+    const size_t hpages = 2 + depth + (to_host ? depth * bytes / 4096 : 0), hlen = hpages * 4096;
     uint8_t* host = (uint8_t*) aligned_alloc(4096, hlen);
     if (!host)
         fail("host RAM");
@@ -98,11 +111,17 @@ static int run(int argc, char** argv)
     uint32_t* sq = reinterpret_cast<uint32_t*>(host);
     const volatile uint32_t* cq = reinterpret_cast<const uint32_t*>(host + 4096);
     const unsigned pieces = bytes / 4096;
+    uint8_t* hbuf = host + 4096ul * (2 + depth);
+    if (to_host && cuMemHostRegister(hbuf, depth * bytes, 0))
+        fail("register the host read buffers with CUDA");
+    auto piece = [&](unsigned b, unsigned k) {  // bus address of 4 KiB piece k of buffer b
+        return to_host ? hbus[2 + depth + (size_t) b * pieces + k] : vaddr((uint64_t) b * bytes + 4096ull * k);
+    };
     std::vector<uint64_t> prp2(depth);
     for (unsigned b = 0; b < depth; b++) {
         uint64_t* list = reinterpret_cast<uint64_t*>(host + 4096ul * (2 + b));
         for (unsigned k = 1; k < pieces; k++)
-            list[k - 1] = vaddr((uint64_t) b * bytes + 4096ull * k);
+            list[k - 1] = piece(b, k);
         prp2[b] = pieces == 1 ? 0 : pieces == 2 ? list[0] : hbus[2 + b];
     }
 
@@ -126,18 +145,30 @@ static int run(int argc, char** argv)
     if (ioctl(xm, XMEM_QUEUE, &x))
         fail("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
 
+    CUstream cs = nullptr;
+    std::vector<CUevent> copied(to_host ? depth : 0);
+    if (to_host && cuStreamCreate(&cs, CU_STREAM_NON_BLOCKING))
+        fail("copy stream");
+    for (CUevent& e : copied)
+        if (cuEventCreate(&e, CU_EVENT_DISABLE_TIMING))
+            fail("copy event");
+
     std::mt19937_64 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, so runs read the same offsets
     const uint64_t slots = len / bytes;
     std::vector<uint64_t> at(depth);
+    std::vector<double> sent(depth);
+    xmem::bench::samples lat(xmem::bench::sample_room());
+    auto now_us = [] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     unsigned tail = 0, head = 0, phase = 1;
     unsigned long long reads = 0, errors = 0;
     auto submit = [&](unsigned b) {  // buffer b doubles as the command id
+        sent[b] = now_us();
         at[b] = first + rng() % slots * bytes;
         uint32_t* e = sq + 16ul * tail;
         memset(e, 0, 64);
         e[0] = NVME_READ | b << 16;
         e[1] = nsid;
-        const uint64_t p1 = vaddr((uint64_t) b * bytes);
+        const uint64_t p1 = piece(b, 0);
         e[6] = (uint32_t) p1, e[7] = p1 >> 32, e[8] = (uint32_t) prp2[b], e[9] = prp2[b] >> 32;
         const uint64_t l = lba0 + at[b] / lba;
         e[10] = (uint32_t) l, e[11] = l >> 32, e[12] = bytes / lba - 1;
@@ -148,32 +179,56 @@ static int run(int argc, char** argv)
             submit(b);
         std::atomic_thread_fence(std::memory_order_release);
         *sq_db = tail;
-        unsigned inflight = depth;
+        unsigned inflight = depth, rung = tail, copying = 0, oldest = 0;
+        std::vector<unsigned> fifo(depth);  // buffers being copied, oldest first: one stream finishes them in order
         const auto t0 = std::chrono::steady_clock::now();
         bool stop = false;
+        auto landed = [&](unsigned b) {  // b's bytes are where the reader wants them: counted, and b reused
+            reads += count;
+            if (count)
+                lat.add(float(now_us() - sent[b]));
+            if (!stop)
+                submit(b);
+            else
+                inflight--;
+        };
         while (inflight) {
-            unsigned n = 0;
+            unsigned n = 0, m = 0;
             for (;; n++) {
                 const uint32_t dw3 = cq[head * 4 + 3];
                 if ((dw3 >> 16 & 1) != phase)
                     break;
                 const unsigned b = dw3 & 0xffff;
                 errors += (dw3 >> 17) != 0 || b >= depth;
-                reads += count;
                 if (++head == QD)
                     head = 0, phase ^= 1;
-                if (!stop && b < depth)
-                    submit(b);
+                if (b >= depth)
+                    reads += count, inflight--;
+                else if (!to_host || dw3 >> 17)
+                    landed(b);
+                else if (cuMemcpyHtoDAsync(vram + (uint64_t) b * bytes, hbuf + (size_t) b * bytes, bytes, cs) ||
+                         cuEventRecord(copied[b], cs))
+                    fail("copy to VRAM");
                 else
-                    inflight--;
+                    fifo[(oldest + copying++) % depth] = b;
             }
-            if (n) {
+            for (; copying; m++, copying--, oldest = (oldest + 1) % depth) {
+                const CUresult e = cuEventQuery(copied[fifo[oldest]]);
+                if (e == CUDA_ERROR_NOT_READY)
+                    break;
+                if (e)
+                    fail("copy to VRAM");
+                landed(fifo[oldest]);
+            }
+            if (n)
                 *cq_db = head;
+            if (tail != rung) {
                 std::atomic_thread_fence(std::memory_order_release);
-                if (!stop)
-                    *sq_db = tail;
-                stop = stop || std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= secs;
+                rung = tail;
+                *sq_db = tail;
             }
+            if (n || m)
+                stop = stop || std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= secs;
         }
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
@@ -190,7 +245,9 @@ static int run(int argc, char** argv)
         check += dfd < 0 || !al || pread(dfd, al, bytes, static_cast<off_t>(at[b])) != static_cast<ssize_t>(bytes) || memcmp(al, a.data(), bytes) != 0;
     }
     const double n = static_cast<double>(reads), b = static_cast<double>(bytes);
-    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, n / t, n * b / t / 1e9, errors, check);
+    const xmem::bench::pct p = xmem::bench::summarize(lat, xmem::env_str("XMEM_LAT_DUMP"));
+    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u,%.1f,%.1f,%.1f,%llu\n", (unsigned long long) bytes, depth, t, reads, n / t,
+           n * b / t / 1e9, errors, check, p.p50, p.p99, p.p999, to_host ? reads * bytes : 0ull);
     close(xm);  // deletes the queue before the memory it uses is unpinned
     close(blk);
     return errors || check;

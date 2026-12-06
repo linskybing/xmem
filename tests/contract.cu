@@ -91,11 +91,12 @@ private:
 static_assert(xmem::can_write<image_backend> && xmem::can_read_ahead<image_backend>, "write and read-ahead detected");
 
 // The same device without writes or read-ahead (backend.h's optional capabilities).
-struct image_reader : private image_backend {
-    using image_backend::state;
-    using image_backend::ticket;
-    using image_backend::submit_read;
-    using image_backend::wait;
+// Forwarders, not a private base: GCC before 12 makes the traits' access check on a private base a hard error.
+struct image_reader {
+    using state = image_backend::state;
+    using ticket = image_backend::ticket;
+    __device__ static ticket submit_read(const state& s, uint64_t page, uint32_t slot) { return image_backend::submit_read(s, page, slot); }
+    __device__ static unsigned wait(const state& s, ticket t) { return image_backend::wait(s, t); }
 };
 static_assert(!xmem::can_write<image_reader> && !xmem::can_read_ahead<image_reader>, "a reader detected as one");
 

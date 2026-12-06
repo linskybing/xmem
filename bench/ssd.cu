@@ -6,6 +6,14 @@
 //   ssd rand PAGES L1 L2 THREADS READS HOT
 //                                random 8-byte reads, HOT% from a set that fits L1, the rest uniform;
 //                                prints CSV: pages,l1,l2,threads,reads,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,error
+//   ssd io DEPTH SECONDS FIRST LEN [WARM]
+//                                per-read latency with the cache off, reads only: DEPTH GPU threads (at most XMEM_QUEUES x
+//                                63) each keep one XMEM_PAGE read in flight on queue thread % XMEM_QUEUES, into a slot of
+//                                their own, pages uniform in [FIRST, FIRST + LEN) bytes of the one partition of XMEM_PART
+//                                (XMEM_DEV: through a claim's node); WARM seconds (2) first, then SECONDS measured;
+//                                latency: GPU global timer from asking for a command id to the completion, per read that
+//                                completes in the window (closed loop; XMEM_LAT_SAMPLES, XMEM_LAT_DUMP: bench/latency.h);
+//                                prints CSV: page,depth,first,len,seconds,reads,iops,p50_us,p99_us,p999_us,errors
 #include <fcntl.h>
 
 #include <cerrno>
@@ -15,6 +23,7 @@
 #include <memory>
 
 #include "xmem/options.h"
+#include "latency.h"
 #include "../tests/softnvme.h"
 #include "xmem/host.h"
 #include "xmem/main.h"
@@ -50,11 +59,82 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
     atomicAdd(sum, (unsigned long long) s);  // keeps the reads
 }
 
+// One clock origin for all threads (the first to start sets it); completions at [origin + warm, + run) are counted.
+__global__ void io_reads(xmem::cache c, unsigned depth, uint64_t page0, uint64_t span, uint64_t warm_ns, uint64_t run_ns,
+                         unsigned long long* origin, float* lat, unsigned long long room, unsigned long long* done,
+                         unsigned long long* failed)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= depth)
+        return;
+    const unsigned long long t = xmem::now(), o = atomicCAS(origin, 0ull, t);
+    const uint64_t m0 = (o ? o : t) + warm_ns, m1 = m0 + run_ns;
+    xmem::nvme_queue& q = c.dev.q[i % c.dev.nq];  // at most IDS threads per queue (DEPTH <= nq * IDS)
+    uint64_t x = i * 0x9E3779B97F4A7C15ull + 1;
+    for (uint64_t t1 = t; t1 < m1;) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        const uint64_t page = page0 + (x >> 8) % span, t0 = xmem::now();
+        const unsigned st = xmem::nvme_io(q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + page * c.dev.lbas, c.dev.lbas,
+                                          c.dev.bus[i], c.dev.bus[c.dev.slots + i]);
+        t1 = xmem::now();
+        if (st) {
+            atomicAdd(failed, 1ull);
+            return;
+        }
+        if (t1 >= m0 && t1 < m1) {
+            const unsigned long long k = atomicAdd(done, 1ull);
+            if (k < room)
+                lat[k] = (t1 - t0) * 1e-3f;
+        }
+    }
+}
+
+static int io(int argc, char** argv)
+{
+    if (argc != 6 && argc != 7)
+        throw std::runtime_error("usage: ssd io DEPTH SECONDS FIRST LEN [WARM]");
+    if (!xmem::env_str("XMEM_SOFT").empty())
+        throw std::runtime_error("ssd io: a real SSD only (unset XMEM_SOFT)");
+    const xmem::drive_options o = xmem::drive_options::from_env();
+    const std::vector<std::string> parts = xmem::checked_parts(o.parts);
+    if (parts.size() != 1)
+        throw std::runtime_error("ssd io: set XMEM_PART to one partition");
+    const xmem::namespace_info ns = xmem::probe("/sys", parts[0], o.nvme.empty() ? "" : o.nvme[0]);
+    const uint64_t page = uint64_t{1} << xmem::page_shift_of(o.page), first = xmem::u64_in(argv[4], "FIRST"),
+                   len = xmem::u64_in(argv[5], "LEN", page);
+    const double secs = xmem::f64_in(argv[3], "SECONDS", 1e-3), warm = argc == 7 ? xmem::f64_in(argv[6], "WARM", 0) : 2;
+    if (first % page || first + len < first || first + len > ns.bytes)
+        throw std::runtime_error("ssd io: FIRST a multiple of XMEM_PAGE, [FIRST, FIRST + LEN) inside " + parts[0]);
+    const unsigned nq = xmem::checked_queues(o.queues, 1), depth = xmem::u64_in(argv[2], "DEPTH", 1, nq * xmem::IDS);
+    xmem::device hw(depth, 0, 0, nullptr, o);  // L1 = one slot per thread; no page table (the cache is not used)
+    const xmem::cache& c = hw.get();
+    const size_t room = xmem::bench::sample_room();
+    float* lat;
+    unsigned long long* n;  // origin, done, failed
+    if (cudaMalloc(&lat, room * sizeof(float)) || cudaMallocManaged(&n, 3 * sizeof(*n)))
+        throw std::runtime_error("ssd io: GPU memory for the samples");
+    n[0] = n[1] = n[2] = 0;
+    io_reads<<<(depth + 127) / 128, std::min(depth, 128u)>>>(c, depth, first / page, len / page, uint64_t(warm * 1e9),
+                                                             uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2);
+    if (cudaError_t e = cudaDeviceSynchronize())
+        throw std::runtime_error(std::string("kernel: ") + cudaGetErrorString(e));
+    xmem::bench::samples s(room);
+    s.n = n[1];
+    if (cudaMemcpy(s.v.data(), lat, std::min<uint64_t>(s.n, room) * sizeof(float), cudaMemcpyDeviceToHost))
+        throw std::runtime_error("ssd io: copy the samples");
+    const xmem::bench::pct p = xmem::bench::summarize(s, xmem::env_str("XMEM_LAT_DUMP"));
+    printf("%llu,%u,%llu,%llu,%.3f,%llu,%.0f,%.1f,%.1f,%.1f,%llu\n", (unsigned long long) page, depth, (unsigned long long) first,
+           (unsigned long long) len, secs, n[1], n[1] / secs, p.p50, p.p99, p.p999, n[2]);
+    return n[2] ? 1 : 0;
+}
+
 static int run(int argc, char** argv)
 {
+    if (argc > 1 && strcmp(argv[1], "io") == 0)
+        return io(argc, argv);
     const char* mode = argc > 2 ? argv[1] : "";
     if (strcmp(mode, "fill") != 0 && strcmp(mode, "check") != 0 && strcmp(mode, "rand") != 0) {
-        fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT]\n");
+        fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT], or ssd io DEPTH SECONDS FIRST LEN [WARM]\n");
         return 2;
     }
     const uint64_t pages = xmem::arg_u64(argc, argv, 2, 0);

@@ -1,26 +1,21 @@
-// Tests of the tenant rings, the extent checks and the arbiter <-> issuer loop (ring.h, extent.h, issuer.h), with a fake
-// issuer. No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
+// Tests of the tenant rings, the extent checks, the arbiter <-> issuer loop (ring.h, extent.h, issuer.h, xproc.h) with
+// the null issuer, and the CPU issuer's queue pair with fake doorbells (queue_pair.h). No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
 #include <cstdio>
-#include <deque>
 #include <memory>
 #include "config.h"
 #include "extent.h"
 #include "issuer.h"
+#include "queue_pair.h"
+#include "xproc.h"
 #include "xmem/main.h"
 
 using namespace xmem::arbiter;
 static int fails = 0;
 static void check(bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
 
-struct FakeIssuer : Issuer {  // completes every command on the next reap
-    std::deque<Cmd> q;
-    bool submit(const Cmd& c, double) override { q.push_back(c); return true; }
-    unsigned reap(Done* out, unsigned max, double) override
-    {
-        unsigned n = 0;
-        for (; n < max && !q.empty(); n++) { out[n] = Done{q.front(), 1000, 0}; q.pop_front(); }
-        return n;
-    }
+struct Stuck : Issuer {  // never completes: the tenant's commands pile up at the arbiter
+    bool submit(const Cmd&, double) override { return true; }
+    unsigned reap(Done*, unsigned, double) override { return 0; }
     unsigned errors() const override { return 0; }
 };
 
@@ -68,13 +63,50 @@ static int run()
     std::istringstream in("depth 8\nclass read 65536 80000 0.06\ncalibrate 1\n");
     Config cf = parse_config(in);
     Wfq q(cf, {1, 1});
-    FakeIssuer is;
+    struct Kicks : NullIssuer {
+        unsigned kicks = 0, unsent = 0, worst = 0;  // commands submitted since the last kick, the most in one batch
+        bool submit(const Cmd& c, double t) override { unsent++; return NullIssuer::submit(c, t); }
+        void kick() override { kicks++, worst = std::max(worst, unsent), unsent = 0; }
+    } is;
     for (int i = 0; i < 20; i++) { Cmd x; ex.command(i % 2, {uint64_t(i), 0, 0, i % 2 ? b : a, 4096, 0x02}, x); q.enqueue(x); }
     unsigned done = 0;
     for (int round = 0; round < 10; round++)
         step(q, is, round * 1e5, [&](const Done&) { done++; });
     check(done == 20 && q.inflight() == 0, "every command is sent and completed, the arbiter's in-flight count returns to 0");
+    check(is.kicks == 3 && is.worst == 8 && is.unsent == 0, "one kick per step that sent commands, after its whole batch (8 = the depth)");
     check(!q.enqueue({0, 0x01, 0, 4096, a, 0, 0}), "a write with read classes only is refused by the arbiter (extent checks passed it)");
+
+    puts("queue pair: one doorbell write per batch");
+    {
+        struct Bell { unsigned writes = 0; uint32_t value = 0; void operator=(uint32_t v) { writes++, value = v; } };
+        constexpr unsigned D = 8;
+        uint32_t sq[16 * D] = {}, cq[4 * D] = {};
+        Bell sdb, cdb;
+        QueuePair<D, Bell> qp;
+        qp.sq = sq, qp.cq = cq, qp.sq_db = &sdb, qp.cq_db = &cdb;
+        bool quiet = true, once = true, reaped = true;
+        unsigned total = 0;
+        for (unsigned batch = 0; batch < 100; batch++) {  // batches of 1 .. D - 1 commands: the SQ and CQ wrap many times
+            const unsigned n = 1 + batch % (D - 1), w = sdb.writes;
+            for (unsigned i = 0; i < n; i++) qp.entry()[0] = 0x02 | (total + i) % D << 16;
+            quiet = quiet && sdb.writes == w;
+            qp.kick();
+            qp.kick();
+            once = once && sdb.writes == w + 1 && sdb.value == (total + n) % D;
+            const unsigned c = cdb.writes;
+            for (unsigned i = 0; i < n; i++) {  // the controller's completions, phase 1 on even passes over the CQ
+                const unsigned k = total + i;
+                cq[k % D * 4 + 3] = k % D | (k / D % 2 ? 0u : 1u) << 16;
+            }
+            unsigned seen = 0;
+            while (qp.reap(3, [&](unsigned id, uint16_t st) { reaped = reaped && id == (total + seen++) % D && !st; })) {}
+            reaped = reaped && seen == n && cdb.writes == c + (n + 2) / 3 && cdb.value == (total + n) % D;
+            total += n;
+        }
+        check(quiet, "adding entries writes no doorbell");
+        check(once, "kick writes the tail once for the whole batch, and nothing when no entry was added");
+        check(reaped, "completions come in order across wraps, one CQ head write per reap that took any");
+    }
 
     puts("serve: tenants are not trusted");
     {
@@ -84,7 +116,7 @@ static int run()
         for (int i = 0; i < 2; i++) own.emplace_back(new TenantRings<N>()), t.push_back(own.back().get());
         std::vector<TenantStats> st(2);
         Wfq w(cf, {1, 1});
-        FakeIssuer fi;
+        NullIssuer fi;
         t[0]->req.tail = t[0]->req.head.load() + (1ull << 62);  // a bogus tail: the ring reads as full of garbage forever
         for (unsigned i = 0; i < N; i++) t[1]->req.push({i, 0, 0, b, 4096, 0x02});
         serve(t, ex, w, fi, 0, st);
@@ -95,24 +127,81 @@ static int run()
         serve(t, ex, w, fi, 1, st);
         for (Cpl x; t[1]->cpl.pop(x);) got += x.status == 0;
         check(got == N, "the other tenant's commands all complete meanwhile");
-        check(st[0].lost == N, "a full completion ring loses (and counts) completions, never stalls the server");
+        check(st[0].rejected == N && st[0].lost == 0, "a tenant whose completion ring is full is not read: nothing taken, nothing lost");
+        for (Cpl x; t[0]->cpl.pop(x);) {}
+        serve(t, ex, w, fi, 2, st);
+        check(st[0].rejected == 2 * N && st[0].lost == 0, "and it is read again once it reaps");
+        for (Cpl x; t[0]->cpl.pop(x);) {}
+        t[0]->cpl.head = t[0]->cpl.tail.load() + 1;  // a bogus head: the ring reads as holding 2^64 - 1 completions
+        serve(t, ex, w, fi, 3, st);
+        check(st[0].rejected == 2 * N && w.queued(0) == 0, "a bogus completion head: the tenant is not read, nothing grows");
 
         std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
         Wfq w1(parse_config(one_deep), {1, 1});
-        struct Stuck : Issuer {  // never completes: the tenant's commands pile up at the arbiter
-            bool submit(const Cmd&, double) override { return true; }
-            unsigned reap(Done*, unsigned, double) override { return 0; }
-            unsigned errors() const override { return 0; }
-        } stuck;
+        Stuck stuck;
         TenantRings<N> r0{};
         std::vector<TenantRings<N>*> gone{&r0, nullptr};  // tenant 1 is gone: never read, never answered
         for (int k = 0; k < 4; k++) {
             for (unsigned i = 0; i < N; i++) r0.req.push({i, 0, 0, a, 4096, 0x02});
             serve(gone, ex, w1, stuck, k, st);
         }
-        check(w1.queued(0) == N, "at most N queued per tenant however fast it pushes (the rest waits in its ring)");
-        check(w1.drop(0) == N && w1.queued(0) == 0, "drop() discards a gone tenant's queued commands");
+        check(w1.queued(0) + w1.inflight(0) == N, "at most N owed per tenant however fast it pushes (the rest waits in its ring)");
+        check(w1.drop(0) == N - 1 && w1.queued(0) == 0, "drop() discards a gone tenant's queued commands");
         check(w1.drop(9) == 0, "drop() of an unknown tenant is a no-op");
+    }
+
+    puts("serve: a tenant that does not reap");
+    {
+        constexpr unsigned N = 8;
+        TenantRings<N> slow{}, fast{};
+        std::vector<TenantRings<N>*> t{&slow, &fast};
+        std::vector<TenantStats> st(2);
+        Wfq w(cf, {1, 1});
+        NullIssuer ni;
+        uint64_t sent = 0, fast_got = 0;
+        for (int round = 0; round < 20; round++) {
+            while (slow.req.push({sent, 0, 0, a, 4096, 0x02})) sent++;  // keeps its request ring full, never reaps
+            for (uint64_t i = 0; i < N / 2; i++) fast.req.push({i, 0, 0, b, 4096, 0x02});
+            serve(t, ex, w, ni, round, st);
+            for (Cpl x; fast.cpl.pop(x);) fast_got += x.status == 0;
+        }
+        check(fast_got == 19 * N / 2, "the other tenant is served on every poll");
+        check(st[0].lost == 0 && slow.cpl.tail - slow.cpl.head == N && slow.req.head == N,
+              "the one that does not reap: N completions wait in its ring, nothing more is taken, nothing lost");
+        bool order = true;
+        uint64_t next = 0;
+        for (int round = 0; round < 8; round++) {
+            for (Cpl x; slow.cpl.pop(x); next++) order = order && x.tag == next && x.status == 0;
+            serve(t, ex, w, ni, 20 + round, st);
+        }
+        check(order && next == sent && st[0].lost == 0, "once it reaps, every request it sent completes, in order");
+    }
+
+    puts("serve_live: a tenant that dies");
+    {
+        std::vector<std::unique_ptr<XRings>> own;
+        std::vector<XRings*> rings;
+        std::vector<int> socks, peers;
+        for (int i = 0; i < 2; i++) {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) throw std::runtime_error("socketpair");
+            own.emplace_back(new XRings()), rings.push_back(own.back().get()), socks.push_back(sv[0]), peers.push_back(sv[1]);
+        }
+        for (unsigned i = 0; i < 6; i++) rings[0]->req.push({i, 0, 0, a, 4096, 0x02});
+        std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
+        Wfq w(parse_config(one_deep), {1, 1});
+        std::vector<TenantStats> st(2);
+        Stuck stuck;
+        const double live_ns = 20e6;
+        double closed = 0, found = 0;
+        serve_live(rings, socks, ex, w, stuck, st, live_ns, 0, [&](double now) {
+            if (!closed && w.queued(0)) close(peers[0]), closed = now;  // tenant 0 dies with commands queued
+            if (closed && !rings[0]) found = now;
+            return !found && (!closed || now - closed < 1e9);
+        });
+        check(found && found - closed <= live_ns + 50e6 && w.queued(0) == 0 && rings[1],
+              "a dead tenant is found within the liveness interval, its queued commands dropped, the other kept");
+        close(peers[1]), close(socks[1]);
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;

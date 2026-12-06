@@ -38,7 +38,8 @@ inline LinuxCpuIoResult run_linux_cpu_io(
     CUcontext cu_ctx, const std::vector<std::string>& parts, uint32_t K,
     const std::vector<uint32_t>& r_batch, const std::vector<uint32_t>& r_depth,
     const std::vector<uint32_t>& r_bytes, const std::vector<CUdeviceptr>& ext_bases,
-    uint64_t lba_span_per_reader, uint32_t warm_ms, uint64_t dur_ms, bool is_qos,
+    uint64_t lba_span_per_reader, const std::vector<uint64_t>& r_block_step,
+    const std::vector<uint64_t>& r_block_off, uint32_t warm_ms, uint64_t dur_ms, bool is_qos,
     bool verify_k, VerifyFn&& verify_fn, std::atomic<bool>* gemm_measure = nullptr)
 {
     if (parts.empty()) throw std::invalid_argument("linux_cpu_io requires --parts or ARB_PART");
@@ -103,6 +104,9 @@ inline LinuxCpuIoResult run_linux_cpu_io(
                 const uint32_t batch = r_batch[r];
                 const uint32_t bytes = r_bytes[r];
                 const uint64_t pages_per_req = bytes / 4096ULL;
+                const uint64_t num_blocks = std::max<uint64_t>(1ULL, lba_span_per_reader / pages_per_req);
+                const uint64_t block_step = r_block_step[r];
+                const uint64_t block_off = r_block_off[r];
                 const uint64_t lba_base = r * lba_span_per_reader;
                 PinnedHostGuard<Req> h_req_stage(batch);
                 uint64_t tag = 0;
@@ -118,7 +122,7 @@ inline LinuxCpuIoResult run_linux_cpu_io(
                     const uint64_t wave_off_bytes = static_cast<uint64_t>(slot) * batch * bytes;
                     for (uint32_t b = 0; b < batch; ++b) {
                         const uint64_t t_cur = tag + b;
-                        const uint64_t rel_lba = (t_cur * pages_per_req) % lba_span_per_reader;
+                        const uint64_t rel_lba = ((t_cur * block_step + block_off) % num_blocks) * pages_per_req;
                         const uint64_t part_lba = lba_base + rel_lba;
                         const StripeAddr sa = stripe_global_to_local(part_lba, STRIPE_4K, n_fds);
                         uint8_t* dst_h = h_bounce_mem[r].get() + static_cast<size_t>(b) * bytes;

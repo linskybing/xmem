@@ -1,9 +1,11 @@
 // Multi-reader host concurrency and WFQ fairness test for cache-line isolated Ring + Extents + serve().
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -12,6 +14,7 @@
 #include "issuer.h"
 #include "ring.h"
 #include "wfq.h"
+#include "xproc.h"
 #include "xmem/main.h"
 
 using namespace xmem::arbiter;
@@ -208,7 +211,8 @@ static void check_striping_bijection()
 }
 
 // Ensures serve_ordered holds cpl.tail across real reaps until blocked heads arrive, handles partial prefix
-// flushes, backpressure, ring wrap-around, rejected commands, full-cpl loss counting, and invalid seq checks.
+// flushes, backpressure (commit window and full completion ring), ring wrap-around, rejected commands, and invalid seq
+// checks.
 static void check_ordered_commit()
 {
     struct HoldTwoIssuer : Issuer {
@@ -296,7 +300,8 @@ static void check_ordered_commit()
         CK(!rings.cpl.pop(extra));
     }
 
-    // 2. Small ring (N=16): backpressure when head is stalled, nullptr tenant slot, wrap-around past N, and lost accounting.
+    // 2. Small ring (N=16): backpressure when head is stalled or the completion ring is full, nullptr tenant slot,
+    //    wrap-around past N.
     {
         constexpr unsigned SMALL_N = 16;
         TenantRings<SMALL_N> rings;
@@ -349,7 +354,8 @@ static void check_ordered_commit()
         }
         CK(st[0].lost == 0);
 
-        // Full completion ring: push 18 requests without popping cpl -> 16 fit, 2 counted as lost without stalling.
+        // Full completion ring: 18 requests while the tenant does not reap -> 16 complete, 2 wait in its request ring,
+        // nothing lost; once it reaps, the 2 complete.
         for (uint64_t i = 20; i < 36; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
         serve_ordered(rp, ex, q, ooo, 4.0, st, cr);
         serve_ordered(rp, ex, q, ooo, 5.0, st, cr);
@@ -357,14 +363,23 @@ static void check_ordered_commit()
         for (uint64_t i = 36; i < 38; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
         serve_ordered(rp, ex, q, ooo, 6.0, st, cr);
         serve_ordered(rp, ex, q, ooo, 7.0, st, cr);
-        CK(st[0].lost == 2);
+        CK(st[0].lost == 0);
+        CK(rings.req.head.load(std::memory_order_acquire) == 36);
         for (uint64_t i = 20; i < 36; ++i) {
             Cpl c{};
             CK(rings.cpl.pop(c));
             CK(c.tag == i);
         }
+        serve_ordered(rp, ex, q, ooo, 8.0, st, cr);
+        serve_ordered(rp, ex, q, ooo, 9.0, st, cr);
+        for (uint64_t i = 36; i < 38; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i && c.status == 0);
+        }
         Cpl empty_cpl{};
         CK(!rings.cpl.pop(empty_cpl));
+        CK(st[0].lost == 0);
 
         // 3. Invalid / duplicate sequence checks on CommitRing.
         CommitRing<SMALL_N> err_cr;
@@ -407,13 +422,242 @@ static void check_ordered_commit()
     }
 }
 
+// One kick per poll that sent commands, after its whole batch; a completion reaches its tenant's ring only after the
+// reap that returned it, where an issuer flushes the GPU's peer writes (CpuP2P): serve_ordered and serve.
+static void check_kick_and_flush_order()
+{
+    constexpr unsigned SMALL_N = 16;
+    struct FlushSpyIssuer : Issuer {
+        const std::atomic<uint64_t>& tail;  // the tenant's completion ring
+        std::vector<Cmd> inflight;
+        unsigned allow = 0, submits = 0, kicks = 0, unsent = 0, worst = 0;
+        uint64_t returned = 0;  // completions reap returned, each after its flush
+        bool early = false;     // the ring held a completion before the reap that returns it
+        explicit FlushSpyIssuer(const std::atomic<uint64_t>& t) : tail(t) {}
+        bool submit(const Cmd& c, double) override
+        {
+            ++submits, ++unsent;
+            inflight.push_back(c);
+            return true;
+        }
+        void kick() override { ++kicks, worst = std::max(worst, unsent), unsent = 0; }
+        unsigned reap(Done* out, unsigned max, double) override
+        {
+            unsigned n = 0;
+            for (; n < max && allow > 0 && !inflight.empty(); --allow) {
+                out[n++] = Done{inflight.front(), 100.0, 0};
+                inflight.erase(inflight.begin());
+            }
+            early = early || tail.load(std::memory_order_acquire) > returned;
+            returned += n;
+            return n;
+        }
+        unsigned errors() const override { return 0; }
+    };
+    auto setup = [](Extents& ex, Config& cfg) {
+        ex.add({0, 16 * GPU_PAGE, std::vector<uint64_t>(16, 1ULL << 24)});
+        ex.drive(0, {0, 100000ULL});
+        cfg.depth = 16;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+    };
+
+    // Ordered: 6 sent with one kick; completions released 3, 1, 2 appear in order as each poll reaps them.
+    {
+        TenantRings<SMALL_N> rings;
+        std::vector<TenantRings<SMALL_N>*> rp{&rings};
+        Extents ex(4096, 131072);
+        Config cfg;
+        setup(ex, cfg);
+        Wfq q(cfg, {1.0});
+        std::vector<TenantStats> st(1);
+        std::vector<CommitRing<SMALL_N>> cr(1);
+        FlushSpyIssuer spy(rings.cpl.tail);
+        for (uint64_t i = 0; i < 6; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve_ordered(rp, ex, q, spy, 0.0, st, cr);
+        CK(spy.submits == 6 && spy.kicks == 1 && spy.worst == 6 && spy.unsent == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+        const unsigned release[] = {3, 1, 2};
+        uint64_t want = 0;
+        for (unsigned k = 0; k < 3; ++k) {
+            spy.allow = release[k];
+            serve_ordered(rp, ex, q, spy, 1.0 + k, st, cr);
+            want += release[k];
+            CK(rings.cpl.tail.load(std::memory_order_acquire) == want && spy.kicks == 1);
+        }
+        for (uint64_t i = 0; i < 6; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c) && c.tag == i && c.status == 0);
+        }
+        CK(!spy.early && st[0].lost == 0);
+    }
+
+    // Unordered: 5 sent with one kick, then all 5 completed in one poll.
+    {
+        TenantRings<SMALL_N> rings;
+        std::vector<TenantRings<SMALL_N>*> rp{&rings};
+        Extents ex(4096, 131072);
+        Config cfg;
+        setup(ex, cfg);
+        Wfq q(cfg, {1.0});
+        std::vector<TenantStats> st(1);
+        FlushSpyIssuer spy(rings.cpl.tail);
+        for (uint64_t i = 0; i < 5; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve(rp, ex, q, spy, 0.0, st);
+        CK(spy.submits == 5 && spy.kicks == 1 && spy.worst == 5);
+        spy.allow = 5;
+        serve(rp, ex, q, spy, 1.0, st);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 5 && spy.kicks == 1);
+        for (uint64_t i = 0; i < 5; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c) && c.tag == i && c.status == 0);
+        }
+        CK(!spy.early && st[0].lost == 0);
+    }
+}
+
+// K tenant rings and sockets served by serve_live() on its own thread, the null issuer behind it. Tenants use own[i];
+// rings (the server's, nulled when a tenant dies) is read here only after finish().
+struct LiveServer {
+    std::vector<std::unique_ptr<XRings>> own;
+    std::vector<XRings*> rings;
+    std::vector<int> socks, peers;
+    Extents ex{4096, 131072};
+    Config cfg;
+    std::unique_ptr<Wfq> q;
+    NullIssuer nul;
+    std::vector<TenantStats> st;
+    std::atomic<bool> stop{false};
+    std::atomic<double> gone_at{0};  // when the server first found tenant 0 gone
+    std::thread th;
+    LiveServer(uint32_t k, double live_ns, double spin_ns) : st(k)
+    {
+        for (uint32_t i = 0; i < k; ++i) {
+            own.emplace_back(new XRings());
+            rings.push_back(own.back().get());
+            int sv[2];
+            CK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+            socks.push_back(sv[0]), peers.push_back(sv[1]);
+            ex.add({i, 16 * GPU_PAGE, std::vector<uint64_t>(16, (i + 1ULL) << 24)});
+            ex.drive(i, {i * 100000ULL, 100000ULL});
+        }
+        cfg.depth = 128;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+        q = std::make_unique<Wfq>(cfg, std::vector<double>(k, 1.0));
+        th = std::thread([this, live_ns, spin_ns] {
+            serve_live(rings, socks, ex, *q, nul, st, live_ns, spin_ns, [this](double now) {
+                if (!rings[0] && !gone_at.load()) gone_at = now;
+                return !stop.load();
+            });
+        });
+    }
+    void finish()
+    {
+        if (!th.joinable()) return;
+        stop = true;
+        for (int p : peers) if (p >= 0) send(p, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL);  // ends a sleep at once
+        th.join();
+        for (int& p : peers) if (p >= 0) close(p), p = -1;
+        for (uint32_t i = 0; i < rings.size(); ++i) if (rings[i]) close(socks[i]);
+    }
+    ~LiveServer() { finish(); }
+    // the server has slept (its flag set) for `ns` without a break, within 2 s
+    bool asleep_for(uint32_t i, double ns) const
+    {
+        const double t0 = cli::now_ns();
+        for (double since = 0; cli::now_ns() - t0 < 2e9;) {
+            const double now = cli::now_ns();
+            if (!own[i]->sleeping.load()) since = 0;
+            else if (!since) since = now;
+            else if (now - since >= ns) return true;
+        }
+        return false;
+    }
+};
+
+// The idle path under races: the server sleeps 1 us after its last work; two tenants, each on its own thread, push one
+// request at a time at a random moment around that sleep (half within 3 us, as it sets the flags). A lost wakeup would
+// leave a request waiting for the 10 s poll timeout.
+static void check_no_lost_wakeup()
+{
+    constexpr unsigned K = 2, ITER = 10000;
+    LiveServer srv(K, 10e9, 1e3);
+    std::atomic<unsigned> asleep{0}, done{0};
+    std::atomic<double> worst{0};
+    std::vector<std::thread> tenants;
+    for (uint32_t i = 0; i < K; ++i)
+        tenants.emplace_back([&, i] {
+            std::mt19937 rng(i + 1);
+            XRings& r = *srv.own[i];
+            for (unsigned j = 0; j < ITER && worst.load() < 2e9; ++j) {
+                for (const double until = cli::now_ns() + rng() % (j % 2 ? 3000 : 30000); cli::now_ns() < until;) {}  // ns
+                asleep += r.sleeping.load(std::memory_order_relaxed);
+                const double t0 = cli::now_ns();
+                if (!r.req.push(Req{j, j % 1000, 0, i, 4096, 0x02})) break;
+                wake(r, srv.peers[i]);
+                Cpl c{};
+                while (!r.cpl.pop(c) && cli::now_ns() - t0 < 2e9) {}
+                const double w = cli::now_ns() - t0;
+                for (double cur = worst.load(); w > cur && !worst.compare_exchange_weak(cur, w);) {}
+                if (w < 2e9) ++done;
+            }
+        });
+    for (auto& t : tenants) t.join();
+    printf("  idle path: %u requests from %u tenants at once, %u pushed while the server announced sleep, slowest %.0f us\n",
+           done.load(), K, asleep.load(), worst.load() / 1e3);
+    CK(done == K * ITER && worst < 2e9 && asleep > 0);
+}
+
+// A tenant that stops reaping while requests wait in its ring (its completion ring full) does not keep the server
+// awake; once it reaps and calls wake(), they are served, none lost.
+static void check_sleep_beside_full_ring()
+{
+    LiveServer srv(1, 10e9, 1e3);
+    XRings& r = *srv.own[0];
+    uint64_t sent = 0, got = 0;
+    for (const double t0 = cli::now_ns(); r.cpl.tail.load() - r.cpl.head.load() < XRING && cli::now_ns() - t0 < 2e9;)
+        if (r.req.push(Req{sent, sent % 1000, 0, 0, 4096, 0x02})) ++sent, wake(r, srv.peers[0]);
+    if (r.req.push(Req{sent, sent % 1000, 0, 0, 4096, 0x02})) ++sent, wake(r, srv.peers[0]);
+    CK(srv.asleep_for(0, 20e6));
+    CK(r.req.tail.load() != r.req.head.load() && r.cpl.tail.load() - r.cpl.head.load() == XRING);  // asleep with requests waiting
+    bool order = true;
+    for (const double t0 = cli::now_ns(); got < sent && cli::now_ns() - t0 < 2e9;) {
+        bool any = false;
+        for (Cpl c; r.cpl.pop(c); ++got) order = order && c.tag == got && c.status == 0, any = true;
+        if (any) wake(r, srv.peers[0]);
+    }
+    printf("  idle path: slept beside a full completion ring, then %llu of %llu requests completed in order\n",
+           (unsigned long long) got, (unsigned long long) sent);
+    CK(got == sent && order);
+}
+
+// With the idle path on, a tenant that dies while the server sleeps is found at once, not after the 10 s poll timeout.
+static void check_death_while_asleep()
+{
+    LiveServer srv(2, 10e9, 1e3);
+    CK(srv.asleep_for(0, 10e6));
+    const double closed = cli::now_ns();
+    close(srv.peers[0]);
+    srv.peers[0] = -1;
+    while (!srv.gone_at.load() && cli::now_ns() - closed < 2e9) {}
+    const double found = srv.gone_at.load();
+    srv.finish();
+    printf("  idle path: a tenant that died while the server slept was found after %.0f us\n", (found - closed) / 1e3);
+    CK(found && found - closed < 1e9 && !srv.rings[0] && srv.rings[1]);
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency();
     check_wfq_fairness();
     check_striping_bijection();
     check_ordered_commit();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit)\n");
+    check_kick_and_flush_order();
+    check_no_lost_wakeup();
+    check_sleep_beside_full_ring();
+    check_death_while_asleep();
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit"
+           " + one kick per batch, completions after their flush"
+           " + idle path: no lost wakeup, sleep beside a full ring, death while asleep)\n");
     return 0;
 }
 

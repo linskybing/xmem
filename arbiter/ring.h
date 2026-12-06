@@ -54,10 +54,11 @@ template <class T, unsigned N> struct Ring {
     }
 };
 
-// One tenant's shared region: requests in, completions out.
+// One tenant's shared region: requests in, completions out, and the server's need-wakeup flag (xproc.h: wake, doze).
 template <unsigned N = 1024> struct TenantRings {
     Ring<Req, N> req;
     Ring<Cpl, N> cpl;
+    alignas(64) std::atomic<uint32_t> sleeping{0};
 };
 
 }  // namespace xmem::arbiter
