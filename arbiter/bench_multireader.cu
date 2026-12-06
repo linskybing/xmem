@@ -587,7 +587,8 @@ void init_reader_lba_schedule(uint32_t K, bool is_rand, uint64_t eff_lba_span, u
     r_lba_stride.resize(K);
     for (uint32_t r = 0; r < K; ++r) {
         const uint64_t spr = r_bytes[r] / eff_lba_bytes;
-        const uint64_t num_blocks = std::max<uint64_t>(1ULL, eff_lba_span / spr);
+        if (eff_lba_span < spr) throw std::invalid_argument("a reader's LBA span is smaller than one request");
+        const uint64_t num_blocks = eff_lba_span / spr;
         uint64_t bstep = 1ULL;
         uint64_t boff = 0ULL;
         if (is_rand && num_blocks > 1ULL) {

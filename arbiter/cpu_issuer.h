@@ -3,7 +3,7 @@
 // per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
-// On a GPU without GPUDirect RDMA write ordering (GeForce) reap flushes the peer writes before it returns completions, so
+// On a GPU without GPUDirect RDMA write ordering reap flushes the peer writes before it returns completions, so
 // the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed. One SQ doorbell
 // write per queue and kick().
 #pragma once
