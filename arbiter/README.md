@@ -73,6 +73,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_FLUSH` | `arb_server`: 0 returns completions without the GPU write flush, for timing the flush by its absence only: data may not have landed when a tenant sees its completion; the server says so on stderr at start and in its output (1). Calls and total time of the flush are printed either way. |
 | `ARB_SPIN_US` | `arb_server`, `bench_serve`: microseconds the serving thread spins without work, with nothing queued or in flight, before it sleeps until a tenant pushes (0: never sleeps). A tenant that pushes without `wake()` (e.g. a GPU-fed ring) waits up to `ARB_LIVENESS_MS` after such a sleep. |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`); `arb_server` logs the claim it adopts each pin from. |
+| `ARB_VERIFY` | `arb_tenant`: K > 0 checks the data path without writing: after the window, K reads (OP r only), each into its own place of the extent, are compared with `pread(O_DIRECT)` of the same bytes of `ARB_PART` (needs read access to it, so root or a read ACL; the same `ARB_PART` as the server's, and no tenant writing to the range); prints `verify,ID,K,bad` and fails if bad > 0 (0). |
 | `XMEM_LAT_SAMPLES`, `XMEM_LAT_DUMP` | `arb_tenant` (qd): room for the latency samples, sized before the window (2^24), and a file for them raw, `XMEM_LAT_DUMP.ID` per tenant (`bench/latency.h`). |
 
 ## Configuration

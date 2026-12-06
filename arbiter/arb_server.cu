@@ -81,7 +81,7 @@ static bool register_one(int s, std::vector<T>& ts, const xmem::namespace_info& 
     Hello h{};
     int fds[MAX_FDS] = {-1, -1, -1, -1};
     const int nf = recv_fds(s, &h, sizeof h, fds);
-    Reply rp{0, ns.lba_bytes, {}};
+    Reply rp{0, ns.lba_bytes, {}, 0};
     CUmemGenericAllocationHandle mh = 0;
     CUdeviceptr va = 0;
     bool mapped = false;
@@ -116,6 +116,7 @@ static bool register_one(int s, std::vector<T>& ts, const xmem::namespace_info& 
     ex.drive(h.tenant, {ns.lba0 + t.lo / ns.lba_bytes, (t.hi - t.lo) / ns.lba_bytes});
     t.r = map_rings(shm_name(h.tenant), true, t.uid);
     rp.ok = int32_t(id) + 1;  // the tenant's extent id + 1
+    rp.lo = t.lo / ns.lba_bytes * ns.lba_bytes;
     snprintf(rp.shm, sizeof rp.shm, "%s", shm_name(h.tenant).c_str());
     t.sock = s;
     t.dead = send(s, &rp, sizeof rp, MSG_NOSIGNAL) != sizeof rp;  // gone already: counted in, never served

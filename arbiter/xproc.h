@@ -31,7 +31,8 @@ using XRings = TenantRings<XRING>;
 // Hello comes with two fds: the VRAM export (the server maps it, so the memory outlives the tenant) and the tenant's
 // /dev/xmem file holding the pin (the server adopts the pin, so it outlives the tenant too).
 struct Hello { uint32_t tenant; uint64_t bytes; };
-struct Reply { int32_t ok; uint32_t lba; char shm[64]; };  // ok: extent id + 1, or 0 refused; lba: the drive's LBA bytes
+// ok: extent id + 1, or 0 refused; lba: the drive's LBA bytes; lo: the byte in ARB_PART where the tenant's LBA 0 is
+struct Reply { int32_t ok; uint32_t lba; char shm[64]; uint64_t lo; };
 
 // Per server (its pid) and tenant, so two servers on one node never share or unlink each other's rings.
 inline std::string shm_name(uint32_t t) { return "/xmem-arb-" + std::to_string(getpid()) + "-t" + std::to_string(t); }
