@@ -64,7 +64,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | Variable | Meaning (default) |
 |---|---|
 | `ARB_PART` | Partition or namespace of the drive, not mounted; a comma-separated list for `bench_multireader`. |
-| `ARB_QUEUES` | Reserved queues the issuer uses (6). |
+| `ARB_QUEUES` | Reserved queues the issuer uses (6), from the first id clear of Linux's doorbells (`xmem/doorbell.h`). |
 | `ARB_QDEPTH` | Queue depth (63, at most `IDS`). |
 | `ARB_CORE` | CPU of the serving thread in `arb_server`, of the process in `arb_tenant` (unset: not pinned). |
 | `ARB_CORES` | Comma-separated CPUs for the arbiter, then the tenants (default: the last CPUs the process may use). |

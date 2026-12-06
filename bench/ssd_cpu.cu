@@ -68,7 +68,7 @@ static int run(int argc, char** argv)
         fail("open /dev/" + parts[0] + " (O_EXCL): " + strerror(errno));
     const std::string qid_s = drives.qid.empty() ? "" : drives.qid[0];
     if (qid_s.empty())
-        fail("set XMEM_QID to a reserved queue id (above Linux's own)");
+        fail("set XMEM_QID to a reserved queue id clear of Linux's doorbells (docs/configuration.md)");
     const uint64_t qid = u64_in(qid_s, "XMEM_QID", 1, UINT16_MAX);
     const uint32_t nsid = ns.nsid;
     const int xm = open("/dev/xmem", O_RDWR);
@@ -143,7 +143,8 @@ static int run(int argc, char** argv)
     volatile uint32_t* cq_db = reinterpret_cast<uint32_t*>(db + (2 * qid + 1) * stride);
     xmem_queue x{dma_dev, (uint16_t) qid, (uint16_t) QD, hbus[0], hbus[1]};
     if (ioctl(xm, XMEM_QUEUE, &x))
-        fail("create queue " + std::to_string(qid) + " (reserved_queues large enough?)");
+        fail("create queue " + std::to_string(qid) + ": " + strerror(errno) +
+             " (ERANGE: doorbells beside Linux's; EINVAL: reserved_queues too few?)");
 
     CUstream cs = nullptr;
     std::vector<CUevent> copied(to_host ? depth : 0);

@@ -4,15 +4,19 @@
 # Partition that holds the array; overwritten, and refused if mounted. Several on different SSDs, comma-separated,
 # stripe the array by page: page p is page p / N of SSD p % N.
 # XMEM_PART=nvme0n1p3   (default: unset)
-# GPU queues per SSD; at most reserved_queues, and 16 over all SSDs (default: 8, or 16 / SSDs if fewer).
+# GPU queues per SSD, 16 over all SSDs at most (default: 8, or 16 / SSDs if fewer). Queue ids start at the first id
+# whose doorbells share no 128-byte block with Linux's: the next multiple of 16 above Linux's I/O queue count L (16
+# Linux queues: id 32), so nvme's reserved_queues must be at least that id - 1 - L + XMEM_QUEUES + XMEM_STREAM_QUEUES
+# (16 Linux queues, 8 GPU queues: 23; docs/design.md, NVMe queues).
 XMEM_QUEUES=8
 # Host-issued stream queues per SSD, placed above the GPU queues (default: 0).
 XMEM_STREAM_QUEUES=0
 # Page bytes, a power of two from 512 to 65536, not below the drive's block.
 # Numbers here and in XMEM_PATHS are decimal or 0x-prefixed; 010 is ten, and signs, blanks or trailing text are refused.
 XMEM_PAGE=4096
-# Controller PCI address and first free queue ID, where sysfs lacks them (multipath), one per SSD in XMEM_PART's
-# order, comma-separated; an empty item, or none, takes sysfs's.
+# Controller PCI address and first queue ID (xmem.ko refuses ids below the first clear of Linux's doorbells: ERANGE),
+# where sysfs lacks them (multipath), one per SSD in XMEM_PART's order, comma-separated; an empty item, or none, takes
+# sysfs's.
 # XMEM_NVME, XMEM_QID   (default: unset)
 # A claim's node (/dev/xmem-<uid>) in place of /dev/xmem, for the one partition in XMEM_PART on the claim's drive: the
 # partition's block device and the controller's resource0 are not opened, and XMEM_QID defaults to the claim's first id.
