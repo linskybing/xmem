@@ -8,11 +8,11 @@ CCCL_DEFAULT := build/_deps/cccl-$(CCCL_VERSION)
 CCCL ?= $(CCCL_DEFAULT)
 SHA256 ?= $(shell command -v sha256sum > /dev/null && echo sha256sum || echo shasum -a 256)
 CCCL_INC := -I$(CCCL)/libcudacxx/include -I$(CCCL)/cub -I$(CCCL)/thrust
-PROGS := tests/pins tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring tests/stream bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
-# Host-only (no CUDA): the repository's rules (tools/rules.sh), the split policies, the path registry, the conformance kit,
+PROGS := tests/pins tests/claim_node tests/nvme_soft tests/cache_soft tests/cache_plain tests/contract tests/store tests/array tests/split_run tests/ring tests/stream bench/ssd bench/ssd_cpu bench/vm bench/bfs bench/store bench/ring
+# Host-only (no CUDA): the repository's rules (tools/rules.sh), the claim limits of xmem.ko, the split policies, the path registry, the conformance kit,
 # topology and the resource model; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq
+HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -21,6 +21,7 @@ host: $(HOST:%=build/%)
 
 check-host: host
 	tools/rules.sh
+	build/tests/claim
 	build/tests/split
 	build/tests/paths
 	build/tests/rdma_core
@@ -73,6 +74,8 @@ build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.cuh) | cccl
 	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude $< -lcuda -o $@
 
 build/tests/cache_plain: tests/cache_soft.cu
+
+build/tests/claim: kernel/claim.h
 
 build/tests/%: tests/%.cpp $(wildcard include/xmem/*.h include/xmem/*/*.h tests/*.h)
 	@mkdir -p $(@D)

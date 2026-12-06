@@ -5,7 +5,9 @@
 // e.g. nvme0n1p3, not mounted, or several on different SSDs to stripe the array over them by page; XMEM_QUEUES, GPU
 // queues per SSD; XMEM_PAGE, page bytes). The rest comes from sysfs: start LBA, LBA size, largest transfer, namespace,
 // controller PCI address and the first queue ID above Linux's own; XMEM_NVME (PCI address) and XMEM_QID override the
-// last two where sysfs lacks them (multipath namespace nodes), as lists in XMEM_PART's order.
+// last two where sysfs lacks them (multipath namespace nodes), as lists in XMEM_PART's order. XMEM_DEV, a claim's node
+// (/dev/xmem-<uid>), replaces /dev/xmem, the partition's block device and the controller's sysfs resource0: the claim
+// names the drive, the first queue ID and the doorbell stride, and maps its own doorbells.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -23,6 +25,7 @@
 #include <dirent.h>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,7 +55,11 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; };  // another /dev/xmem file's VRAM pins move to this one
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };  // another /dev/xmem file's VRAM pins move to this one; uid: its claim
+// A claim: pins for drive pci only, queues on ids [qid0, qid0 + nq) only, doorbells stride bytes apart; its node lists
+// only itself (XMEM_CLAIM_LIST, room for n at out).
+struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
+struct xmem_claims { uint32_t n, pad; uint64_t out; };
 
 // VMM properties for VRAM an SSD reads into by P2P: exportable as a POSIX fd (the pin takes it), and RDMA-capable where
 // the device supports it (stock nvidia_p2p_get_pages_persistent requires the flag; GeForce refuses it).
@@ -71,7 +78,8 @@ inline CUmemAllocationProp p2p_vram(CUdevice d)
 #define XMEM_PIN _IOWR('x', 1, xmem::xmem_pin)
 #define XMEM_HOST _IOW('x', 3, xmem::xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem::xmem_queue)
-#define XMEM_ADOPT _IOW('x', 5, xmem::xmem_adopt)
+#define XMEM_ADOPT _IOWR('x', 5, xmem::xmem_adopt)
+#define XMEM_CLAIM_LIST _IOWR('x', 8, xmem::xmem_claims)
 
 namespace detail {
 
@@ -225,7 +233,7 @@ public:
         for (uint32_t d = 0; d < c_.dev.nd; d++) {
             xmem_pin pin{vfd, 0, len, reinterpret_cast<uint64_t>(bus[d].data()), drives_[d].pci, 0, static_cast<uint64_t>(ptr)};
             if (ioctl(fd_, XMEM_PIN, &pin))
-                fail("pin VRAM (patched nvidia.ko loaded? BAR1 large enough?)");
+                fail_sys("pin VRAM", errno, "patched nvidia.ko loaded? BAR1 large enough?");
         }
         return bus;
     }
@@ -246,8 +254,18 @@ private:
         for (const auto& [name, v] : {std::pair{"XMEM_NVME", &o.nvme}, std::pair{"XMEM_QID", &o.qid}})
             if (v->size() > drv.nd)  // a value for an SSD that is not there is a mistake
                 fail(std::string(name) + " has more than " + std::to_string(drv.nd) + " items");
-        if (fd_.reset(open("/dev/xmem", O_RDWR)) < 0)
-            fail("open /dev/xmem");
+        const std::string node = o.dev.empty() ? "/dev/xmem" : o.dev;
+        if (!o.dev.empty() && drv.nd != 1)
+            fail("XMEM_DEV is a claim on one SSD: XMEM_PART must name one partition");
+        if (fd_.reset(open(node.c_str(), O_RDWR)) < 0)
+            fail("open " + node);
+        if (!o.dev.empty()) {
+            xmem_claim c{};
+            xmem_claims list{1, 0, reinterpret_cast<uint64_t>(&c)};
+            if (ioctl(fd_, XMEM_CLAIM_LIST, &list) || list.n != 1)
+                fail(node + " is not the node of one claim");
+            claim_ = c;
+        }
         drives_ = std::vector<drive>(drv.nd);
         for (uint32_t d = 0; d < drv.nd; d++)
             find(d, part[d], pages, extra_pages, d < o.nvme.size() ? o.nvme[d] : "", d < o.qid.size() ? o.qid[d] : "");
@@ -256,7 +274,7 @@ private:
             std::vector<uint64_t> bus(len / MPS);
             xmem_host hp{reinterpret_cast<uint64_t>(p), len, reinterpret_cast<uint64_t>(bus.data()), pci, 0};
             if (ioctl(fd_, XMEM_HOST, &hp))
-                fail("pin host RAM");
+                fail_sys("pin host RAM", errno);
             return bus;
         };
 
@@ -295,12 +313,12 @@ private:
                     const size_t n = size_t{d} * drv.nq + k;
                     xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
                     if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail("create queue " + std::to_string(qid) + " (nvme loaded with reserved_queues >= XMEM_QUEUES?)");
+                        fail_sys("create queue " + std::to_string(qid), errno, "nvme loaded with reserved_queues >= XMEM_QUEUES?");
                     memset(&q[n], 0, sizeof(q[n]));
                     q[n].sq = reinterpret_cast<uint4*>(host_dev + n * MPS);
                     q[n].cq = reinterpret_cast<const uint32_t*>(vram_.ptr + n * MPS);
-                    q[n].sq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + 2ul * qid * dr.stride);
-                    q[n].cq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + (2ul * qid + 1) * dr.stride);
+                    q[n].sq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + dr.db(qid));
+                    q[n].cq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + dr.db(qid) + dr.stride);
                 }
                 uint64_t* mine = piece.data() + d * (p1 + p2);
                 for (size_t k = 0; k < p1; k++) {
@@ -342,13 +360,13 @@ private:
                     const uint16_t qid = static_cast<uint16_t>(dr.qid0 + drv.nq + k);
                     xmem_queue x{dr.pci, qid, QD, hbus[0], hbus[1]};
                     if (ioctl(fd_, XMEM_QUEUE, &x))
-                        fail("create stream queue " + std::to_string(qid) + " (nvme loaded with enough reserved_queues?)");
+                        fail_sys("create stream queue " + std::to_string(qid), errno, "nvme loaded with enough reserved_queues?");
                     stream_queue_info& qi = stream_queues_[static_cast<size_t>(d) * stream_nq_ + k];
                     qi.sq = reinterpret_cast<uint32_t*>(h);
                     qi.cq = reinterpret_cast<volatile uint32_t*>(h + MPS);
                     uint8_t* const bar = static_cast<uint8_t*>(dr.bar);
-                    qi.sq_db = reinterpret_cast<volatile uint32_t*>(bar + 2ul * qid * dr.stride);
-                    qi.cq_db = reinterpret_cast<volatile uint32_t*>(bar + (2ul * qid + 1) * dr.stride);
+                    qi.sq_db = reinterpret_cast<volatile uint32_t*>(bar + dr.db(qid));
+                    qi.cq_db = reinterpret_cast<volatile uint32_t*>(bar + dr.db(qid) + dr.stride);
                     for (unsigned id = 0; prp_pages && id < IDS; id++) {
                         qi.prp_host[id] = reinterpret_cast<uint64_t*>(h + (2 + id) * MPS);
                         qi.prp_bus[id] = hbus[2 + id];
@@ -368,14 +386,17 @@ private:
         }
     }
 
+    static constexpr size_t DB0 = 0x1000;  // NVMe: BAR0 offset of the doorbells, the registers below
+
     struct drive {
         detail::unique_fd blk;    // the partition, held O_EXCL
-        void* bar = nullptr;      // the controller's doorbells
+        void* bar = nullptr;      // the controller's doorbells, from BAR0 offset bar_at
         uint8_t* bar_dev = nullptr;
-        size_t bar_len = 0;
+        size_t bar_len = 0, bar_at = 0;
         std::string bdf;          // the controller's PCI address
         uint32_t pci = 0, stride = 0;  // the controller: addresses are mapped for it; bytes between doorbells
         uint16_t qid0 = 0;        // first queue ID above Linux's own
+        size_t db(uint32_t qid) const { return DB0 + 2ul * qid * stride - bar_at; }  // queue qid's SQ doorbell in bar
     };
 
     // Drive d on partition part: checked against the array, opened (refused while mounted), its place and
@@ -396,16 +417,20 @@ private:
             fail("the logical block of " + part + " differs from the first drive's");
         if (page > n.max_transfer)
             fail("XMEM_PAGE is larger than the largest transfer of " + part);
-        if (dr.blk.reset(open(("/dev/" + part).c_str(), O_RDONLY | O_EXCL)) < 0)
+        if (!claim_ && dr.blk.reset(open(("/dev/" + part).c_str(), O_RDONLY | O_EXCL)) < 0)  // a claim holds the drive area
             fail("open /dev/" + part + " (O_EXCL): " + strerror(errno));
         dr.pci = n.pci;
+        if (claim_ && claim_->pci != dr.pci)
+            fail(part + " is not on the SSD of claim " + claim_->uid);
         for (uint32_t o = 0; o < d; o++)
             if (drives_[o].pci == dr.pci)  // their queue IDs would collide, and one SSD gains nothing from a stripe
                 fail(part + " is on the same SSD as another partition of XMEM_PART");
         dr.bdf = n.bdf;
         uint64_t first = 0;
         const uint32_t total_q = c_.dev.nq + stream_nq_;
-        if (qid.empty()) {
+        if (qid.empty() && claim_) {
+            first = claim_->qid0;
+        } else if (qid.empty()) {
             if (n.linux_queues < 0)
                 fail("cannot count Linux's queues of " + part + "; set XMEM_QID to Linux's I/O queue count + 1");
             first = n.linux_queues + 1;  // Linux: 1..N
@@ -417,32 +442,53 @@ private:
         dr.qid0 = static_cast<uint16_t>(first);
         c_.dev.lba0[d] = n.lba0, c_.dev.lbas = page / n.lba_bytes, c_.dev.nsid[d] = n.nsid;
 
-        // Doorbells of BAR0 mapped into the GPU; the registers below 0x1000 (CC, AQA, ...) stay out of its reach.
-        const std::string res = "/sys/bus/pci/devices/" + n.bdf + "/resource0";
-        const int r = open(res.c_str(), O_RDWR | O_SYNC);
-        void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
-        if (regs == MAP_FAILED) {
-            if (r >= 0) close(r);
-            fail("map " + res);
+        // Doorbells of BAR0 mapped into the GPU; the registers below DB0 (CC, AQA, ...) stay out of its reach. A claim's
+        // node maps only the pages of its own doorbells (BAR0 offsets, as resource0) and knows the stride.
+        const std::string res = claim_ ? "the node of claim " + std::string(claim_->uid) : "/sys/bus/pci/devices/" + n.bdf + "/resource0";
+        const uint32_t end_q = dr.qid0 + std::max<uint32_t>(total_q, 1);  // one past the last queue
+        int r = fd_;
+        if (claim_) {
+            dr.stride = claim_->stride;
+            dr.bar_at = (DB0 + 2ul * dr.qid0 * dr.stride) / 4096 * 4096;
+            dr.bar_len = (DB0 + (2ul * end_q - 1) * dr.stride + 4 - dr.bar_at + 4095) / 4096 * 4096;
+        } else {
+            r = open(res.c_str(), O_RDWR | O_SYNC);
+            void* regs = r < 0 ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ, MAP_SHARED, r, 0);
+            if (regs == MAP_FAILED) {
+                if (r >= 0) close(r);
+                fail("map " + res);
+            }
+            dr.stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
+            munmap(regs, 4096);
+            dr.bar_at = DB0;
+            dr.bar_len = ((2ul * end_q + 2) * dr.stride + 4095) / 4096 * 4096;
         }
-        dr.stride = 4u << (((const volatile uint64_t*) regs)[0] >> 32 & 0xf);  // CAP.DSTRD
-        munmap(regs, 4096);
-        dr.bar_len = ((2ul * (dr.qid0 + std::max<uint32_t>(total_q, 1)) + 2) * dr.stride + 4095) / 4096 * 4096;
-        void* bar = mmap(nullptr, dr.bar_len, PROT_READ | PROT_WRITE, MAP_SHARED, r, 0x1000);
-        close(r);
+        void* bar = mmap(nullptr, dr.bar_len, PROT_READ | PROT_WRITE, MAP_SHARED, r, dr.bar_at);
+        const int map_errno = errno;
+        if (!claim_)
+            close(r);
         if (bar == MAP_FAILED)
-            fail("map the doorbells of " + res);
+            fail_sys("map the doorbells of " + res, map_errno);
+        const cudaError_t reg = cudaHostRegister(bar, dr.bar_len, cudaHostRegisterIoMemory | cudaHostRegisterMapped);
+        if (reg != cudaSuccess)
+            munmap(bar, dr.bar_len);  // release() unregisters only what dr.bar names, so a mapping CUDA refused goes here
+        ck(reg, "register BAR0");
         dr.bar = bar;
-        ck(cudaHostRegister(dr.bar, dr.bar_len, cudaHostRegisterIoMemory | cudaHostRegisterMapped), "register BAR0");
         ck(cudaHostGetDevicePointer(&dr.bar_dev, dr.bar, 0), "BAR0 device pointer");
     }
 
     [[noreturn]] static void fail(const std::string& what) { throw std::runtime_error("xmem: " + what); }
+    // A call the module (or mmap) refused with error e; hint only where a claim's limit (EACCES, EDQUOT) did not refuse it.
+    [[noreturn]] static void fail_sys(const std::string& what, int e, const char* hint = nullptr)
+    {
+        fail(what + ": " + strerror(e) + (hint && e != EACCES && e != EDQUOT ? std::string(" (") + hint + ")" : ""));
+    }
     static void ck(cudaError_t e, const char* what) { if (e) fail(std::string(what) + ": " + cudaGetErrorString(e)); }
     static void cuck(CUresult e, const char* what) { if (e) fail(std::string(what) + ": CUresult " + std::to_string(e)); }
 
     // Kernels still using the cache end; closing /dev/xmem deletes the queues before the memory they use is unpinned
-    // (and before O_EXCL on the block devices goes); then the memory is freed. Also after a constructor that failed.
+    // (and before O_EXCL on the block devices goes; a claim's node, whose doorbell mapping holds it open, when that is
+    // unmapped); then the memory is freed. Also after a constructor that failed.
     void release()
     {
         freed(cudaDeviceSynchronize(), "(waiting for the cache's kernels)");
@@ -469,6 +515,7 @@ private:
     cache c_{};
     std::vector<drive> drives_;
     detail::unique_fd fd_;  // /dev/xmem; declared after the drives, so it closes before their O_EXCL block fds
+    std::optional<xmem_claim> claim_;  // when fd_ is a claim's node (XMEM_DEV)
     detail::vram_block vram_;
     uint8_t* host_ = nullptr;  // queues, PRP lists and (unless given) L2, as allocated
     std::vector<std::unique_ptr<uint8_t, detail::aligned_free>> stream_host_mem_;

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -458,6 +459,15 @@ struct BenchCtx {
     std::vector<uint64_t> comp_waves;
     std::vector<uint64_t> comp_reqs;
     std::vector<std::vector<double>> lats_us;
+    std::function<void()> stop_arb;
+};
+
+struct StopArbGuard {
+    const std::function<void()>& fn;
+    explicit StopArbGuard(const std::function<void()>& f) : fn(f) {}
+    ~StopArbGuard() { if (fn) fn(); }
+    StopArbGuard(const StopArbGuard&) = delete;
+    StopArbGuard& operator=(const StopArbGuard&) = delete;
 };
 
 template <class Fn>
@@ -489,6 +499,7 @@ std::vector<Req> build_init_reqs(uint32_t r, uint32_t s, uint32_t batch, uint32_
 double run_zerosm(BenchCtx& b)
 {
     std::vector<std::unique_ptr<ZeroSmChannel<RING_CAP>>> chans;
+    StopArbGuard stop_arb_guard{b.stop_arb};
     for (uint32_t r = 0; r < b.K; ++r) {
         chans.push_back(std::make_unique<ZeroSmChannel<RING_CAP>>(b.ring_ptrs[r], b.r_batch[r], b.r_depth[r], false, !b.verify_k));
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
@@ -591,15 +602,17 @@ double run_stream_submit(BenchCtx& b)
         std::vector<StreamGuard>& comps;
         ~StreamUnblocker()
         {
+            static constexpr uint32_t UNBLOCK_DRAIN_MS = 1000;
             for (uint32_t r = 0; r < b.K; ++r) {
                 if (!drain_stream_nothrow(ios[r].s)) {
                     b.ring_ptrs[r]->cpl.tail.store(UINT64_MAX, std::memory_order_release);
-                    drain_stream_nothrow(ios[r].s, 1000);
+                    drain_stream_nothrow(ios[r].s, UNBLOCK_DRAIN_MS);
                 }
                 drain_stream_nothrow(comps[r].s);
             }
         }
     } stream_unblocker{b, ios, comps};
+    StopArbGuard stop_arb_guard{b.stop_arb};
 
     return run_deadline(b.opt.warm_ms, b.opt.dur_ms, b.gemm_measure, [&](uint64_t, uint64_t warm_end, uint64_t end_ns) {
         bool started_meas = false;
@@ -876,6 +889,19 @@ double run_persistent_2sm(BenchCtx& b)
     });
 }
 
+struct MethodSpec {
+    unsigned streams_per_reader;
+    bool needs_ordered_cpl;
+};
+
+static MethodSpec method_spec(const std::string& method, bool verify_k)
+{
+    if (method == "zerosm") return {verify_k ? 3U : 2U, true};
+    if (method == "stream_submit") return {2U, true};
+    if (method == "cpu_sync") return {1U, true};
+    return {1U, false};
+}
+
 int run_readers(const Options& opt)
 {
     if (opt.readers == 0 || opt.readers > 16 || opt.depth == 0 || opt.depth > 16 || opt.batch == 0 || opt.batch > 128)
@@ -905,9 +931,12 @@ int run_readers(const Options& opt)
         throw std::invalid_argument("req_bytes must be a multiple of 4096");
     if (opt.parts.size() > 1 && (STRIPE_4K * LBA_BYTES) % opt.req_bytes != 0)
         throw std::invalid_argument("req_bytes must divide 256 KiB stripe for multi-drive");
-    if ((opt.method == "stream_submit" || K >= 4) && 2U * K > 8U && opt.max_conn.empty()) {
-        std::fprintf(stderr, "xmem::arbiter: tip: set CUDA_DEVICE_MAX_CONNECTIONS=32 when running %u concurrent reader streams to avoid Hyper-Q channel aliasing\n",
-                     K);
+    const bool verify_k = (opt.consumer == "kernel");
+    const MethodSpec spec = method_spec(opt.method, verify_k);
+    const unsigned total_streams = spec.streams_per_reader * K + (opt.co_gemm ? 1U : 0U);
+    if (total_streams > 8U && opt.max_conn.empty()) {
+        std::fprintf(stderr, "xmem::arbiter: tip: set CUDA_DEVICE_MAX_CONNECTIONS=32 when running %u streams (%u readers x %u/reader) to avoid Hyper-Q channel aliasing\n",
+                     total_streams, K, spec.streams_per_reader);
     }
 
     if (opt.seed_ssd) {
@@ -923,7 +952,6 @@ int run_readers(const Options& opt)
     check_cu(cuCtxGetCurrent(&ctx), "cuCtxGetCurrent");
 
     const bool is_qos = (opt.workload == "qos");
-    const bool verify_k = (opt.consumer == "kernel");
     const bool lba_mode = (use_nvme || is_linux_io);
     const bool gpu_uses_rings = (opt.method != "cpu_sync" && !is_linux_io);
 
@@ -1068,6 +1096,8 @@ int run_readers(const Options& opt)
         std::atomic<bool> stop_arb{false};
         std::atomic<bool> arb_error{false};
         std::vector<TenantStats> arb_stats(K);
+        const bool use_ordered = spec.needs_ordered_cpl;
+        std::vector<CommitRing<RING_CAP>> commit_rings(use_ordered ? K : 0U);
         std::atomic<double> arb_busy_ratio{0.0};
         std::thread arb_thread([&]() {
             try {
@@ -1084,7 +1114,8 @@ int run_readers(const Options& opt)
                         sum0 += ring_ptrs[r]->req.head.load(std::memory_order_relaxed) +
                                 ring_ptrs[r]->cpl.tail.load(std::memory_order_relaxed);
                     }
-                    serve(ring_ptrs, ex, wfq, *issuer_ptr, cli::now_ns(), arb_stats);
+                    if (use_ordered) serve_ordered(ring_ptrs, ex, wfq, *issuer_ptr, cli::now_ns(), arb_stats, commit_rings);
+                    else serve(ring_ptrs, ex, wfq, *issuer_ptr, cli::now_ns(), arb_stats);
                     uint64_t sum1 = 0;
                     for (uint32_t r = 0; r < K; ++r) {
                         sum1 += ring_ptrs[r]->req.head.load(std::memory_order_relaxed) +
@@ -1103,11 +1134,12 @@ int run_readers(const Options& opt)
             std::atomic<bool>& stop;
             std::thread& t;
             ArbJoiner(std::atomic<bool>& s, std::thread& th) : stop(s), t(th) {}
-            ~ArbJoiner()
+            void stop_now()
             {
                 stop.store(true, std::memory_order_release);
                 if (t.joinable()) t.join();
             }
+            ~ArbJoiner() { stop_now(); }
             ArbJoiner(const ArbJoiner&) = delete;
             ArbJoiner& operator=(const ArbJoiner&) = delete;
         } arb_joiner(stop_arb, arb_thread);
@@ -1116,7 +1148,8 @@ int run_readers(const Options& opt)
                    r_bytes, r_batch, r_depth, d_err.ptr, d_ver.ptr, &arb_error,
                    opt.co_gemm ? &co_runner.measure : nullptr,
                    std::vector<uint64_t>(K, 0), std::vector<uint64_t>(K, 0),
-                   std::vector<std::vector<double>>(K)};
+                   std::vector<std::vector<double>>(K),
+                   [&]() { arb_joiner.stop_now(); }};
         for (uint32_t r = 0; r < K; ++r) b.lats_us[r].reserve(16384);
 
         if (opt.method == "zerosm") meas_s = run_zerosm(b);
@@ -1124,8 +1157,7 @@ int run_readers(const Options& opt)
         else if (opt.method == "cpu_sync") meas_s = run_cpu_sync(b);
         else meas_s = run_persistent_2sm(b);
 
-        stop_arb.store(true, std::memory_order_release);
-        if (arb_thread.joinable()) arb_thread.join();
+        arb_joiner.stop_now();
         co_runner.finish();
 
         comp_waves = std::move(b.comp_waves);

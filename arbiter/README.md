@@ -10,7 +10,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 |---|---|
 | `wfq.h` | Per-drive weighted fair queuing in device time, with an in-flight cap, an in-flight budget, optional online calibration, a FIFO baseline and ablation switches. |
 | `config.h` | Parser of the configuration file (settings and cost classes). |
-| `issuer.h` | The issuer interface (`submit`, `reap`), the issuer kinds, and `serve()`: tenant rings -> arbiter -> issuer -> completion rings. |
+| `issuer.h` | The issuer interface (`submit`, `reap`), the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
 | `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
@@ -19,7 +19,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
-| `zerosm_channel.h` | Multi-reader CUDA stream channel: copy-engine batch transfers with `WriteValue64` / `WaitValue64`, no SM kernels. |
+| `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
 | `cuda_raii.h` | CUDA RAII guards and bounded stream-drain helpers. |
 | `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`. |
 | `bench_arbiter.cu` | One process: issuer, arbiter and tenants as threads. |
@@ -27,7 +27,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
 | `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
 | `test_extent.cpp` | Ring, extent-check and arbiter-issuer loop tests with a fake issuer. |
-| `test_zerosm_ring.cpp` | Multi-reader host concurrency and weighted-fairness tests of `Ring`, `Extents` and `serve()`. |
+| `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, and ordered-commit tests of `Ring`, `Extents`, `serve()`, and `serve_ordered()`. |
 
 ## Build and run
 
@@ -39,7 +39,7 @@ CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_MODULE_LOADING=EAGER build/arbiter/bench_mul
   --mode readers --method zerosm --consumer kernel --readers 8 --batch 64 --depth 4
 ```
 
-Set `CUDA_DEVICE_MAX_CONNECTIONS=32` for 4 or more concurrent reader streams. `bench_arbiter` and `arb_server` run as
+Set `CUDA_DEVICE_MAX_CONNECTIONS=32` when total concurrent streams exceed 8. `bench_arbiter` and `arb_server` run as
 root, on a drive bound to `xmem_nvme`; their arguments are in the header comments.
 
 `bench_multireader` flags (defaults in brackets):

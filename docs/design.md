@@ -39,7 +39,25 @@ Kernel side:
 
 - `kernel/0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3 `nvme`): `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them.
 - `kernel/0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
-- `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes.
+- `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes. A queue that cannot be deleted marks its drive stuck: pins for that drive (and pins of physical addresses) stay until reboot, and so does the module.
+
+Claims give a container one drive's queues and pins without `/dev/xmem` (limits in `kernel/claim.h`). Root makes them
+on `/dev/xmem`; each holds a module reference, so `rmmod` is refused while one exists.
+
+| ioctl | on | does | errors |
+|---|---|---|---|
+| `XMEM_CLAIM_CREATE` `{uid, pci, qid0, nq, vram, host}` | `/dev/xmem` | makes node `/dev/xmem-<uid>` (mode 0600) | `EINVAL` uid not 1-63 of `[0-9A-Za-z-]`, ids outside 1..65535; `ENODEV` pci not an NVMe controller; `EEXIST` uid taken; `EBUSY` ids overlap another claim on the drive; `EIO` drive stuck |
+| `XMEM_CLAIM_DESTROY` uid | `/dev/xmem` | removes the node | `ENOENT`; `EBUSY` while a file of the node is open or a pin it pays for remains, adopted or frozen by a stuck drive |
+| `XMEM_CLAIM_LIST` `{n, out}` | both | up to n claims (a node: its own) with doorbell stride, stuck and bytes used; n returns the count | `EFAULT`; `ENOMEM` |
+| `XMEM_PIN`, `XMEM_HOST` | node | as on `/dev/xmem`, charged to the claim's `vram` / `host` bytes | `EACCES` pci not the claim's drive; `EDQUOT` over budget |
+| `XMEM_QUEUE` | node | as on `/dev/xmem` | `EACCES` pci not the claim's drive, qid outside `[qid0, qid0 + nq)` (`nq` 0: none) |
+| `mmap` | node | the BAR0 pages holding the claim's doorbells, at BAR0 offsets (as sysfs `resource0`); with a stride below 2 KiB such a page also holds other queues' doorbells, the admin queue's included, so a claim with queues is trusted with its drive | `EACCES` other pages or `nq` 0; `EINVAL` not `MAP_SHARED`, past BAR0; `ENODEV` on `/dev/xmem` |
+| `XMEM_ADOPT` | `/dev/xmem` | also returns the uid of the source file's claim (`""`: none); the pins stay charged to it | `ENOTTY` on a node, as `XMEM_RW` and the claim calls |
+
+A doorbell mapping is not revoked when the NVMe controller is unbound or removed; it lasts until it is unmapped.
+A path to a claim's node kept past its destroy can open a later claim that reuses the minor: stop the containers first.
+On a stock-configured NVIDIA driver, registering the doorbell mapping with CUDA needs CAP_SYS_ADMIN, so a claim with
+queues serves a privileged process only; unprivileged tenants take the mediated path.
 
 ## Backend
 

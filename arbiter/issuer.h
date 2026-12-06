@@ -8,6 +8,7 @@
 //             needs a GPU kernel per batch, so it queues behind tenants' kernels.
 // Slack rule: CpuP2P while the node has an idle core per ~3 M commands/s; Resident when cores are the bottleneck.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -51,6 +52,95 @@ template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& no
 
 struct TenantStats { unsigned long long rejected = 0, lost = 0; };  // requests refused; completions a full ring lost
 
+// Reorders out-of-order completions back into submission sequence so multi-wave ring waits (d_cpl_tail >= next)
+// never observe Wave k+1 before Wave k has landed. Capacity N matches TenantRings<N>.
+template <unsigned N> struct CommitRing {
+    static_assert(N > 0 && (N & (N - 1)) == 0, "CommitRing capacity must be non-zero power of two");
+    std::array<Cpl, N> slot{};
+    std::array<uint8_t, N> ready{};
+    uint64_t next_seq = 0;
+    uint64_t head = 0;
+
+    bool has_room() const { return (next_seq - head) < N; }
+    uint64_t assign()
+    {
+        if (!has_room()) throw std::logic_error("CommitRing: full");
+        return next_seq++;
+    }
+
+    unsigned commit(uint64_t seq, const Cpl& c, Ring<Cpl, N>& cpl)
+    {
+        const uint64_t outstanding = next_seq - head;
+        const uint64_t off = seq - head;
+        if (off >= outstanding) throw std::logic_error("CommitRing: sequence out of range");
+        const size_t pos = static_cast<size_t>(seq & (N - 1));
+        if (ready[pos]) throw std::logic_error("CommitRing: duplicate sequence commit");
+        if (off != 0) {
+            slot[pos] = c;
+            ready[pos] = 1;
+            return 0;
+        }
+
+        const uint64_t cpl_head = cpl.head.load(std::memory_order_acquire);
+        const uint64_t cpl_tail = cpl.tail.load(std::memory_order_relaxed);
+        uint64_t pushed = 0;
+        unsigned lost = 0;
+        if (cpl_tail - cpl_head < N) {
+            cpl.slot[cpl_tail & (N - 1)] = c;
+            ++pushed;
+        } else {
+            ++lost;
+        }
+        ++head;
+        while (head != next_seq) {
+            const size_t hpos = static_cast<size_t>(head & (N - 1));
+            if (!ready[hpos]) break;
+            ready[hpos] = 0;
+            if ((cpl_tail + pushed) - cpl_head < N) {
+                cpl.slot[(cpl_tail + pushed) & (N - 1)] = slot[hpos];
+                ++pushed;
+            } else {
+                ++lost;
+            }
+            ++head;
+        }
+        if (pushed) cpl.tail.store(cpl_tail + pushed, std::memory_order_release);
+        return lost;
+    }
+};
+
+namespace detail {
+
+template <unsigned N, class HasRoomFn, class AssignFn, class CommitFn>
+void serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
+                std::vector<TenantStats>& st, HasRoomFn&& has_room, AssignFn&& assign, CommitFn&& commit)
+{
+    for (uint32_t i = 0; i < t.size(); i++) {
+        Req r;
+        for (unsigned k = 0; t[i] && k < N && q.queued(i) < N && has_room(i) && t[i]->req.pop(r); k++) {
+            const uint64_t seq = assign(i);
+            Cmd c;
+            if (!ex.command(i, r, c)) {
+                st[i].rejected++;
+                st[i].lost += commit(i, seq, Cpl{r.tag, REJECTED}, t[i]->cpl);
+                continue;
+            }
+            c.seq = seq;
+            if (!q.enqueue(c)) {
+                st[i].rejected++;
+                st[i].lost += commit(i, seq, Cpl{r.tag, REJECTED}, t[i]->cpl);
+            }
+        }
+    }
+    step(q, is, now_ns, [&](const Done& d) {
+        if (TenantRings<N>* r = t[d.c.tenant]) {
+            st[d.c.tenant].lost += commit(d.c.tenant, d.c.seq, Cpl{d.c.tag, d.status}, r->cpl);
+        }
+    });
+}
+
+}  // namespace detail
+
 // One poll of the arbiter: tenants' requests become commands (or REJECTED completions), the arbiter schedules them, the
 // issuer sends them, completions go back to the tenants' rings. t[i] null: tenant i is gone. Each tenant gets at most N
 // requests read per poll and at most N queued, so one that floods its ring (or writes a bogus tail) cannot hold the loop
@@ -58,19 +148,24 @@ struct TenantStats { unsigned long long rejected = 0, lost = 0; };  // requests 
 template <unsigned N>
 void serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
 {
-    for (uint32_t i = 0; i < t.size(); i++) {
-        Req r;
-        for (unsigned k = 0; t[i] && k < N && q.queued(i) < N && t[i]->req.pop(r); k++) {
-            Cmd c;
-            if (!ex.command(i, r, c) || !q.enqueue(c)) {
-                st[i].rejected++;
-                st[i].lost += !t[i]->cpl.push({r.tag, REJECTED});
-            }
-        }
-    }
-    step(q, is, now_ns, [&](const Done& d) {
-        if (TenantRings<N>* r = t[d.c.tenant]) st[d.c.tenant].lost += !r->cpl.push({d.c.tag, d.status});
-    });
+    detail::serve_loop(
+        t, ex, q, is, now_ns, st,
+        [](uint32_t) { return true; },
+        [](uint32_t) { return uint64_t{0}; },
+        [](uint32_t, uint64_t, const Cpl& c, Ring<Cpl, N>& cpl) { return unsigned{!cpl.push(c)}; });
+}
+
+// Variant of serve() that commits completions into t[i]->cpl strictly in submission order via CommitRing<N>.
+template <unsigned N>
+void serve_ordered(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
+                   std::vector<TenantStats>& st, std::vector<CommitRing<N>>& cr)
+{
+    if (cr.size() < t.size()) throw std::invalid_argument("serve_ordered: CommitRing count < tenant count");
+    detail::serve_loop(
+        t, ex, q, is, now_ns, st,
+        [&](uint32_t i) { return cr[i].has_room(); },
+        [&](uint32_t i) { return cr[i].assign(); },
+        [&](uint32_t i, uint64_t seq, const Cpl& c, Ring<Cpl, N>& cpl) { return cr[i].commit(seq, c, cpl); });
 }
 
 }  // namespace xmem::arbiter

@@ -207,12 +207,213 @@ static void check_striping_bijection()
     }
 }
 
+// Ensures serve_ordered holds cpl.tail across real reaps until blocked heads arrive, handles partial prefix
+// flushes, backpressure, ring wrap-around, rejected commands, full-cpl loss counting, and invalid seq checks.
+static void check_ordered_commit()
+{
+    struct HoldTwoIssuer : Issuer {
+        std::vector<Cmd> q;
+        bool hold0 = true;
+        bool hold10 = true;
+        unsigned reaped = 0;
+        bool submit(const Cmd& c, double) override { q.push_back(c); return true; }
+        unsigned reap(Done* out, unsigned max, double) override
+        {
+            unsigned n = 0;
+            for (size_t k = q.size(); k > 0 && n < max; --k) {
+                const Cmd c = q[k - 1];
+                if ((c.tag == 0 && hold0) || (c.tag == 10 && hold10)) continue;
+                q.erase(q.begin() + static_cast<ptrdiff_t>(k - 1));
+                out[n++] = Done{c, 100.0, 0};
+            }
+            reaped += n;
+            return n;
+        }
+        unsigned errors() const override { return 0; }
+    };
+
+    // 1. Multi-gap OOO holdback (tags 0 and 10 held), Extent reject (5), and Wfq::enqueue reject (12).
+    {
+        constexpr unsigned RING_N = 1024;
+        TenantRings<RING_N> rings;
+        std::vector<TenantRings<RING_N>*> rp{&rings};
+        Extents ex(4096, 131072);
+        std::vector<uint64_t> bus(16, 1ULL << 24);
+        ex.add({0, 16 * GPU_PAGE, bus});
+        ex.drive(0, {0, 100000ULL});
+
+        Config cfg;
+        cfg.depth = 128;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+        Wfq q(cfg, {1.0});
+        std::vector<TenantStats> st(1);
+        std::vector<CommitRing<RING_N>> cr(1);
+
+        for (uint64_t i = 0; i < 64; ++i) {
+            const uint64_t lba = (i == 5) ? 200000ULL : (i % 1024);
+            const uint8_t op = (i == 12) ? 0x01 : 0x02;
+            CK(rings.req.push(Req{i, lba, 0, 0, 4096, op}));
+        }
+
+        HoldTwoIssuer ooo;
+        // Call 1 submits all 62 valid requests while reap() still sees an empty queue.
+        serve_ordered(rp, ex, q, ooo, 0.0, st, cr);
+        CK(st[0].rejected == 2);
+        CK(st[0].lost == 0);
+        CK(ooo.reaped == 0);
+        CK(ooo.q.size() == 62);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+
+        // Call 2 reaps all 60 non-held items (63..13, skip 12, 11, 9..6, skip 5, 4..1) while 0 & 10 stay held.
+        serve_ordered(rp, ex, q, ooo, 1.0, st, cr);
+        CK(ooo.reaped == 60);
+        CK(ooo.q.size() == 2);
+        CK(st[0].lost == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+
+        // Releasing seq 0 alone must flush only prefix [0..9] (including REJECTED at 5) and stop before 10.
+        ooo.hold0 = false;
+        serve_ordered(rp, ex, q, ooo, 2.0, st, cr);
+        CK(ooo.reaped == 61);
+        CK(ooo.q.size() == 1);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 10);
+
+        // Releasing seq 10 flushes [10..63] (including Wfq-rejected 12).
+        ooo.hold10 = false;
+        serve_ordered(rp, ex, q, ooo, 3.0, st, cr);
+        CK(ooo.reaped == 62);
+        CK(ooo.q.empty());
+        CK(st[0].lost == 0);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 64);
+
+        for (uint64_t i = 0; i < 64; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i);
+            CK(c.status == ((i == 5 || i == 12) ? REJECTED : 0));
+        }
+        Cpl extra{};
+        CK(!rings.cpl.pop(extra));
+    }
+
+    // 2. Small ring (N=16): backpressure when head is stalled, nullptr tenant slot, wrap-around past N, and lost accounting.
+    {
+        constexpr unsigned SMALL_N = 16;
+        TenantRings<SMALL_N> rings;
+        std::vector<TenantRings<SMALL_N>*> rp{&rings, nullptr};
+        Extents ex(4096, 131072);
+        std::vector<uint64_t> bus(16, 1ULL << 24);
+        ex.add({0, 16 * GPU_PAGE, bus});
+        ex.drive(0, {0, 100000ULL});
+
+        Config cfg;
+        cfg.depth = 64;
+        cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+        Wfq q(cfg, {1.0, 1.0});
+        std::vector<TenantStats> st(2);
+        std::vector<CommitRing<SMALL_N>> cr(2);
+
+        for (uint64_t i = 0; i < 16; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        HoldTwoIssuer ooo;
+        ooo.hold10 = false;
+        serve_ordered(rp, ex, q, ooo, 0.0, st, cr);
+        CK(!cr[0].has_room());
+        CK(ooo.q.size() == 16);
+
+        // Push 4 more (16..19): CommitRing is full while 0 is held, so 16..19 must stay in req even after 1..15 reap.
+        for (uint64_t i = 16; i < 20; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve_ordered(rp, ex, q, ooo, 1.0, st, cr);
+        CK(ooo.reaped == 15);
+        CK(!cr[0].has_room());
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 0);
+        CK(rings.req.head.load(std::memory_order_acquire) == 16);
+
+        // Release seq 0 -> commits 0..15 and picks up 16..19 (seq wrapping past SMALL_N=16).
+        ooo.hold0 = false;
+        serve_ordered(rp, ex, q, ooo, 2.0, st, cr);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 16);
+        for (uint64_t i = 0; i < 16; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i && c.status == 0);
+        }
+        // Call 4 submits 16..19 (seq wrapping past SMALL_N=16); Call 5 reaps and commits them.
+        serve_ordered(rp, ex, q, ooo, 3.0, st, cr);
+        CK(rings.req.head.load(std::memory_order_acquire) == 20);
+        serve_ordered(rp, ex, q, ooo, 3.5, st, cr);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 20);
+        for (uint64_t i = 16; i < 20; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i && c.status == 0);
+        }
+        CK(st[0].lost == 0);
+
+        // Full completion ring: push 18 requests without popping cpl -> 16 fit, 2 counted as lost without stalling.
+        for (uint64_t i = 20; i < 36; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve_ordered(rp, ex, q, ooo, 4.0, st, cr);
+        serve_ordered(rp, ex, q, ooo, 5.0, st, cr);
+        CK(rings.cpl.tail.load(std::memory_order_acquire) == 36);
+        for (uint64_t i = 36; i < 38; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
+        serve_ordered(rp, ex, q, ooo, 6.0, st, cr);
+        serve_ordered(rp, ex, q, ooo, 7.0, st, cr);
+        CK(st[0].lost == 2);
+        for (uint64_t i = 20; i < 36; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i);
+        }
+        Cpl empty_cpl{};
+        CK(!rings.cpl.pop(empty_cpl));
+
+        // 3. Invalid / duplicate sequence checks on CommitRing.
+        CommitRing<SMALL_N> err_cr;
+        bool threw = false;
+        try {
+            err_cr.commit(0, Cpl{0, 0}, rings.cpl);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CK(threw);
+
+        const uint64_t s0 = err_cr.assign();
+        const uint64_t s1 = err_cr.assign();
+        CK(err_cr.commit(s1, Cpl{1, 0}, rings.cpl) == 0);
+        threw = false;
+        try {
+            err_cr.commit(s1, Cpl{1, 0}, rings.cpl);  // duplicate OOO commit
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CK(threw);
+        threw = false;
+        try {
+            err_cr.commit(s1 + 1, Cpl{2, 0}, rings.cpl);  // unassigned seq >= next_seq
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CK(threw);
+        CK(err_cr.commit(s0, Cpl{0, 0}, rings.cpl) == 0);
+        threw = false;
+        try {
+            err_cr.commit(s0, Cpl{0, 0}, rings.cpl);  // stale seq < head
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CK(threw);
+        Cpl d0{}, d1{};
+        CK(rings.cpl.pop(d0) && rings.cpl.pop(d1));
+        CK(d0.tag == 0 && d1.tag == 1);
+    }
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency();
     check_wfq_fairness();
     check_striping_bijection();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection)\n");
+    check_ordered_commit();
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit)\n");
     return 0;
 }
 

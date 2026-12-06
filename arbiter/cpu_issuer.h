@@ -55,7 +55,7 @@ public:
     std::vector<uint64_t> adopt(int xfd, uint64_t len) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
-        xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data())};
+        xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}};
         if (len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
             throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
         return bus;
