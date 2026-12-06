@@ -5,11 +5,18 @@
 #include "config.h"
 #include "extent.h"
 #include "issuer.h"
+#include "xproc.h"
 #include "xmem/main.h"
 
 using namespace xmem::arbiter;
 static int fails = 0;
 static void check(bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
+
+struct Stuck : Issuer {  // never completes: the tenant's commands pile up at the arbiter
+    bool submit(const Cmd&, double) override { return true; }
+    unsigned reap(Done*, unsigned, double) override { return 0; }
+    unsigned errors() const override { return 0; }
+};
 
 static int run()
 {
@@ -93,11 +100,7 @@ static int run()
 
         std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
         Wfq w1(parse_config(one_deep), {1, 1});
-        struct Stuck : Issuer {  // never completes: the tenant's commands pile up at the arbiter
-            bool submit(const Cmd&, double) override { return true; }
-            unsigned reap(Done*, unsigned, double) override { return 0; }
-            unsigned errors() const override { return 0; }
-        } stuck;
+        Stuck stuck;
         TenantRings<N> r0{};
         std::vector<TenantRings<N>*> gone{&r0, nullptr};  // tenant 1 is gone: never read, never answered
         for (int k = 0; k < 4; k++) {
@@ -134,6 +137,33 @@ static int run()
             serve(t, ex, w, ni, 20 + round, st);
         }
         check(order && next == sent && st[0].lost == 0, "once it reaps, every request it sent completes, in order");
+    }
+
+    puts("serve_live: a tenant that dies");
+    {
+        std::vector<std::unique_ptr<XRings>> own;
+        std::vector<XRings*> rings;
+        std::vector<int> socks, peers;
+        for (int i = 0; i < 2; i++) {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) throw std::runtime_error("socketpair");
+            own.emplace_back(new XRings()), rings.push_back(own.back().get()), socks.push_back(sv[0]), peers.push_back(sv[1]);
+        }
+        for (unsigned i = 0; i < 6; i++) rings[0]->req.push({i, 0, 0, a, 4096, 0x02});
+        std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
+        Wfq w(parse_config(one_deep), {1, 1});
+        std::vector<TenantStats> st(2);
+        Stuck stuck;
+        const double live_ns = 20e6;
+        double closed = 0, found = 0;
+        serve_live(rings, socks, ex, w, stuck, st, live_ns, [&](double now) {
+            if (!closed && w.queued(0)) close(peers[0]), closed = now;  // tenant 0 dies with commands queued
+            if (closed && !rings[0]) found = now;
+            return !found && (!closed || now - closed < 1e9);
+        });
+        check(found && found - closed <= live_ns + 10e6 && w.queued(0) == 0 && rings[1],
+              "a dead tenant is found within the liveness interval, its queued commands dropped, the other kept");
+        close(peers[1]), close(socks[1]);
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;

@@ -95,28 +95,37 @@ inline int recv_fds(int sock, void* data, size_t len, int* fds)
     return -1;
 }
 
+// Waits up to timeout_ms for the live tenants' sockets with one poll(); a closed one means the tenant died: its ring is
+// let go (never read again, its completions discarded), its queued requests dropped, its socket closed; its extent stays
+// pinned (commands in flight may still land there). Bytes a tenant sent are read and dropped.
+inline void check_tenants(std::vector<XRings*>& rings, const std::vector<int>& socks, Wfq& q, std::vector<pollfd>& pf,
+                          int timeout_ms)
+{
+    pf.resize(socks.size());
+    for (uint32_t i = 0; i < pf.size(); i++) pf[i] = {rings[i] ? socks[i] : -1, POLLIN, 0};  // poll skips fd -1
+    if (poll(pf.data(), pf.size(), timeout_ms) <= 0) return;
+    for (uint32_t i = 0; i < pf.size(); i++) {
+        if (!pf[i].revents) continue;
+        char b[64];
+        const ssize_t n = recv(socks[i], b, sizeof b, MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            rings[i] = nullptr, q.drop(i), close(socks[i]);
+    }
+}
+
 // The server's loop: serve() over the tenants' rings (rings[i] null: tenant i is gone) until tick(now), called every
-// millisecond, returns false. Every live_ns each live tenant's socket is checked; a closed one means the tenant died:
-// its ring is let go (never read again, its completions discarded), its queued requests dropped, its socket closed; its
-// extent stays pinned (commands in flight may still land there). Returns the busy time: ns in polls that moved anything.
+// millisecond, returns false; every live_ns check_tenants(). A dead tenant is found within live_ns; until then at most N
+// of its requests run, as its completion ring fills. Returns the busy time: ns in polls that moved anything.
 template <class Tick>
 double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, const Extents& ex, Wfq& q, Issuer& is,
                   std::vector<TenantStats>& st, double live_ns, Tick&& tick)
 {
+    std::vector<pollfd> pf;
     double busy = 0, last_tick = 0, last_live = 0;
     for (double now = cli::now_ns();;) {
         if (now - last_tick >= 1e6) {
             last_tick = now;
-            if (now - last_live >= live_ns) {
-                last_live = now;
-                for (uint32_t i = 0; i < rings.size(); i++) {
-                    if (!rings[i]) continue;
-                    pollfd pf{socks[i], POLLIN, 0};
-                    char b;
-                    if (poll(&pf, 1, 0) > 0 && recv(socks[i], &b, 1, MSG_DONTWAIT) <= 0 && errno != EINTR)
-                        rings[i] = nullptr, q.drop(i), close(socks[i]);
-                }
-            }
+            if (now - last_live >= live_ns) last_live = now, check_tenants(rings, socks, q, pf, 0);
             if (!tick(now)) return busy;
         }
         const unsigned moved = serve(rings, ex, q, is, now, st);

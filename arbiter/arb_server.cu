@@ -12,7 +12,7 @@
 //     user and the uid decides; without, only the server's user can connect.
 // env: ARB_PART (partition or namespace, not mounted; XMEM_NVME: its controller where sysfs names none), ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63),
 //      ARB_CORE (the CPU the serving thread runs on; unset: not pinned), ARB_WARM (2 s before measuring),
-//      ARB_LIVENESS_MS (1: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive)
+//      ARB_LIVENESS_MS (100: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive)
 // prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then
 //         server,window_s,issuer_errors,requests,busy_s,busy_ns_per_request  (requests and busy time over the whole run)
 #include <cuda.h>
@@ -175,7 +175,7 @@ static int run(int argc, char** argv)
     for (const T& t : ts) if (t.hi > ns.bytes) throw std::runtime_error("an LBA range is past the end of " + part);
     const unsigned qid0 = ns.linux_queues + 1;
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
-    const double warm = xmem::env_f64("ARB_WARM", 2, 0), live_ns = xmem::env_u64("ARB_LIVENESS_MS", 1, 1, 3600000) * 1e6;
+    const double warm = xmem::env_f64("ARB_WARM", 2, 0), live_ns = xmem::env_u64("ARB_LIVENESS_MS", 100, 1, 3600000) * 1e6;
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");

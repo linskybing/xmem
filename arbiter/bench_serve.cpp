@@ -99,7 +99,7 @@ static int run(int argc, char** argv)
 {
     const double secs = argc > 1 ? xmem::f64_in(argv[1], "SECONDS", 0.1) : 1;
     const unsigned out = argc > 2 ? xmem::u64_in(argv[2], "OUTSTANDING", 1, XRING - 1) : 32;
-    const double live_ns = xmem::env_u64("ARB_LIVENESS_MS", 1, 1, 3600000) * 1e6;
+    const double live_ns = xmem::env_u64("ARB_LIVENESS_MS", 100, 1, 3600000) * 1e6;
     puts("mode,tenants,outstanding,requests_per_s,ns_per_request,p50_ns,p99_ns,p999_ns,cpu_ns_per_request");
     for (unsigned k : {1u, 4u, 16u}) {
         const Result r = run_once(k, out, secs, live_ns);

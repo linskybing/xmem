@@ -67,7 +67,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_EXTENT_MB` | `arb_tenant`: VRAM extent size in MiB (64). |
 | `ARB_SOCK` | `arb_server`, `arb_tenant`: unix socket path (required). |
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
-| `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (1). |
+| `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (100); a dead tenant is found within it, meanwhile at most `XRING` of its requests run. |
 | `ARB_NULL` | `arb_server`: 1 serves with the null issuer (pins as usual, no command reaches the drive) (0). |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`). |
 
