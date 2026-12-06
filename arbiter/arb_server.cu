@@ -13,9 +13,11 @@
 // env: ARB_PART (partition or namespace, not mounted; XMEM_NVME: its controller where sysfs names none), ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63),
 //      ARB_CORE (the CPU the serving thread runs on; unset: not pinned), ARB_WARM (2 s before measuring),
 //      ARB_LIVENESS_MS (100: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive),
-//      ARB_SPIN_US (0: never sleeps; else the serving thread sleeps after that long without work until a tenant wakes it)
+//      ARB_SPIN_US (0: never sleeps; else the serving thread sleeps after that long without work until a tenant wakes it),
+//      ARB_FLUSH (1; 0, for timing only: completions go back without the GPU write flush, their data may not have landed)
 // prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then
-//         server,window_s,issuer_errors,requests,busy_s,busy_ns_per_request  (requests and busy time over the whole run)
+//         server,window_s,issuer_errors,requests,busy_s,busy_ns_per_request  (requests and busy time over the whole run)  then
+//         flush,needed,skipped,calls,total_s  (cuFlushGPUDirectRDMAWrites in the issuer's reap, over the whole run)
 #include <cuda.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -189,6 +191,10 @@ static int run(int argc, char** argv)
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);  // with ARB_NULL only for the pins
     NullIssuer nul;
     Issuer& io = xmem::env_u64("ARB_NULL", 0, 0, 1) ? static_cast<Issuer&>(nul) : is;
+    const bool no_flush = !xmem::env_u64("ARB_FLUSH", 1, 0, 1);
+    const char* timing_only = "arb_server: ARB_FLUSH=0: completions are returned without the GPU write flush; results are "
+                              "for timing only, data may not have landed when a tenant sees its completion\n";
+    if (no_flush) is.skip_flush_for_timing(), fputs(timing_only, stderr);
 
     register_tenants(ts, listen_at(sockp.c_str(), any_uid), ns, ex, is);
     cfg.depth = std::min(cfg.depth, nq * qd);
@@ -216,6 +222,8 @@ static int run(int argc, char** argv)
         requests += st[i].completed;
     }
     printf("server,%.1f,%u,%llu,%.3f,%.1f\n", secs, io.errors(), requests, busy / 1e9, requests ? busy / requests : 0.0);
+    printf("flush,%d,%d,%llu,%.6f\n", is.needs_flush(), no_flush, is.flushes(), is.flush_ns() / 1e9);
+    if (no_flush) fputs(timing_only, stdout);
     for (uint32_t i = 0; i < ts.size(); i++) if (ts[i].r) shm_unlink(shm_name(i).c_str());
     unlink(sockp.c_str());
     return io.errors() ? 3 : 0;

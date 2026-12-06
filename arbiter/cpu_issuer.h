@@ -4,7 +4,7 @@
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
 // On a GPU without GPUDirect RDMA write ordering (GeForce) reap flushes the peer writes before it returns completions, so
-// the issuer is made, and reaps, with that GPU's context current.
+// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed.
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -117,13 +118,24 @@ public:
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
             });
-        if (n && flush_)  // else a GPU consumer could see a completion before its data
+        if (n && flush_ && !timing_only_) {  // else a GPU consumer could see a completion before its data
+            const auto t0 = std::chrono::steady_clock::now();
             check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                 CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
                      "cuFlushGPUDirectRDMAWrites");
+            flush_ns_ += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+            flushes_++;
+        }
         return n;
     }
     unsigned errors() const override { return errors_; }
+
+    // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
+    // completion before its data have landed.
+    void skip_flush_for_timing() { timing_only_ = true; }
+    bool needs_flush() const { return flush_; }
+    unsigned long long flushes() const { return flushes_; }
+    double flush_ns() const { return flush_ns_; }
 
 private:
     void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth)
@@ -222,7 +234,9 @@ private:
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
     uint8_t* host_ = nullptr;
-    bool host_pinned_ = false, flush_ = false;
+    bool host_pinned_ = false, flush_ = false, timing_only_ = false;
+    unsigned long long flushes_ = 0;
+    double flush_ns_ = 0;
     std::vector<Q> q_;
 };
 

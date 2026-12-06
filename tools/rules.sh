@@ -4,7 +4,8 @@
 # nvme_backend.cuh includes nvme.cuh; backends include no container; array.cuh builds on the core and default_cache.cuh
 # only; the library includes only its own headers and system ones (so no plugin's header). Configuration: the
 # environment is read only in options.h; setenv / putenv / unsetenv nowhere; no XMEM_POLICY. Logs: the library prints
-# only on error or warning paths (the allow-list below, each with its reason). Ordering: the CPU issuer flushes in reap.
+# only on error or warning paths (the allow-list below, each with its reason). Ordering: the CPU issuer flushes in reap,
+# skipped only through skip_flush_for_timing(), which only arb_server calls (ARB_FLUSH=0, for timing).
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 fail() { echo "rules: $*"; bad=1; }
@@ -58,7 +59,10 @@ code_of "${lib[@]}" | grep -E '\b(printf|puts|fprintf|fputs|perror|vprintf|vfpri
   fail "library prints above (only errors and warnings may, see allowed)"
 
 # Ordering: the CPU issuer flushes peer writes inside reap, before it returns completions (GPUs without write ordering)
-code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(/, /return n;/' | grep -q 'cuFlushGPUDirectRDMAWrites(' ||
-  fail "arbiter/cpu_issuer.h: reap returns completions without cuFlushGPUDirectRDMAWrites"
+reap=$(code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(/, /return n;/')
+grep -q 'cuFlushGPUDirectRDMAWrites(' <<< "$reap" && grep -q 'if (n && flush_ && !timing_only_)' <<< "$reap" ||
+  fail "arbiter/cpu_issuer.h: reap returns completions without cuFlushGPUDirectRDMAWrites, or skips it on another condition"
+code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|arb_server\.cu):' &&
+  fail "skip_flush_for_timing() called above (only arb_server may, for ARB_FLUSH=0)"
 [ $bad = 0 ] && echo "rules ok"
 exit $bad

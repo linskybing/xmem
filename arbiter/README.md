@@ -15,7 +15,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory, and the server's need-wakeup flag; a request names an extent and an offset, never a bus address. |
 | `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
-| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering. |
+| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering (counted and timed). |
 | `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
 | `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
@@ -70,6 +70,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
 | `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (100); a dead tenant is found within it, meanwhile at most `XRING` of its requests run. |
 | `ARB_NULL` | `arb_server`: 1 serves with the null issuer (pins as usual, no command reaches the drive) (0). |
+| `ARB_FLUSH` | `arb_server`: 0 returns completions without the GPU write flush, for timing the flush by its absence only: data may not have landed when a tenant sees its completion; the server says so on stderr at start and in its output (1). Calls and total time of the flush are printed either way. |
 | `ARB_SPIN_US` | `arb_server`, `bench_serve`: microseconds the serving thread spins without work, with nothing queued or in flight, before it sleeps until a tenant pushes (0: never sleeps). A tenant that pushes without `wake()` (e.g. a GPU-fed ring) waits up to `ARB_LIVENESS_MS` after such a sleep. |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`); `arb_server` logs the claim it adopts each pin from. |
 | `XMEM_LAT_SAMPLES`, `XMEM_LAT_DUMP` | `arb_tenant` (qd): room for the latency samples, sized before the window (2^24), and a file for them raw, `XMEM_LAT_DUMP.ID` per tenant (`bench/latency.h`). |
