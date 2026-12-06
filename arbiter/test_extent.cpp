@@ -1,7 +1,6 @@
-// Tests of the tenant rings, the extent checks and the arbiter <-> issuer loop (ring.h, extent.h, issuer.h), with a fake
+// Tests of the tenant rings, the extent checks and the arbiter <-> issuer loop (ring.h, extent.h, issuer.h), with the null
 // issuer. No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
 #include <cstdio>
-#include <deque>
 #include <memory>
 #include "config.h"
 #include "extent.h"
@@ -11,18 +10,6 @@
 using namespace xmem::arbiter;
 static int fails = 0;
 static void check(bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
-
-struct FakeIssuer : Issuer {  // completes every command on the next reap
-    std::deque<Cmd> q;
-    bool submit(const Cmd& c, double) override { q.push_back(c); return true; }
-    unsigned reap(Done* out, unsigned max, double) override
-    {
-        unsigned n = 0;
-        for (; n < max && !q.empty(); n++) { out[n] = Done{q.front(), 1000, 0}; q.pop_front(); }
-        return n;
-    }
-    unsigned errors() const override { return 0; }
-};
 
 static int run()
 {
@@ -68,7 +55,7 @@ static int run()
     std::istringstream in("depth 8\nclass read 65536 80000 0.06\ncalibrate 1\n");
     Config cf = parse_config(in);
     Wfq q(cf, {1, 1});
-    FakeIssuer is;
+    NullIssuer is;
     for (int i = 0; i < 20; i++) { Cmd x; ex.command(i % 2, {uint64_t(i), 0, 0, i % 2 ? b : a, 4096, 0x02}, x); q.enqueue(x); }
     unsigned done = 0;
     for (int round = 0; round < 10; round++)
@@ -84,7 +71,7 @@ static int run()
         for (int i = 0; i < 2; i++) own.emplace_back(new TenantRings<N>()), t.push_back(own.back().get());
         std::vector<TenantStats> st(2);
         Wfq w(cf, {1, 1});
-        FakeIssuer fi;
+        NullIssuer fi;
         t[0]->req.tail = t[0]->req.head.load() + (1ull << 62);  // a bogus tail: the ring reads as full of garbage forever
         for (unsigned i = 0; i < N; i++) t[1]->req.push({i, 0, 0, b, 4096, 0x02});
         serve(t, ex, w, fi, 0, st);

@@ -11,10 +11,11 @@
 //     uid: the user that may register as that tenant (default: the server's). With a uid given the socket is open to every
 //     user and the uid decides; without, only the server's user can connect.
 // env: ARB_PART (partition or namespace, not mounted; XMEM_NVME: its controller where sysfs names none), ARB_SOCK (socket path), ARB_QUEUES (6), ARB_QDEPTH (63),
-//      ARB_CORE (the CPU the serving thread runs on; unset: not pinned), ARB_WARM (2 s before measuring)
-// prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then  server,window_s,issuer_errors
+//      ARB_CORE (the CPU the serving thread runs on; unset: not pinned), ARB_WARM (2 s before measuring),
+//      ARB_LIVENESS_MS (1: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive)
+// prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then
+//         server,window_s,issuer_errors,requests,busy_s,busy_ns_per_request  (requests and busy time over the whole run)
 #include <cuda.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 
@@ -137,34 +138,19 @@ static void register_tenants(std::vector<T>& ts, int ls, const xmem::namespace_i
 }
 
 // Serves until every tenant is gone or 30 s past the window [m0, m1); per tenant the device time served in the window.
-static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*>& rings, Wfq& q, const Extents& ex, CpuP2P& is,
-                                         double m0, double m1, std::vector<TenantStats>& st)
+static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*>& rings, Wfq& q, const Extents& ex, Issuer& is,
+                                         double m0, double m1, double live_ns, std::vector<TenantStats>& st, double& busy)
 {
     std::vector<double> served0(ts.size()), served1(ts.size());
+    std::vector<int> socks;
+    for (const T& t : ts) socks.push_back(t.sock);
     bool started = false, ended = false;
-    double last_poll = 0;
-    for (;;) {
-        const double now = cli::now_ns();
-        if (now - last_poll > 1e6) {  // liveness, every 1 ms
-            last_poll = now;
-            for (uint32_t i = 0; i < ts.size(); i++) {
-                if (!rings[i]) continue;
-                pollfd pf{ts[i].sock, POLLIN, 0};
-                char b;
-                if (poll(&pf, 1, 0) > 0 && recv(ts[i].sock, &b, 1, MSG_DONTWAIT) <= 0 && errno != EINTR) {
-                    ts[i].dead = true, rings[i] = nullptr;
-                    q.drop(i);
-                    close(ts[i].sock);
-                }
-            }
-            if (!started && now >= m0) { started = true; for (uint32_t i = 0; i < ts.size(); i++) served0[i] = q.served(i); }
-            if (started && !ended && now >= m1) { ended = true; for (uint32_t i = 0; i < ts.size(); i++) served1[i] = q.served(i); }
-            bool any = false;
-            for (const XRings* r : rings) any = any || r;
-            if (!any || now > m1 + 30e9) break;
-        }
-        serve(rings, ex, q, is, now, st);
-    }
+    busy = serve_live(rings, socks, ex, q, is, st, live_ns, [&](double now) {
+        if (!started && now >= m0) { started = true; for (uint32_t i = 0; i < ts.size(); i++) served0[i] = q.served(i); }
+        if (started && !ended && now >= m1) { ended = true; for (uint32_t i = 0; i < ts.size(); i++) served1[i] = q.served(i); }
+        return std::any_of(rings.begin(), rings.end(), [](const XRings* r) { return r != nullptr; }) && now <= m1 + 30e9;
+    });
+    for (uint32_t i = 0; i < ts.size(); i++) ts[i].dead = !rings[i];
     if (!ended) for (uint32_t i = 0; i < ts.size(); i++) served1[i] = q.served(i);
     std::vector<double> got(ts.size());
     for (uint32_t i = 0; i < ts.size(); i++) got[i] = served1[i] - served0[i];
@@ -189,12 +175,14 @@ static int run(int argc, char** argv)
     for (const T& t : ts) if (t.hi > ns.bytes) throw std::runtime_error("an LBA range is past the end of " + part);
     const unsigned qid0 = ns.linux_queues + 1;
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
-    const double warm = xmem::env_f64("ARB_WARM", 2, 0);
+    const double warm = xmem::env_f64("ARB_WARM", 2, 0), live_ns = xmem::env_u64("ARB_LIVENESS_MS", 1, 1, 3600000) * 1e6;
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
-    CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
+    CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);  // with ARB_NULL only for the pins
+    NullIssuer nul;
+    Issuer& io = xmem::env_u64("ARB_NULL", 0, 0, 1) ? static_cast<Issuer&>(nul) : is;
 
     register_tenants(ts, listen_at(sockp.c_str(), any_uid), ns, ex, is);
     cfg.depth = std::min(cfg.depth, nq * qd);
@@ -211,16 +199,20 @@ static int run(int argc, char** argv)
 
     const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
     std::vector<TenantStats> st(ts.size());
-    const std::vector<double> got = serve_tenants(ts, rings, q, ex, is, m0, m1, st);
+    double busy = 0;
+    const std::vector<double> got = serve_tenants(ts, rings, q, ex, io, m0, m1, live_ns, st, busy);
     double sum = 0;
+    unsigned long long requests = 0;
     for (double g : got) sum += g;
-    for (uint32_t i = 0; i < ts.size(); i++)
+    for (uint32_t i = 0; i < ts.size(); i++) {
         printf("tenant,%u,%.2f,%.4f,%.0f,%llu,%llu,%d\n", i, ts[i].w, sum > 0 ? got[i] / sum : 0.0, got[i], st[i].rejected,
                st[i].lost, ts[i].dead);
-    printf("server,%.1f,%u\n", secs, is.errors());
+        requests += st[i].completed;
+    }
+    printf("server,%.1f,%u,%llu,%.3f,%.1f\n", secs, io.errors(), requests, busy / 1e9, requests ? busy / requests : 0.0);
     for (uint32_t i = 0; i < ts.size(); i++) if (ts[i].r) shm_unlink(shm_name(i).c_str());
     unlink(sockp.c_str());
-    return is.errors() ? 3 : 0;
+    return io.errors() ? 3 : 0;
 }
 
 int main(int argc, char** argv)

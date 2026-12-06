@@ -10,7 +10,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 |---|---|
 | `wfq.h` | Per-drive weighted fair queuing in device time, with an in-flight cap, an in-flight budget, optional online calibration, a FIFO baseline and ablation switches. |
 | `config.h` | Parser of the configuration file (settings and cost classes). |
-| `issuer.h` | The issuer interface (`submit`, `reap`), the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
+| `issuer.h` | The issuer interface (`submit`, `reap`), the null issuer, the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
 | `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
@@ -21,18 +21,20 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
 | `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
 | `cuda_raii.h` | CUDA RAII guards and bounded stream-drain helpers. |
-| `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`. |
+| `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`, and the server's loop `serve_live()` (liveness, busy time). |
 | `bench_arbiter.cu` | One process: issuer, arbiter and tenants as threads. |
 | `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the issuer and arbiter; each tenant is a process. |
 | `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
+| `bench_serve.cpp` | The server's loop with the null issuer, no drive or GPU: requests/s, busy and CPU ns per request, latency p50 / p99 / p99.9 for 1, 4, 16 tenants. |
 | `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
-| `test_extent.cpp` | Ring, extent-check and arbiter-issuer loop tests with a fake issuer. |
+| `test_extent.cpp` | Ring, extent-check and arbiter-issuer loop tests with the null issuer. |
 | `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, and ordered-commit tests of `Ring`, `Extents`, `serve()`, and `serve_ordered()`. |
 
 ## Build and run
 
 ```sh
 make check-host                       # test_wfq, test_extent, test_zerosm_ring; no CUDA, no device
+build/arbiter/bench_serve 1 32        # SECONDS OUTSTANDING; built by make check-host, not run
 make arbiter                          # test_zerosm_ring and bench_multireader
 make build/arbiter/bench_arbiter      # likewise arb_server, arb_tenant (generic build/%: %.cu rule; needs nvcc)
 CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_MODULE_LOADING=EAGER build/arbiter/bench_multireader \
@@ -65,6 +67,8 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_EXTENT_MB` | `arb_tenant`: VRAM extent size in MiB (64). |
 | `ARB_SOCK` | `arb_server`, `arb_tenant`: unix socket path (required). |
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
+| `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (1). |
+| `ARB_NULL` | `arb_server`: 1 serves with the null issuer (pins as usual, no command reaches the drive) (0). |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`). |
 
 ## Configuration

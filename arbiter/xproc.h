@@ -1,20 +1,25 @@
 // Cross-process hand-over between tenant processes and the arbiter server: a unix socket carries a tenant's hello (id,
 // extent bytes), its VRAM export fd and the /dev/xmem fd holding its pin of that memory (SCM_RIGHTS); the server moves
 // the pin into its own file (XMEM_ADOPT, which also gives the bus addresses) and answers with the name of the tenant's
-// shared-memory ring.
+// shared-memory ring. serve_live() is the server's loop over the tenants' rings.
 #pragma once
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "cli.h"
+#include "issuer.h"
 #include "ring.h"
 
 namespace xmem::arbiter {
@@ -88,6 +93,37 @@ inline int recv_fds(int sock, void* data, size_t len, int* fds)
     if (got == (ssize_t) len && n) return n;
     for (int i = 0; i < n; i++) close(fds[i]), fds[i] = -1;  // a short or fd-less message: nothing it brought is kept
     return -1;
+}
+
+// The server's loop: serve() over the tenants' rings (rings[i] null: tenant i is gone) until tick(now), called every
+// millisecond, returns false. Every live_ns each live tenant's socket is checked; a closed one means the tenant died:
+// its ring is let go (never read again, its completions discarded), its queued requests dropped, its socket closed; its
+// extent stays pinned (commands in flight may still land there). Returns the busy time: ns in polls that moved anything.
+template <class Tick>
+double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, const Extents& ex, Wfq& q, Issuer& is,
+                  std::vector<TenantStats>& st, double live_ns, Tick&& tick)
+{
+    double busy = 0, last_tick = 0, last_live = 0;
+    for (double now = cli::now_ns();;) {
+        if (now - last_tick >= 1e6) {
+            last_tick = now;
+            if (now - last_live >= live_ns) {
+                last_live = now;
+                for (uint32_t i = 0; i < rings.size(); i++) {
+                    if (!rings[i]) continue;
+                    pollfd pf{socks[i], POLLIN, 0};
+                    char b;
+                    if (poll(&pf, 1, 0) > 0 && recv(socks[i], &b, 1, MSG_DONTWAIT) <= 0 && errno != EINTR)
+                        rings[i] = nullptr, q.drop(i), close(socks[i]);
+                }
+            }
+            if (!tick(now)) return busy;
+        }
+        const unsigned moved = serve(rings, ex, q, is, now, st);
+        const double t = cli::now_ns();
+        if (moved) busy += t - now;
+        now = t;
+    }
 }
 
 }  // namespace xmem::arbiter
