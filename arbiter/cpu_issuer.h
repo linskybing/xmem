@@ -4,7 +4,8 @@
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
 // On a GPU without GPUDirect RDMA write ordering (GeForce) reap flushes the peer writes before it returns completions, so
-// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed.
+// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed. One SQ doorbell
+// write per queue and kick().
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -34,6 +35,8 @@ public:
            uint32_t lba_bytes, const Extents& ex)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
     {
+        if (!lba_bytes)
+            throw std::invalid_argument("cpu issuer: an LBA size of 0");
         try {
             setup(bdf, dma, qid0, nq, depth);
         } catch (...) {  // the destructor does not run for a constructor that throws
@@ -71,7 +74,8 @@ public:
     {
         Q* q = nullptr;
         for (unsigned i = 0; i < q_.size() && !q; i++) {  // round robin over queues with a free id
-            Q& t = q_[next_++ % q_.size()];
+            Q& t = q_[next_];
+            if (++next_ == q_.size()) next_ = 0;
             if (!t.free.empty()) q = &t;
         }
         if (!q)
@@ -106,7 +110,10 @@ public:
         for (Q& q : q_) q.kick();
     }
 
-    unsigned reap(Done* out, unsigned max, double now_ns) override
+    unsigned reap(Done* out, unsigned max, double now_ns) override { return flushed(take_unflushed(out, max, now_ns)); }
+    // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
+    // (MultiDriveCpuP2P: one flush covers all its drives)
+    unsigned take_unflushed(Done* out, unsigned max, double now_ns)
     {
         unsigned n = 0;
         for (Q& q : q_)
@@ -118,6 +125,11 @@ public:
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
             });
+        return n;
+    }
+    // n completions just taken, returned once their data are visible to the GPU
+    unsigned flushed(unsigned n)
+    {
         if (n && flush_ && !timing_only_) {  // else a GPU consumer could see a completion before its data
             const auto t0 = std::chrono::steady_clock::now();
             check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,

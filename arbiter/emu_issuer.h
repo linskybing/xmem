@@ -111,6 +111,11 @@ public:
         return true;
     }
 
+    void kick() override
+    {
+        if (use_dma_) flush_staged();
+    }
+
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         if (use_dma_ && !staged_.empty()) flush_staged();

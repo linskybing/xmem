@@ -191,12 +191,10 @@ public:
     {
         unsigned total = 0;
         const size_t nd = drives_.size();
-        for (size_t k = 0; k < nd && total < max; ++k) {
-            const size_t idx = (reap_next_ + k) % nd;
-            total += drives_[idx].issuer->reap(out + total, max - total, now_ns);
-        }
-        if (nd > 1) reap_next_ = (reap_next_ + 1) % nd;
-        return total;
+        for (size_t k = 0, d = reap_next_; k < nd && total < max; ++k, d = d + 1 == nd ? 0 : d + 1)
+            total += drives_[d].issuer->take_unflushed(out + total, max - total, now_ns);
+        if (++reap_next_ == nd) reap_next_ = 0;
+        return drives_[0].issuer->flushed(total);  // one flush for all drives: they all write into the current context's GPU
     }
 
     unsigned errors() const override

@@ -73,7 +73,7 @@ static int run()
     for (int round = 0; round < 10; round++)
         step(q, is, round * 1e5, [&](const Done&) { done++; });
     check(done == 20 && q.inflight() == 0, "every command is sent and completed, the arbiter's in-flight count returns to 0");
-    check(is.kicks == 10 && is.worst == 8 && is.unsent == 0, "one kick per step, after its whole batch (8 = the depth)");
+    check(is.kicks == 3 && is.worst == 8 && is.unsent == 0, "one kick per step that sent commands, after its whole batch (8 = the depth)");
     check(!q.enqueue({0, 0x01, 0, 4096, a, 0, 0}), "a write with read classes only is refused by the arbiter (extent checks passed it)");
 
     puts("queue pair: one doorbell write per batch");

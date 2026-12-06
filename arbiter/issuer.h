@@ -23,7 +23,8 @@ struct Issuer {
     virtual ~Issuer() = default;
     virtual bool submit(const Cmd& c, double now_ns) = 0;    // false: the queue is full now
     virtual void kick() {}  // sends what submit() queued since the last kick; step() calls it once per batch
-    virtual unsigned reap(Done* out, unsigned max, double now_ns) = 0;  // completions since the last call
+    // Completions since the last call, their data visible to the GPU already (CpuP2P flushes peer writes first).
+    virtual unsigned reap(Done* out, unsigned max, double now_ns) = 0;
     virtual unsigned errors() const = 0;
 };
 
@@ -61,10 +62,11 @@ template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& no
             q.done(d[i].c.tenant, d[i].c, d[i].observed_ns);
             notify(d[i]);
         }
-    for (Cmd c; q.pick(now_ns, c);)
+    bool sent = false;
+    for (Cmd c; q.pick(now_ns, c); sent = true)
         if (!is.submit(c, now_ns))
             throw std::runtime_error("arbiter: issuer full below the arbiter's depth");  // depth must fit the queues
-    is.kick();
+    if (sent) is.kick();
 }
 
 // requests refused; completions a ring could not take because its tenant broke the ring's indices; completions handed

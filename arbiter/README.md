@@ -2,7 +2,8 @@
 
 A node-level P2P issue point beside xmem. Tenants' NVMe commands for a shared drive go through one issue point per
 node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses, the arbiter never touches the data).
-`include/xmem` is tenant-agnostic; this directory depends on it, not the reverse.
+`include/xmem` is tenant-agnostic; this directory depends on it, not the reverse. Doorbell batching, the GPU write flush
+and the zero-SM channel's streams: [docs/zerosm-tuning.md](../docs/zerosm-tuning.md).
 
 ## Files
 
@@ -17,7 +18,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
 | `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering (counted and timed). |
 | `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
-| `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
+| `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`: one flush for the completions of all its drives) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
 | `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
@@ -50,7 +51,8 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 ```
 --mode readers|mps_gemm [readers]      --method zerosm|stream_submit|cpu_sync|persistent_2sm|copilot_split|linux_cpu_io [zerosm]
 --issuer emu|nvme [emu]                --parts P1,P2,...  (else ARB_PART)
---workload scale|qos [scale]           --consumer none|kernel [none]
+--workload scale|qos [scale]           --pattern seq|rand [seq]
+--consumer none|kernel [none]
 --readers 1..16 [4]  --batch 1..128 [4]  --depth 1..16 [4]  --req_bytes 4096..131072 [4096]
 --delay_us 0..10000 [0]  --dur_ms 50..60000 [2500]  --warm_ms 0..10000 [300]
 --dma_payload 0|1 [0]  --seed_ssd 0|1 [0]  --co_gemm 0|1 [0]  --n 128..16384 [4096]  --out FILE [stdout]
