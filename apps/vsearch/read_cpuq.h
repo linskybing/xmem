@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include "cli.h"
 #include "cpu_issuer.h"
 #include "host_staging.h"
 #include "reader.h"
@@ -37,6 +38,7 @@ public:
         st_.begin(p);
         const size_t n = p.page.size();
         xmem::arbiter::Done d[64];
+        double last = xmem::arbiter::cli::now_ns();
         for (size_t next = 0, done = 0; done < n;) {
             for (xmem::arbiter::Cmd c; next < n; next++) {
                 if (!ex_.command(0, {next, p.page[next] * lbas_, next * PAGE, 0, uint32_t(PAGE), xmem::NVME_READ}, c))
@@ -45,6 +47,8 @@ public:
             }
             is_->kick();
             const unsigned got = is_->reap(d, 64, 0);
+            if (got) last = xmem::arbiter::cli::now_ns();
+            else if (xmem::arbiter::cli::now_ns() - last > xmem::TIMEOUT_NS) throw std::runtime_error("cpuq: no completion in time");
             for (unsigned i = 0; i < got; i++) {
                 if (d[i].status) throw std::runtime_error("cpuq: a read failed, NVMe status " + std::to_string(d[i].status));
                 st_.landed(d[i].c.tag);

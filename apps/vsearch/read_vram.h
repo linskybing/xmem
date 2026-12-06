@@ -28,7 +28,11 @@ public:
         if (!buf) throw std::runtime_error("host memory for the load");
         for (uint64_t at = 0; at < bytes; at += chunk) {
             const size_t n = std::min<uint64_t>(chunk, bytes - at);
-            if (pread(fd.fd, buf.get(), n, off_t(first + at)) != ssize_t(n)) throw std::runtime_error("load: read of " + dev + " failed");
+            for (size_t got = 0; got < n;) {
+                const ssize_t r = pread(fd.fd, buf.get() + got, n - got, off_t(first + at + got));
+                if (r <= 0) throw std::runtime_error("load: read of " + dev + " failed");
+                got += size_t(r);
+            }
             xmem::arbiter::check_rt(cudaMemcpy(all_.ptr + at, buf.get(), n, cudaMemcpyHostToDevice), "load: copy to VRAM");
         }
     }

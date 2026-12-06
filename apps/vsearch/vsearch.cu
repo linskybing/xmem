@@ -28,7 +28,8 @@
 // then: summary arm place (pages, records, packed) batch R nprobe batches queries seconds qps latency_p50/p99/p999_ms, each stage's p50/p99 ms,
 //   pages_per_batch drive_bytes_per_query host_bytes_per_query recall_id recall_tie check_bad
 // host_bytes: payload through host RAM (host_staging.h); check_bad: of up to 8 candidates of the last batch, those whose
-// vector in VRAM differs from the drive's bytes (pread O_DIRECT); exit status 1 if any.
+// vector in VRAM differs from the drive's bytes (pread O_DIRECT; -1: not checked, for skip or without read access to
+// the partition); exit status 1 if any.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <faiss/gpu/GpuAutoTune.h>
@@ -39,6 +40,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -128,20 +130,23 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (s.arm == "arb") {
         const std::string sock = xmem::env_str("ARB_SOCK");
         if (sock.empty()) throw std::runtime_error("arb: set ARB_SOCK to arb_server's socket");
-        return std::make_unique<arb_reader>(xmem::env_u64("ARB_TENANT", 0, 0, UINT32_MAX), s.cap, xmem::env_u64("VSEARCH_WAVE", 512, 1, 4096),
+        return std::make_unique<arb_reader>(xmem::env_u64("ARB_TENANT", 0, 0, UINT32_MAX), s.cap, xmem::env_u64("VSEARCH_WAVE", 512, 1, 1024),
                                             sock, s.ns.pci, s.o.dev.empty() ? "/dev/xmem" : s.o.dev, s.first);
     }
     throw std::runtime_error("unknown ARM " + s.arm);
 }
 
-// Up to 8 candidates spread over the batch: their vectors where the re-rank read them, against the drive.
-static unsigned check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& off, const reader& rd, const setup& s, const layout& l)
+// Up to 8 candidates spread over the batch: their vectors where the re-rank read them, against the drive; -1 when this
+// process may not read the partition (an unprivileged arb tenant).
+static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& off, const reader& rd, const setup& s, const layout& l)
 {
     xmem::arbiter::FdGuard fd(open(s.dev.c_str(), O_RDONLY | O_DIRECT));
+    if (fd.fd < 0 && (errno == EACCES || errno == EPERM)) return -1;
     std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
     if (fd.fd < 0 || !page) throw std::runtime_error("check: open " + s.dev);
     std::vector<char> got(l.record);
-    unsigned bad = 0, seen = 0;
+    int bad = 0;
+    unsigned seen = 0;
     for (size_t c = 0; c < cand.size() && seen < 8; c += std::max<size_t>(1, cand.size() / 8)) {
         if (cand[c] < 0) continue;
         seen++;
@@ -223,6 +228,7 @@ static int run(int argc, char** argv)
         const double t1 = now_ms();
         if (!synth) check_rt(cudaMemcpy(cand.data(), d_cand.ptr, s.cap * 8, cudaMemcpyDeviceToHost), "candidates to the host");
         make_plan(cand.data(), s.cap, ntotal, l, p);
+        if (!p.page.empty() && p.page.back() >= s.len / PAGE) throw std::logic_error("a page outside the range");  // ascending
         offsets(p, l, rd->where(), off);
         if (!p.page.empty()) check_rt(cudaMemcpy(d_page.ptr, p.page.data(), p.page.size() * 8, cudaMemcpyHostToDevice), "page list to VRAM");
         check_rt(cudaMemcpy(d_off.ptr, off.data(), s.cap * 8, cudaMemcpyHostToDevice), "offsets to VRAM");
@@ -256,7 +262,7 @@ static int run(int argc, char** argv)
                (unsigned long long) rd->drive_bytes, (unsigned long long) rd->host_bytes, scored ? sum.by_id / b : NAN, scored ? sum.with_ties / b : NAN);
     }
     const double secs = (now_ms() - t0) / 1e3, nq = double(batches * b);
-    const unsigned bad = s.arm == "skip" ? 0 : check(cand, off, *rd, s, l);
+    const int bad = s.arm == "skip" ? -1 : check(cand, off, *rd, s, l);
     const xmem::bench::pct pl = xmem::bench::summarize(lat, xmem::env_str("XMEM_LAT_DUMP"));
     printf("summary\t%s\t%s\t%llu\t%llu\t%llu\t%llu\t%.0f\t%.3f\t%.1f\t%.3f\t%.3f\t%.3f", s.arm.c_str(), rd->where() == place::records ? "records" : rd->where() == place::packed ? "packed" : "pages",
            (unsigned long long) b, (unsigned long long) r, (unsigned long long) (synth ? 0 : nprobe), (unsigned long long) batches, nq, secs, nq / secs,
@@ -265,9 +271,9 @@ static int run(int argc, char** argv)
         const xmem::bench::pct pc = xmem::bench::summarize(x, "");
         printf("\t%.3f\t%.3f", pc.p50 / 1e3, pc.p99 / 1e3);
     }
-    printf("\t%.1f\t%.0f\t%.0f\t%.4f\t%.4f\t%u\n", double(pages) / batches, drive / nq, host / nq, scored ? rec_id / nq : NAN,
+    printf("\t%.1f\t%.0f\t%.0f\t%.4f\t%.4f\t%d\n", double(pages) / batches, drive / nq, host / nq, scored ? rec_id / nq : NAN,
            scored ? rec_tie / nq : NAN, bad);
-    return bad ? 1 : 0;
+    return bad > 0 ? 1 : 0;
 }
 
 int main(int argc, char** argv) { return xmem::guarded("vsearch", run, argc, argv); }

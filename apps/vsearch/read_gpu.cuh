@@ -4,6 +4,8 @@
 #pragma once
 #include <cuda.h>
 
+#include <memory>
+
 #include "cuda_raii.h"
 #include "reader.h"
 #include "xmem/host.h"
@@ -27,21 +29,22 @@ __global__ void gpu_reads(xmem::cache c, const uint64_t* page, uint64_t n, unsig
 class gpu_reader : public reader {
 public:
     gpu_reader(const xmem::drive_options& o, size_t pages, unsigned depth, uint64_t first)
-        : hw_(uint32_t(pages), 0, 0, nullptr, o), depth_(depth), page0_(first / PAGE), failed_(1)
+        : hw_(uint32_t(pages), 0, 0, nullptr, o), depth_(depth), page0_(first / PAGE)
     {
         if (xmem::page_bytes(hw_.get()) != PAGE) throw std::runtime_error("gpu: XMEM_PAGE must be 4096");
         if (!depth || depth > hw_.get().dev.nq * xmem::IDS) throw std::runtime_error("gpu: VSEARCH_DEPTH from 1 to XMEM_QUEUES x 63");
-        xmem::arbiter::check_rt(cudaMemset(failed_.ptr, 0, sizeof(unsigned long long)), "gpu: clear the failure count");
+        unsigned long long* f = nullptr;  // managed, as bench/ssd.cu's counters: read after the sync without a copy
+        xmem::arbiter::check_rt(cudaMallocManaged(&f, sizeof *f), "gpu: failure count");
+        failed_.reset(f);
+        *f = 0;
     }
     const char* base() const override { return reinterpret_cast<const char*>(hw_.get().l1); }
     void read(const plan& p, const uint64_t* dev_page) override
     {
         const uint64_t n = p.page.size();
-        gpu_reads<<<(depth_ + 127) / 128, std::min(depth_, 128u)>>>(hw_.get(), dev_page, n, depth_, page0_, failed_.ptr);
+        gpu_reads<<<(depth_ + 127) / 128, std::min(depth_, 128u)>>>(hw_.get(), dev_page, n, depth_, page0_, failed_.get());
         xmem::arbiter::check_rt(cudaDeviceSynchronize(), "gpu: read kernel");
-        unsigned long long failed = 0;
-        xmem::arbiter::check_rt(cudaMemcpy(&failed, failed_.ptr, sizeof failed, cudaMemcpyDeviceToHost), "gpu: failure count");
-        if (failed) throw std::runtime_error("gpu: " + std::to_string(failed) + " reads failed or timed out");
+        if (*failed_) throw std::runtime_error("gpu: " + std::to_string(*failed_) + " reads failed or timed out");
         if (hw_.needs_p2p_flush())  // this GPU may show a completion before the data it follows
             xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "gpu: flush peer writes");
@@ -52,7 +55,7 @@ private:
     xmem::device hw_;
     unsigned depth_;
     uint64_t page0_;
-    xmem::arbiter::RtDeviceMem<unsigned long long> failed_;
+    std::unique_ptr<unsigned long long, cudaError_t (*)(void*)> failed_{nullptr, &cudaFree};
 };
 
 }  // namespace vsearch

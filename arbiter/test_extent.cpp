@@ -130,6 +130,7 @@ static int run()
         serve(t, ex, w, fi, 0, st);
         check(st[0].rejected == N && st[1].rejected == 0, "a bogus tail costs one poll N rejections, then the loop goes on to the others");
         check(st[0].lost == 0 && t[0]->cpl.tail - t[0]->cpl.head == N, "the rejections fill the flooder's own completion ring");
+        check(t[0]->failed == N && t[1]->failed == 0, "each rejection is counted in the tenant's ring, completions are not");
         unsigned got = 0;
         for (Cpl x; t[1]->cpl.pop(x);) got += x.status == 0;
         serve(t, ex, w, fi, 1, st);

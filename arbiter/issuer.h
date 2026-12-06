@@ -140,6 +140,7 @@ unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wf
     unsigned moved = 0;
     const auto answer = [&](uint32_t i, uint64_t seq, const Cpl& c) {
         st[i].completed++;
+        if (c.status) t[i]->failed.fetch_add(1, std::memory_order_relaxed);  // seen by whoever sees the post (release)
         st[i].lost += commit(i, seq, c, t[i]->cpl);
     };
     for (uint32_t i = 0; i < t.size(); i++) {

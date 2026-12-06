@@ -3,8 +3,9 @@
 // slot of the zero-SM channel, which copies them into the tenant ring by copy engine, publishes the tail by a stream
 // write and waits for the completion count by a stream wait: no SM and no CPU write per request. The server checks
 // each request against the tenant's range, reads by P2P on its reserved queues and flushes GPU writes before it posts a
-// completion (CpuP2P::reap). Reads only: every request is op 0x02, and the server's config admits reads only. Statuses
-// are not seen here: the server counts errors and rejections, the end-of-run check compares data with the drive.
+// completion (CpuP2P::reap). Reads only: every request is op 0x02 (and a server config with read cost classes only
+// refuses writes, wfq.h). The channel never pops a completion: the ring's failure count, which the server raises
+// before it posts a rejected or failed one, fails the batch instead.
 #pragma once
 #include <memory>
 #include <string>
@@ -28,8 +29,7 @@ class arb_reader : public reader {
 public:
     // id: the tenant id at the server; wave: requests per channel wave (divides the ring); [first, ...) the range
     arb_reader(uint32_t id, size_t pages, uint32_t wave, const std::string& sock, uint32_t pci, const std::string& node, uint64_t first)
-        : t_(xmem::arbiter::join(id, (pages * PAGE + xmem::arbiter::GPU_PAGE - 1) / xmem::arbiter::GPU_PAGE * xmem::arbiter::GPU_PAGE, sock, pci, node)),
-          wave_(wave)
+        : t_(xmem::arbiter::join(id, pages * PAGE, sock, pci, node)), wave_(wave)
     {
         if (PAGE % t_.rp.lba || first % t_.rp.lba || first < t_.rp.lo) throw std::runtime_error("arb: the range starts before the tenant's or not on an LBA");
         lba0_ = (first - t_.rp.lo) / t_.rp.lba, lbas_ = uint32_t(PAGE / t_.rp.lba);
@@ -41,7 +41,7 @@ public:
     const char* base() const override { return reinterpret_cast<const char*>(t_.va); }
     void read(const plan& p, const uint64_t* dev_page) override
     {
-        const uint64_t n = p.page.size();
+        const uint64_t n = p.page.size(), failed = t_.r->failed.load(std::memory_order_relaxed);
         for (uint64_t k = 0; k * wave_ < n; k++) {
             const uint32_t s = uint32_t(k % waves_), m = uint32_t(std::min<uint64_t>(wave_, n - k * wave_));
             for (const double end = xmem::arbiter::cli::now_ns() + xmem::TIMEOUT_NS; !ch_->slot_available(s);)
@@ -52,6 +52,10 @@ public:
             ch_->enqueue_io_wave(s, m);
         }
         ch_->sync_all();
+        if (t_.r->cpl.tail.load(std::memory_order_acquire) < ch_->submitted())  // acquire: the counts before these posts
+            throw std::logic_error("arb: the channel ended a batch before its completions");
+        if (const uint64_t f = t_.r->failed.load(std::memory_order_relaxed) - failed)
+            throw std::runtime_error("arb: " + std::to_string(f) + " requests rejected or failed (outside the tenant's range?)");
         drive_bytes = n * PAGE;
     }
 
