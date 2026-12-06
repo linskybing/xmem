@@ -69,6 +69,8 @@ build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / f
 build/bench/ring LANES READS PAGES LAT_NS MBPS BATCH REPS   # the Level A ring against the path emulator used directly (page size: XMEM_PAGE)
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
 sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT, per-read latency
+sudo -E build/bench/ssd_cpu ... host          # the same queue into pinned host RAM, each read then copied to VRAM; bytes copied
+                                              # (neither mode flushes GPUDirect RDMA writes; see its header)
 ```
 
 `XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
