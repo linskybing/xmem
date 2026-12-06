@@ -10,12 +10,13 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 |---|---|
 | `wfq.h` | Per-drive weighted fair queuing in device time, with an in-flight cap, an in-flight budget, optional online calibration, a FIFO baseline and ablation switches. |
 | `config.h` | Parser of the configuration file (settings and cost classes). |
-| `issuer.h` | The issuer interface (`submit`, `reap`), the null issuer, the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
+| `issuer.h` | The issuer interface (`submit`, `kick`, `reap`), the null issuer, the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
 | `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
 | `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
-| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; flushes peer writes before it returns completions on GPUs without write ordering. |
+| `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering. |
+| `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
 | `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
@@ -27,7 +28,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
 | `bench_serve.cpp` | The server's loop with the null issuer, no drive or GPU: requests/s, busy and CPU ns per request, latency p50 / p99 / p99.9 for 1, 4, 16 tenants. |
 | `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
-| `test_extent.cpp` | Ring, extent-check and arbiter-issuer loop tests with the null issuer. |
+| `test_extent.cpp` | Ring, extent-check, arbiter-issuer loop and serving-loop tests with the null issuer; queue-pair doorbell tests with fake doorbells. |
 | `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, and ordered-commit tests of `Ring`, `Extents`, `serve()`, and `serve_ordered()`. |
 
 ## Build and run

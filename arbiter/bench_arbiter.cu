@@ -39,6 +39,7 @@ struct Recording : Issuer {
     std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;
     Recording(Issuer& i, std::atomic<bool>& m) : in(i), on(m) {}
     bool submit(const Cmd& c, double t) override { return in.submit(c, t); }
+    void kick() override { in.kick(); }
     unsigned reap(Done* out, unsigned max, double t) override
     {
         const unsigned n = in.reap(out, max, t);

@@ -22,6 +22,7 @@ struct Done { Cmd c; double observed_ns = 0; uint16_t status = 0; };  // a compl
 struct Issuer {
     virtual ~Issuer() = default;
     virtual bool submit(const Cmd& c, double now_ns) = 0;    // false: the queue is full now
+    virtual void kick() {}  // sends what submit() queued since the last kick; step() calls it once per batch
     virtual unsigned reap(Done* out, unsigned max, double now_ns) = 0;  // completions since the last call
     virtual unsigned errors() const = 0;
 };
@@ -63,6 +64,7 @@ template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& no
     for (Cmd c; q.pick(now_ns, c);)
         if (!is.submit(c, now_ns))
             throw std::runtime_error("arbiter: issuer full below the arbiter's depth");  // depth must fit the queues
+    is.kick();
 }
 
 // requests refused; completions a ring could not take because its tenant broke the ring's indices; completions handed

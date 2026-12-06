@@ -1,10 +1,11 @@
-// Tests of the tenant rings, the extent checks and the arbiter <-> issuer loop (ring.h, extent.h, issuer.h), with the null
-// issuer. No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
+// Tests of the tenant rings, the extent checks, the arbiter <-> issuer loop (ring.h, extent.h, issuer.h, xproc.h) with
+// the null issuer, and the CPU issuer's queue pair with fake doorbells (queue_pair.h). No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
 #include <cstdio>
 #include <memory>
 #include "config.h"
 #include "extent.h"
 #include "issuer.h"
+#include "queue_pair.h"
 #include "xproc.h"
 #include "xmem/main.h"
 
@@ -62,13 +63,50 @@ static int run()
     std::istringstream in("depth 8\nclass read 65536 80000 0.06\ncalibrate 1\n");
     Config cf = parse_config(in);
     Wfq q(cf, {1, 1});
-    NullIssuer is;
+    struct Kicks : NullIssuer {
+        unsigned kicks = 0, unsent = 0, worst = 0;  // commands submitted since the last kick, the most in one batch
+        bool submit(const Cmd& c, double t) override { unsent++; return NullIssuer::submit(c, t); }
+        void kick() override { kicks++, worst = std::max(worst, unsent), unsent = 0; }
+    } is;
     for (int i = 0; i < 20; i++) { Cmd x; ex.command(i % 2, {uint64_t(i), 0, 0, i % 2 ? b : a, 4096, 0x02}, x); q.enqueue(x); }
     unsigned done = 0;
     for (int round = 0; round < 10; round++)
         step(q, is, round * 1e5, [&](const Done&) { done++; });
     check(done == 20 && q.inflight() == 0, "every command is sent and completed, the arbiter's in-flight count returns to 0");
+    check(is.kicks == 10 && is.worst == 8 && is.unsent == 0, "one kick per step, after its whole batch (8 = the depth)");
     check(!q.enqueue({0, 0x01, 0, 4096, a, 0, 0}), "a write with read classes only is refused by the arbiter (extent checks passed it)");
+
+    puts("queue pair: one doorbell write per batch");
+    {
+        struct Bell { unsigned writes = 0; uint32_t value = 0; void operator=(uint32_t v) { writes++, value = v; } };
+        constexpr unsigned D = 8;
+        uint32_t sq[16 * D] = {}, cq[4 * D] = {};
+        Bell sdb, cdb;
+        QueuePair<D, Bell> qp;
+        qp.sq = sq, qp.cq = cq, qp.sq_db = &sdb, qp.cq_db = &cdb;
+        bool quiet = true, once = true, reaped = true;
+        unsigned total = 0;
+        for (unsigned batch = 0; batch < 100; batch++) {  // batches of 1 .. D - 1 commands: the SQ and CQ wrap many times
+            const unsigned n = 1 + batch % (D - 1), w = sdb.writes;
+            for (unsigned i = 0; i < n; i++) qp.entry()[0] = 0x02 | (total + i) % D << 16;
+            quiet = quiet && sdb.writes == w;
+            qp.kick();
+            qp.kick();
+            once = once && sdb.writes == w + 1 && sdb.value == (total + n) % D;
+            const unsigned c = cdb.writes;
+            for (unsigned i = 0; i < n; i++) {  // the controller's completions, phase 1 on even passes over the CQ
+                const unsigned k = total + i;
+                cq[k % D * 4 + 3] = k % D | (k / D % 2 ? 0u : 1u) << 16;
+            }
+            unsigned seen = 0;
+            while (qp.reap(3, [&](unsigned id, uint16_t st) { reaped = reaped && id == (total + seen++) % D && !st; })) {}
+            reaped = reaped && seen == n && cdb.writes == c + (n + 2) / 3 && cdb.value == (total + n) % D;
+            total += n;
+        }
+        check(quiet, "adding entries writes no doorbell");
+        check(once, "kick writes the tail once for the whole batch, and nothing when no entry was added");
+        check(reaped, "completions come in order across wraps, one CQ head write per reap that took any");
+    }
 
     puts("serve: tenants are not trusted");
     {

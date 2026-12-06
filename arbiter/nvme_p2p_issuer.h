@@ -182,6 +182,11 @@ public:
         return drives_[sa.drive].issuer->submit(dc, now_ns);
     }
 
+    void kick() override
+    {
+        for (Drive& dr : drives_) dr.issuer->kick();
+    }
+
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         unsigned total = 0;

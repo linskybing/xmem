@@ -11,7 +11,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -21,6 +20,7 @@
 #include "cuda_raii.h"
 #include "extent.h"
 #include "issuer.h"
+#include "queue_pair.h"
 #include "xmem/host.h"  // xmem_host, xmem_queue, XMEM_HOST, XMEM_QUEUE, QD, IDS, NVME_* opcodes
 
 namespace xmem::arbiter {
@@ -87,45 +87,34 @@ public:
             memcpy(q->list[id], piece + 1, (n - 1) * sizeof(uint64_t));
             prp2 = q->list_bus[id];
         }
-        uint32_t* e = q->sq + 16ul * q->tail;
-        memset(e, 0, 64);
+        uint32_t* e = q->entry();
         e[0] = uint32_t(c.op) | id << 16;
         e[1] = nsid_;
         e[6] = uint32_t(piece[0]), e[7] = uint32_t(piece[0] >> 32);
         e[8] = uint32_t(prp2), e[9] = uint32_t(prp2 >> 32);
         e[10] = uint32_t(c.lba), e[11] = uint32_t(c.lba >> 32);
         e[12] = c.bytes / lba_bytes_ - 1;
-        q->tail = (q->tail + 1) % QD;
         q->cmd[id] = c;
         q->sent[id] = now_ns;
-        std::atomic_thread_fence(std::memory_order_release);
-        *q->sq_db = q->tail;  // shortcut: one doorbell per command; batch per step once measured
         return true;
+    }
+    void kick() override
+    {
+        for (Q& q : q_) q.kick();
     }
 
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         unsigned n = 0;
-        for (Q& q : q_) {
-            unsigned got = 0;
-            while (n < max) {
-                const uint32_t dw3 = q.cq[q.head * 4 + 3];
-                if ((dw3 >> 16 & 1) != q.phase)
-                    break;
-                const unsigned id = dw3 & 0xffff;
-                const uint16_t status = uint16_t(dw3 >> 17);
-                if (++q.head == QD) q.head = 0, q.phase ^= 1;
-                got++;
+        for (Q& q : q_)
+            q.reap(max - n, [&](unsigned id, uint16_t status) {
                 if (id >= depth_ || !q.busy[id])  // the real command is unknown: its count and budget would leak for good
                     throw std::runtime_error("cpu issuer: a completion for no command in flight; the controller is not trusted");
                 q.busy[id] = 0;
                 errors_ += status != 0;
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
-            }
-            if (got)
-                *q.cq_db = q.head;
-        }
+            });
         if (n && flush_)  // else a GPU consumer could see a completion before its data
             check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                 CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
@@ -214,12 +203,8 @@ private:
             free(host_), host_ = nullptr;
     }
 
-    struct Q {
+    struct Q : QueuePair<QD> {  // at most depth <= IDS = QD - 1 ids in flight
         uint16_t qid = 0;
-        uint32_t* sq = nullptr;
-        const volatile uint32_t* cq = nullptr;
-        volatile uint32_t *sq_db = nullptr, *cq_db = nullptr;
-        unsigned tail = 0, head = 0, phase = 1;
         std::vector<uint64_t*> list;
         std::vector<uint64_t> list_bus;
         std::vector<unsigned> free;
