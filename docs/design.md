@@ -38,7 +38,7 @@ flowchart LR
 Kernel side:
 
 - `kernel/0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3 `nvme`): `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them.
-- `kernel/0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
+- `kernel/0002-nvidia-p2p-get-pages-fd.patch` (made against open-gpu-kernel-modules 595.112.07, tested with 615.71.09): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
 - `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes. A queue that cannot be deleted marks its drive stuck: pins for that drive (and pins of physical addresses) stay until reboot, and so does the module.
 
 Claims give a container one drive's queues and pins without `/dev/xmem` (limits in `kernel/claim.h`). Root makes them
