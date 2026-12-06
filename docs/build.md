@@ -31,7 +31,7 @@ Load the modules:
 sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
 sudo insmod "$NVSRC/kernel-open/nvidia.ko" && sudo insmod "$NVSRC/kernel-open/nvidia-uvm.ko"
 sudo modprobe nvme_auth
-sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved_queues=8
+sudo insmod kernel/nvme/nvme-core.ko && sudo insmod kernel/nvme/nvme.ko reserved_queues=N  # N: configuration.md, XMEM_QUEUES
 sudo insmod kernel/xmem.ko
 ```
 

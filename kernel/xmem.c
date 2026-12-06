@@ -7,7 +7,8 @@
 // from the kernel, and the pins and the queues that use them share one file).
 // /dev/xmem is root-only; it also makes claims, one node /dev/xmem-<uid> each (handed to one tenant), whose files pin
 // only for the claim's drive and within its byte budgets, make queues only on its queue ids and map only its doorbell
-// pages. A claim holds a module reference until it is destroyed.
+// pages. A claim holds a module reference until it is destroyed. Queue ids whose doorbells share a block with Linux's
+// are refused for every file (claim.h, doorbell.h).
 // XMEM_RW is a single MMIO access used by tests to stand in for a peer device.
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -30,6 +31,7 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("NVMe queues driven by a GPU, with data in VRAM");
 
 int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
+int nvme_pci_linux_queues(struct pci_dev *pdev);
 
 // pci: domain << 16 | bus << 8 | devfn of the device that will DMA (0: physical addresses)
 struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; __u64 va; };  // out: len / 64 KiB addresses
@@ -174,6 +176,15 @@ static void queue_release(struct res *r)
 		pr_warn("xmem: queue %u of %s not deleted; memory pinned for it is kept until reboot\n", q->qid, pci_name(q->pdev));
 	}
 	pci_dev_put(q->pdev);
+}
+
+// 0 if queue ids [qid0, qid0 + nq) keep their doorbells clear of Linux's on controller d; -ERANGE if not; -ENODEV if
+// the patched nvme does not drive d.
+static int isolated(struct pci_dev *d, u16 qid0, u16 nq)
+{
+	const int n = nq ? nvme_pci_linux_queues(d) : 0;
+
+	return n < 0 ? n : claim_qids_isolated(n, qid0, nq) ? 0 : -ERANGE;
 }
 
 static void track(struct file_state *s, struct res *r, void (*release)(struct res *))
@@ -405,7 +416,7 @@ static long xmem_queue(struct file_state *s, struct xmem_queue __user *arg)
 	mutex_lock(&s->lock);  // held until the queue is on the list: XMEM_ADOPT cannot move its pins away meanwhile
 	ok = q->pdev && pinned(s, x.sq, (u64)x.depth * 64, q->pdev) && pinned(s, x.cq, (u64)x.depth * 16, q->pdev);
 	rc = !q->pdev ? -ENODEV : !ok ? -EINVAL : q->pdev->class != PCI_CLASS_STORAGE_EXPRESS ? -ENODEV
-	     : nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
+	     : isolated(q->pdev, x.qid, 1) ?: nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
 	if (!rc) {
 		q->r.release = queue_release;
 		list_add(&q->r.link, &s->res);
@@ -537,6 +548,7 @@ static long claim_create(struct xmem_claim __user *arg)
 		kfree(c);
 		return -ENODEV;
 	}
+	rc = isolated(c->drive, x.qid0, x.nq);
 	refcount_set(&c->files, 1);
 	c->pci = x.pci;
 	c->qid0 = x.qid0;

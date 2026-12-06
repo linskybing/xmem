@@ -8,8 +8,10 @@ sudo build/tests/pins 64 [BDF]  # bus addresses of pinned VRAM and host pages, a
                              # with an NVMe controller's BDF, a claim's pin adopted from its node, uid and EBUSY, and
                              # a pin through a claim node (no queues) by the sudo user without privileges, adopted
 sudo build/tests/claim_node BDF  # claims: create, list, destroy and their refusals; a claim node's drive, budgets,
-                             # queue ids and doorbell pages (needs xmem.ko and the NVMe controller at BDF; no I/O)
-build/tests/claim            # the claim limits xmem.ko checks (kernel/claim.h), no device
+                             # queue ids and doorbell pages; ids beside Linux's doorbells refused (needs xmem.ko and the
+                             # NVMe controller at BDF driven by the patched nvme; no I/O)
+build/tests/claim            # the claim limits xmem.ko checks (kernel/claim.h) and the first queue id clear of Linux's
+                             # doorbells (xmem/doorbell.h) at every stride, no device
 build/tests/nvme_soft        # the GPU queue protocol against a CPU-played controller, a command's two halves
                              # (submit, take) around a stream-ordered wait, and reads behind reads nobody takes
 build/tests/cache_soft       # the three tiers, warm start, striping over three drives, read-ahead, groups of one warp

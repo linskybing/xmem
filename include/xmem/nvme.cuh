@@ -1,4 +1,5 @@
-// GPU-built NVMe I/O: any GPU thread submits a command on a queue pair and waits for it.
+// GPU-built NVMe I/O: any GPU thread submits a command on a queue pair and waits for it. The lanes of one warp use one
+// queue per SSD (docs/design.md, NVMe queues).
 // SQ: host RAM (the SSD fetches it); CQ: VRAM (the SSD writes it, the GPU polls); doorbells: NVMe BAR0 mapped into the GPU.
 #pragma once
 #include <cstdint>

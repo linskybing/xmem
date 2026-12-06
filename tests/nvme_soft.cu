@@ -33,7 +33,7 @@ __global__ void io(xmem::nvme_queue* qs, unsigned nq, unsigned threads, unsigned
     const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= threads)
         return;
-    xmem::nvme_queue& q = qs[t % nq];
+    xmem::nvme_queue& q = qs[t / 32 % nq];  // one queue per warp, as on an SSD (docs/design.md, NVMe queues)
     uint64_t* b = buf + (size_t) t * 2 * WORDS;
     const uint64_t bus = BUS + (uint64_t) t * 2 * BLK;
     uint64_t x = t * 0x9E3779B97F4A7C15ull + 1;

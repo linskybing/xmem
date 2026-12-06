@@ -21,6 +21,7 @@
 #include "cuda_raii.h"
 #include "extent.h"
 #include "issuer.h"
+#include "xmem/doorbell.h"
 #include "xmem/drives.h"
 #include "xmem/host.h"
 #include "xmem/options.h"
@@ -135,7 +136,7 @@ public:
                 throw std::runtime_error("nvme_p2p: LBA size must divide 4096B (" + parts[d] + ")");
             if (d > 0 && dr.ns.lba_bytes != drives_[0].ns.lba_bytes)
                 throw std::runtime_error("nvme_p2p: all partitions in --parts must share the same LBA size");
-            const unsigned qid0 = static_cast<unsigned>(dr.ns.linux_queues) + 1U;
+            const unsigned qid0 = xmem_first_qid(static_cast<uint32_t>(dr.ns.linux_queues));
             if (qid0 + nq - 1U > 0xffffU)
                 throw std::runtime_error("nvme_p2p: queue ids exceed 65535 on " + parts[d]);
             min_part_bytes_ = std::min(min_part_bytes_, dr.ns.bytes);

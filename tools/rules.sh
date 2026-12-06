@@ -6,7 +6,7 @@
 # environment is read only in options.h; setenv / putenv / unsetenv nowhere; no XMEM_POLICY. Logs: the library prints
 # only on error or warning paths (the allow-list below, each with its reason). Ordering: completions leave the CPU
 # issuers only through flushed(), skipped only through skip_flush_for_timing(), which only arb_server calls (ARB_FLUSH=0,
-# for timing).
+# for timing). Doorbells: GPU code picks a queue only in the places below, each with one queue per warp.
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 fail() { echo "rules: $*"; bad=1; }
@@ -72,5 +72,10 @@ code_of "${code[@]}" | grep -E '\btake_unflushed\(' | grep -vE '^arbiter/(cpu_is
   fail "take_unflushed() called above (only the CPU issuers' reap may)"
 code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|arb_server\.cu):' &&
   fail "skip_flush_for_timing() called above (only arb_server may, for ARB_FLUSH=0)"
+# Doorbells: the lanes of one warp write the doorbells of one queue per SSD (docs/design.md, NVMe queues). Reviewed:
+# nvme_backend.cuh (queue() per warp, flush() one thread), ssd io (whole warps per queue), the soft-controller tests.
+code_of "${code[@]}" | grep -E '\b(dev|s)\.q\[|nvme_queue *[&*] *[A-Za-z_]+ *= *[^;]*\[' |
+  grep -vE '^(include/xmem/nvme_backend\.cuh|bench/ssd\.cu|tests/(nvme_soft|cache_soft)\.cu):' &&
+  fail "a GPU queue is picked above outside the reviewed places (one queue per warp)"
 [ $bad = 0 ] && echo "rules ok"
 exit $bad

@@ -181,7 +181,7 @@ static int run(int argc, char** argv)
         throw std::runtime_error("open /dev/" + part + " (O_EXCL): " + strerror(errno));
     if (ns.linux_queues < 0) throw std::runtime_error("cannot count Linux's queues of " + part);
     for (const T& t : ts) if (t.hi > ns.bytes) throw std::runtime_error("an LBA range is past the end of " + part);
-    const unsigned qid0 = ns.linux_queues + 1;
+    const unsigned qid0 = xmem_first_qid(ns.linux_queues);  // clear of Linux's doorbells
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
     const double warm = xmem::env_f64("ARB_WARM", 2, 0), live_ns = xmem::env_u64("ARB_LIVENESS_MS", 100, 1, 3600000) * 1e6;
     const double spin_ns = xmem::env_f64("ARB_SPIN_US", 0, 0) * 1e3;
