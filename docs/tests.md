@@ -68,12 +68,12 @@ build/bench/bfs ...                 # BFS against the same GPU-played SSD
 build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies
 build/bench/ring LANES READS PAGES LAT_NS MBPS BATCH REPS   # the Level A ring against the path emulator used directly (page size: XMEM_PAGE)
 sudo -E bench/ssd.sh                          # setup checks, tests and SSD runs per page size, in one log
-sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT
+sudo -E build/bench/ssd_cpu ...               # CPU-issued P2P reads on one xmem queue into pinned VRAM, checked against O_DIRECT, per-read latency
 ```
 
 `XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
 
-Per-request latency (`ssd io`, and the other programs that name `bench/latency.h`) is printed as p50 / p99 / p99.9 in
+Per-request latency (`ssd io`, `ssd_cpu`, and the other programs that name `bench/latency.h`) is printed as p50 / p99 / p99.9 in
 microseconds; `XMEM_LAT_DUMP=FILE` also writes every sample (float32, in completion order) and `XMEM_LAT_SAMPLES` sizes
 the store before the run (2^24; a run that needs more prints nan percentiles). The loops are closed (a request goes out when an
 earlier one completes), so the tail an open-loop client would see is understated (coordinated omission). `ssd io` times

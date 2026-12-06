@@ -4,7 +4,9 @@
 // include/xmem/host.h: XMEM_PART (partition or namespace), XMEM_NVME / XMEM_QID where sysfs lacks them.
 //   ssd_cpu BYTES DEPTH SECONDS FIRST LEN    random BYTES-sized reads (4 KiB..64 KiB, a power of two) at DEPTH in
 //                                           flight (<= 63) from [FIRST, FIRST + LEN) bytes of the device; prints CSV:
-//                                           bytes,depth,seconds,reads,iops,gbps,errors,check
+//                                           bytes,depth,seconds,reads,iops,gbps,errors,check,p50_us,p99_us,p999_us
+// Latency per read of the timed run: from writing its SQ entry (its doorbell follows the batch) to its completion entry
+// seen, closed loop (XMEM_LAT_SAMPLES, XMEM_LAT_DUMP: bench/latency.h).
 // "check" compares 8 reads landed in VRAM with pread(O_DIRECT) of the same bytes (mismatching reads; 0 = all equal); the
 // buffers start as a pattern, so a read that never landed is caught even where the device holds zeros.
 #include <cuda.h>
@@ -25,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "latency.h"
 #include "xmem/host.h"
 #include "xmem/main.h"
 
@@ -129,9 +132,13 @@ static int run(int argc, char** argv)
     std::mt19937_64 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, so runs read the same offsets
     const uint64_t slots = len / bytes;
     std::vector<uint64_t> at(depth);
+    std::vector<double> sent(depth);
+    xmem::bench::samples lat(xmem::bench::sample_room());
+    auto now_us = [] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     unsigned tail = 0, head = 0, phase = 1;
     unsigned long long reads = 0, errors = 0;
     auto submit = [&](unsigned b) {  // buffer b doubles as the command id
+        sent[b] = now_us();
         at[b] = first + rng() % slots * bytes;
         uint32_t* e = sq + 16ul * tail;
         memset(e, 0, 64);
@@ -160,6 +167,8 @@ static int run(int argc, char** argv)
                 const unsigned b = dw3 & 0xffff;
                 errors += (dw3 >> 17) != 0 || b >= depth;
                 reads += count;
+                if (count && b < depth)
+                    lat.add(float(now_us() - sent[b]));
                 if (++head == QD)
                     head = 0, phase ^= 1;
                 if (!stop && b < depth)
@@ -190,7 +199,9 @@ static int run(int argc, char** argv)
         check += dfd < 0 || !al || pread(dfd, al, bytes, static_cast<off_t>(at[b])) != static_cast<ssize_t>(bytes) || memcmp(al, a.data(), bytes) != 0;
     }
     const double n = static_cast<double>(reads), b = static_cast<double>(bytes);
-    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u\n", (unsigned long long) bytes, depth, t, reads, n / t, n * b / t / 1e9, errors, check);
+    const xmem::bench::pct p = xmem::bench::summarize(lat, xmem::env_str("XMEM_LAT_DUMP"));
+    printf("%llu,%u,%.2f,%llu,%.0f,%.3f,%llu,%u,%.1f,%.1f,%.1f\n", (unsigned long long) bytes, depth, t, reads, n / t,
+           n * b / t / 1e9, errors, check, p.p50, p.p99, p.p999);
     close(xm);  // deletes the queue before the memory it uses is unpinned
     close(blk);
     return errors || check;
