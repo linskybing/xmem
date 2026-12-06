@@ -208,7 +208,8 @@ static void check_striping_bijection()
 }
 
 // Ensures serve_ordered holds cpl.tail across real reaps until blocked heads arrive, handles partial prefix
-// flushes, backpressure, ring wrap-around, rejected commands, full-cpl loss counting, and invalid seq checks.
+// flushes, backpressure (commit window and full completion ring), ring wrap-around, rejected commands, and invalid seq
+// checks.
 static void check_ordered_commit()
 {
     struct HoldTwoIssuer : Issuer {
@@ -296,7 +297,8 @@ static void check_ordered_commit()
         CK(!rings.cpl.pop(extra));
     }
 
-    // 2. Small ring (N=16): backpressure when head is stalled, nullptr tenant slot, wrap-around past N, and lost accounting.
+    // 2. Small ring (N=16): backpressure when head is stalled or the completion ring is full, nullptr tenant slot,
+    //    wrap-around past N.
     {
         constexpr unsigned SMALL_N = 16;
         TenantRings<SMALL_N> rings;
@@ -349,7 +351,8 @@ static void check_ordered_commit()
         }
         CK(st[0].lost == 0);
 
-        // Full completion ring: push 18 requests without popping cpl -> 16 fit, 2 counted as lost without stalling.
+        // Full completion ring: 18 requests while the tenant does not reap -> 16 complete, 2 wait in its request ring,
+        // nothing lost; once it reaps, the 2 complete.
         for (uint64_t i = 20; i < 36; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
         serve_ordered(rp, ex, q, ooo, 4.0, st, cr);
         serve_ordered(rp, ex, q, ooo, 5.0, st, cr);
@@ -357,14 +360,23 @@ static void check_ordered_commit()
         for (uint64_t i = 36; i < 38; ++i) CK(rings.req.push(Req{i, i, 0, 0, 4096, 0x02}));
         serve_ordered(rp, ex, q, ooo, 6.0, st, cr);
         serve_ordered(rp, ex, q, ooo, 7.0, st, cr);
-        CK(st[0].lost == 2);
+        CK(st[0].lost == 0);
+        CK(rings.req.head.load(std::memory_order_acquire) == 36);
         for (uint64_t i = 20; i < 36; ++i) {
             Cpl c{};
             CK(rings.cpl.pop(c));
             CK(c.tag == i);
         }
+        serve_ordered(rp, ex, q, ooo, 8.0, st, cr);
+        serve_ordered(rp, ex, q, ooo, 9.0, st, cr);
+        for (uint64_t i = 36; i < 38; ++i) {
+            Cpl c{};
+            CK(rings.cpl.pop(c));
+            CK(c.tag == i && c.status == 0);
+        }
         Cpl empty_cpl{};
         CK(!rings.cpl.pop(empty_cpl));
+        CK(st[0].lost == 0);
 
         // 3. Invalid / duplicate sequence checks on CommitRing.
         CommitRing<SMALL_N> err_cr;

@@ -65,7 +65,8 @@ template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& no
             throw std::runtime_error("arbiter: issuer full below the arbiter's depth");  // depth must fit the queues
 }
 
-// requests refused; completions a full ring lost; completions handed back (rejections included)
+// requests refused; completions a ring could not take because its tenant broke the ring's indices; completions handed
+// back (rejections included)
 struct TenantStats { unsigned long long rejected = 0, lost = 0, completed = 0; };
 
 // Reorders out-of-order completions back into submission sequence so multi-wave ring waits (d_cpl_tail >= next)
@@ -127,9 +128,10 @@ template <unsigned N> struct CommitRing {
 
 namespace detail {
 
-template <unsigned N, class HasRoomFn, class AssignFn, class CommitFn>
+// owed(i): requests taken from tenant i whose completion is not in its ring yet.
+template <unsigned N, class OwedFn, class AssignFn, class CommitFn>
 unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
-                    std::vector<TenantStats>& st, HasRoomFn&& has_room, AssignFn&& assign, CommitFn&& commit)
+                    std::vector<TenantStats>& st, OwedFn&& owed, AssignFn&& assign, CommitFn&& commit)
 {
     unsigned moved = 0;
     const auto answer = [&](uint32_t i, uint64_t seq, const Cpl& c) {
@@ -137,8 +139,10 @@ unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wf
         st[i].lost += commit(i, seq, c, t[i]->cpl);
     };
     for (uint32_t i = 0; i < t.size(); i++) {
-        Req r;
-        for (unsigned k = 0; t[i] && k < N && q.queued(i) < N && has_room(i) && t[i]->req.pop(r); k++, moved++) {
+        if (!t[i]) continue;
+        const uint64_t unread = t[i]->cpl.tail.load(std::memory_order_relaxed) - t[i]->cpl.head.load(std::memory_order_acquire);
+        Req r;  // each request taken uses one place in the completion ring; bogus indices (unread > N) give none
+        for (uint64_t used = unread > N ? N : owed(i) + unread; used < N && t[i]->req.pop(r); used++, moved++) {
             Cmd c;
             const bool valid = ex.command(i, r, c);
             c.seq = assign(i);
@@ -158,16 +162,18 @@ unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wf
 }  // namespace detail
 
 // One poll of the arbiter: tenants' requests become commands (or REJECTED completions), the arbiter schedules them, the
-// issuer sends them, completions go back to the tenants' rings. t[i] null: tenant i is gone. Each tenant gets at most N
-// requests read per poll and at most N queued, so one that floods its ring (or writes a bogus tail) cannot hold the loop
-// or grow the server's memory; a completion its full ring cannot take is lost and counted, never waited for. Returns the
-// requests taken plus the completions handed back (0: an idle poll).
+// issuer sends them, completions go back to the tenants' rings. t[i] null: tenant i is gone. A request is taken only
+// while the tenant's completion ring has room for its completion besides those still owed, so no completion finds the
+// ring full: a tenant that stops reaping stops being read, loses nothing and holds no one else up. At most N requests are
+// read from a tenant per poll and fewer than N are owed to it, so one that floods its ring (or writes a bogus tail)
+// cannot hold the loop or grow the server's memory. Returns the requests taken plus the completions handed back (0: an
+// idle poll).
 template <unsigned N>
 unsigned serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
 {
     return detail::serve_loop(
         t, ex, q, is, now_ns, st,
-        [](uint32_t) { return true; },
+        [&](uint32_t i) { return uint64_t{q.queued(i) + q.inflight(i)}; },  // completions are pushed as they are reaped
         [](uint32_t) { return uint64_t{0}; },
         [](uint32_t, uint64_t, const Cpl& c, Ring<Cpl, N>& cpl) { return unsigned{!cpl.push(c)}; });
 }
@@ -180,7 +186,7 @@ unsigned serve_ordered(const std::vector<TenantRings<N>*>& t, const Extents& ex,
     if (cr.size() < t.size()) throw std::invalid_argument("serve_ordered: CommitRing count < tenant count");
     return detail::serve_loop(
         t, ex, q, is, now_ns, st,
-        [&](uint32_t i) { return cr[i].has_room(); },
+        [&](uint32_t i) { return cr[i].next_seq - cr[i].head; },  // queued, in flight, or held for an earlier one
         [&](uint32_t i) { return cr[i].assign(); },
         [&](uint32_t i, uint64_t seq, const Cpl& c, Ring<Cpl, N>& cpl) { return cr[i].commit(seq, c, cpl); });
 }

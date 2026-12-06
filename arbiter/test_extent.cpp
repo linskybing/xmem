@@ -82,7 +82,14 @@ static int run()
         serve(t, ex, w, fi, 1, st);
         for (Cpl x; t[1]->cpl.pop(x);) got += x.status == 0;
         check(got == N, "the other tenant's commands all complete meanwhile");
-        check(st[0].lost == N, "a full completion ring loses (and counts) completions, never stalls the server");
+        check(st[0].rejected == N && st[0].lost == 0, "a tenant whose completion ring is full is not read: nothing taken, nothing lost");
+        for (Cpl x; t[0]->cpl.pop(x);) {}
+        serve(t, ex, w, fi, 2, st);
+        check(st[0].rejected == 2 * N && st[0].lost == 0, "and it is read again once it reaps");
+        for (Cpl x; t[0]->cpl.pop(x);) {}
+        t[0]->cpl.head = t[0]->cpl.tail.load() + 1;  // a bogus head: the ring reads as holding 2^64 - 1 completions
+        serve(t, ex, w, fi, 3, st);
+        check(st[0].rejected == 2 * N && w.queued(0) == 0, "a bogus completion head: the tenant is not read, nothing grows");
 
         std::istringstream one_deep("depth 1\nclass read 65536 80000 0.06\n");
         Wfq w1(parse_config(one_deep), {1, 1});
@@ -97,9 +104,36 @@ static int run()
             for (unsigned i = 0; i < N; i++) r0.req.push({i, 0, 0, a, 4096, 0x02});
             serve(gone, ex, w1, stuck, k, st);
         }
-        check(w1.queued(0) == N, "at most N queued per tenant however fast it pushes (the rest waits in its ring)");
-        check(w1.drop(0) == N && w1.queued(0) == 0, "drop() discards a gone tenant's queued commands");
+        check(w1.queued(0) + w1.inflight(0) == N, "at most N owed per tenant however fast it pushes (the rest waits in its ring)");
+        check(w1.drop(0) == N - 1 && w1.queued(0) == 0, "drop() discards a gone tenant's queued commands");
         check(w1.drop(9) == 0, "drop() of an unknown tenant is a no-op");
+    }
+
+    puts("serve: a tenant that does not reap");
+    {
+        constexpr unsigned N = 8;
+        TenantRings<N> slow{}, fast{};
+        std::vector<TenantRings<N>*> t{&slow, &fast};
+        std::vector<TenantStats> st(2);
+        Wfq w(cf, {1, 1});
+        NullIssuer ni;
+        uint64_t sent = 0, fast_got = 0;
+        for (int round = 0; round < 20; round++) {
+            while (slow.req.push({sent, 0, 0, a, 4096, 0x02})) sent++;  // keeps its request ring full, never reaps
+            for (uint64_t i = 0; i < N / 2; i++) fast.req.push({i, 0, 0, b, 4096, 0x02});
+            serve(t, ex, w, ni, round, st);
+            for (Cpl x; fast.cpl.pop(x);) fast_got += x.status == 0;
+        }
+        check(fast_got == 19 * N / 2, "the other tenant is served on every poll");
+        check(st[0].lost == 0 && slow.cpl.tail - slow.cpl.head == N && slow.req.head == N,
+              "the one that does not reap: N completions wait in its ring, nothing more is taken, nothing lost");
+        bool order = true;
+        uint64_t next = 0;
+        for (int round = 0; round < 8; round++) {
+            for (Cpl x; slow.cpl.pop(x); next++) order = order && x.tag == next && x.status == 0;
+            serve(t, ex, w, ni, 20 + round, st);
+        }
+        check(order && next == sent && st[0].lost == 0, "once it reaps, every request it sent completes, in order");
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;
