@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "../bench/latency.h"
 #include "xproc.h"
 #include "xmem/main.h"
 
@@ -100,14 +101,8 @@ static Result run_once(unsigned k, unsigned out, double secs, double live_ns, do
         if (s.rejected || s.lost) throw std::runtime_error("rejected or lost completions");
         served += s.completed;
     }
-    Result res{done / secs, served ? busy / served : 0, 0, 0, 0, served ? cpu / served : 0, cpu / (cli::now_ns() - t0)};
-    const auto pct = [&](double p) {
-        auto it = lat.begin() + std::min<size_t>(lat.size() - 1, size_t(p * lat.size()));
-        std::nth_element(lat.begin(), it, lat.end());
-        return double(*it);
-    };
-    if (!lat.empty()) res.p50 = pct(0.5), res.p99 = pct(0.99), res.p999 = pct(0.999);
-    return res;
+    return {done / secs, served ? busy / served : 0, xmem::bench::quantile(lat, 1, 2), xmem::bench::quantile(lat, 99, 100),
+            xmem::bench::quantile(lat, 999, 1000), served ? cpu / served : 0, cpu / (cli::now_ns() - t0)};
 }
 
 static int run(int argc, char** argv)
