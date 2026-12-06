@@ -55,6 +55,7 @@ on `/dev/xmem`; each holds a module reference, so `rmmod` is refused while one e
 | `XMEM_ADOPT` | `/dev/xmem` | also returns the uid of the source file's claim (`""`: none); the pins stay charged to it | `ENOTTY` on a node, as `XMEM_RW` and the claim calls |
 
 A doorbell mapping is not revoked when the NVMe controller is unbound or removed; it lasts until it is unmapped.
+A path to a claim's node kept past its destroy can open a later claim that reuses the minor: stop the containers first.
 
 ## Backend
 

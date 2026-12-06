@@ -3,7 +3,8 @@
 // readable there. Host pages pinned the same way report their physical addresses. Refused:
 // fds that are not exported VRAM, ranges past the allocation, queue rings outside pinned memory,
 // queues on a device that is not an NVMe controller. Adopting moves one file's pins to another (addresses from the
-// kernel); refused: a file that is not /dev/xmem, the wrong size or device. Run as root. Usage: pins [MiB]
+// kernel); refused: a file that is not /dev/xmem, the wrong size or device. With an NVMe controller's PCI address, also
+// a claim's pin adopted from its node. Run as root. Usage: pins [MiB [dddd:bb:dd.f]]
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <dirent.h>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "check.h"
@@ -26,11 +28,16 @@ struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
 struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };
+struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
+struct xmem_claims { uint32_t n, pad; uint64_t out; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
 #define XMEM_RW _IOWR('x', 2, xmem_rw)
 #define XMEM_HOST _IOW('x', 3, xmem_host)
 #define XMEM_QUEUE _IOW('x', 4, xmem_queue)
 #define XMEM_ADOPT _IOWR('x', 5, xmem_adopt)
+#define XMEM_CLAIM_CREATE _IOW('x', 6, xmem_claim)
+#define XMEM_CLAIM_DESTROY _IOW('x', 7, char[64])
+#define XMEM_CLAIM_LIST _IOWR('x', 8, xmem_claims)
 
 static constexpr uint64_t HOST_BYTES = 4ull * 4096;
 static const uint64_t PAGE = 64 << 10, WORDS = PAGE / 8;  // one probed word per 64 KiB P2P page
@@ -192,7 +199,45 @@ static int run(int argc, char** argv)
     close(b);
     printf("adopt: refused for a non-xmem fd, another size, device or itself: %s; moved with its addresses, %zu of %zu "
            "writes through it wrong after the first file closed\n", adopt_refused ? "yes" : "NO", awrong, parts);
-    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused && adopt_refused && !awrong;
+    // 7. a claim (argument 2: its NVMe controller): a tenant file of its node pins VRAM for the drive; a /dev/xmem file
+    //    adopts the pin and gets the claim's uid; destroy is refused while the adopter holds it, also after the tenant
+    //    file closed; once the adopter closes nothing is charged and destroy succeeds
+    bool claimed = true;
+    if (argc > 2) {
+        uint32_t nvme = 0;
+        CK(xmem::pci_id(argv[2], nvme));
+        xmem_claim c{};
+        snprintf(c.uid, sizeof(c.uid), "pins-test");
+        c.pci = nvme, c.vram = part;
+        (void) ioctl(x, XMEM_CLAIM_DESTROY, c.uid);  // left by a run that failed
+        const auto charged = [&]() -> uint64_t {
+            xmem_claim all[16]{};
+            xmem_claims list{16, 0, (uint64_t) all};
+            if (ioctl(x, XMEM_CLAIM_LIST, &list))
+                return UINT64_MAX;
+            for (uint32_t i = 0; i < list.n && i < 16; i++)
+                if (!strcmp(all[i].uid, c.uid))
+                    return all[i].vram_used + all[i].host_used;
+            return UINT64_MAX;
+        };
+        CK(ioctl(x, XMEM_CLAIM_CREATE, &c) == 0);  // from here no CK: both files close and destroy runs on every path
+        const int tenant = open("/dev/xmem-pins-test", O_RDWR), adopter = open("/dev/xmem", O_RDWR);
+        std::vector<uint64_t> tpa(parts + 16), cpa(parts + 16);
+        xmem_pin tpin{fd, 0, part, (uint64_t) tpa.data(), nvme, 0, (uint64_t) va};
+        xmem_adopt take{tenant, nvme, part, (uint64_t) cpa.data(), {}};
+        claimed = tenant >= 0 && adopter >= 0 && ioctl(tenant, XMEM_PIN, &tpin) == 0 && ioctl(adopter, XMEM_ADOPT, &take) == 0 &&
+                  !strcmp(take.uid, c.uid) && std::equal(tpa.data(), tpa.data() + parts, cpa.data()) &&
+                  ioctl(x, XMEM_CLAIM_DESTROY, c.uid) != 0 && errno == EBUSY;
+        close(tenant);
+        claimed = claimed && charged() == part && ioctl(x, XMEM_CLAIM_DESTROY, c.uid) != 0 && errno == EBUSY;
+        close(adopter);
+        claimed = claimed && charged() == 0;
+        claimed = ioctl(x, XMEM_CLAIM_DESTROY, c.uid) == 0 && claimed;
+        printf("claim: adopter got its uid, destroy refused while the adopter holds the pin (also with the tenant closed), "
+               "nothing charged and destroyed after: %s\n", claimed ? "yes" : "NO");
+    }
+    bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused && adopt_refused && !awrong &&
+              claimed;
     printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
 }

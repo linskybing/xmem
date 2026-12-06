@@ -43,6 +43,15 @@ static xmem_claim claim(const char* uid, uint32_t pci, uint16_t qid0, uint16_t n
     return c;
 }
 
+static int ctl = -1, node = -1;  // /dev/xmem, the test claim's node
+static xmem_claim a, b;
+
+static void destroy_claims()  // also when a check fails (CK exits): a test claim left behind would block rmmod
+{
+    close(node);
+    (void) err(ctl, XMEM_CLAIM_DESTROY, a.uid), (void) err(ctl, XMEM_CLAIM_DESTROY, b.uid);
+}
+
 static long refcnt()
 {
     long n = -1;
@@ -57,10 +66,11 @@ static int run(int argc, char** argv)
         fprintf(stderr, "usage: claim_node dddd:bb:dd.f (an NVMe controller)\n");
         return 2;
     }
-    const int x = open("/dev/xmem", O_RDWR);
+    const int x = ctl = open("/dev/xmem", O_RDWR);
     CK(x >= 0);
-    xmem_claim a = claim("claim-node-test-a", pci, 100, 4, 128 << 10, 2 * PAGE), b = claim("claim-node-test-b", pci, 104, 4, 0, 0);
-    (void) err(x, XMEM_CLAIM_DESTROY, a.uid), (void) err(x, XMEM_CLAIM_DESTROY, b.uid);  // left by a run that failed
+    a = claim("claim-node-test-a", pci, 100, 4, 128 << 10, 2 * PAGE), b = claim("claim-node-test-b", pci, 104, 4, 0, 0);
+    destroy_claims();  // left by a run that was killed
+    atexit(destroy_claims);
     const long ref0 = refcnt();
 
     // create: refused for a bad uid or queue range, a device that is not there, a uid in use, another claim's queue ids
@@ -73,7 +83,7 @@ static int run(int argc, char** argv)
     CK(err(x, XMEM_CLAIM_DESTROY, b.uid) == 0 && err(x, XMEM_CLAIM_DESTROY, b.uid) == ENOENT);
 
     // its node: host pages for the drive within 2 pages; VRAM within 128 KiB, and a pin that fails gives its bytes back
-    const int n = open("/dev/xmem-claim-node-test-a", O_RDWR), null_fd = open("/dev/null", O_RDONLY);
+    const int n = node = open("/dev/xmem-claim-node-test-a", O_RDWR), null_fd = open("/dev/null", O_RDONLY);
     void* mem = aligned_alloc(PAGE, 4 * PAGE);
     CK(n >= 0 && null_fd >= 0 && mem);
     memset(mem, 0, 4 * PAGE);
@@ -113,7 +123,7 @@ static int run(int argc, char** argv)
     for (uint32_t i = 0; i < every.n && i < 16; i++)
         listed = listed || !strcmp(all[i].uid, a.uid);
     CK(listed && err(x, XMEM_CLAIM_DESTROY, a.uid) == EBUSY);
-    close(n);
+    close(n), node = -1;
     CK(err(x, XMEM_CLAIM_DESTROY, a.uid) == 0 && refcnt() == ref0 && open("/dev/xmem-claim-node-test-a", O_RDWR) < 0);
     close(null_fd), close(x), free(mem);
     puts("CLAIMS OK");
