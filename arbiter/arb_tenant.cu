@@ -3,8 +3,11 @@
 // pin and reads the bus addresses from the kernel), waits for the start byte, and keeps N requests outstanding on its ring.
 //   arb_tenant ID KIND OP BYTES N LBA_SPAN_GiB SECONDS     KIND greedy|qd (same meaning as bench_arbiter), OP r|w
 // env: ARB_PART (the drive, for its controller), ARB_SOCK, ARB_WARM (2 s, not measured), ARB_EXTENT_MB (64), ARB_CORE (pin, optional),
-//      XMEM_DEV (a claim's node to pin through instead of /dev/xmem, charged to that claim)
-// prints: tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,max_gap_ms,rejected
+//      XMEM_DEV (a claim's node to pin through instead of /dev/xmem, charged to that claim),
+//      XMEM_LAT_SAMPLES, XMEM_LAT_DUMP (qd latencies: room, and raw file XMEM_LAT_DUMP.ID; bench/latency.h)
+// prints: register,ID,pin_ms,hello_ms   then   tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,p999_us,max_gap_ms,rejected
+//   pin_ms: opening the node and XMEM_PIN; hello_ms: hello sent to reply received (the server's import, adopt and rings)
+//   latency (qd only): push to pop on the tenant's clock, closed loop
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
 #include <cuda.h>
 #include <sys/ioctl.h>
@@ -15,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "../bench/latency.h"
 #include "cli.h"
 #include "extent.h"
 #include "xmem/host.h"
@@ -51,19 +55,23 @@ static int run(int argc, char** argv)
     CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
     if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) throw std::runtime_error("map");
     const std::string node = xmem::env_str("XMEM_DEV", "/dev/xmem");
+    const double p0 = cli::now_ns();
     const int xfd = open(node.c_str(), O_RDWR);
     std::vector<uint64_t> vb(ext / GPU_PAGE);  // the pin's addresses; the server reads its own copy from the kernel
     xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
     if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) throw std::runtime_error("pin through " + node + ": " + strerror(errno));
+    const double pin_ns = cli::now_ns() - p0;
 
     const int s = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un a = addr(sockp);
     for (int i = 0; connect(s, (sockaddr*) &a, sizeof a); i++) { if (i > 600) throw std::runtime_error("connect"); usleep(100000); }
     Hello hl{id, ext};
     const int fds[2] = {vfd, xfd};
+    const double h0 = cli::now_ns();
     send_fds(s, &hl, sizeof hl, fds, 2);
     Reply rp{};
     if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0 || !rp.lba) throw std::runtime_error("refused by the server");
+    const double hello_ns = cli::now_ns() - h0;
     rp.shm[sizeof rp.shm - 1] = 0;
     const uint32_t extent = rp.ok - 1;
     XRings* r = map_rings(rp.shm, false);
@@ -71,8 +79,8 @@ static int run(int argc, char** argv)
     if (recv(s, &go, 1, MSG_WAITALL) != 1) throw std::runtime_error("no start");
 
     std::mt19937_64 rng(id + 1);
-    std::vector<double> sent(XRING), lat;
-    lat.reserve(1 << 22);
+    std::vector<double> sent(XRING);
+    xmem::bench::samples lat(qd ? xmem::bench::sample_room() : 0);
     const uint64_t slots = span / bytes, offs = ext / bytes;
     const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
     unsigned out = 0;
@@ -95,14 +103,15 @@ static int run(int argc, char** argv)
             if (t < m0) continue;
             if (last > 0) gap = std::max(gap, t - last);
             last = t, done++;
-            if (qd) lat.push_back((t - sent[c.tag % XRING]) / 1e3);
+            if (qd) lat.add(float((t - sent[c.tag % XRING]) / 1e3));
         }
     }
-    std::sort(lat.begin(), lat.end());
+    const std::string dump = xmem::env_str("XMEM_LAT_DUMP");  // one file per tenant: several run at once
+    const xmem::bench::pct pc = xmem::bench::summarize(lat, qd && !dump.empty() ? dump + "." + std::to_string(id) : "");
     const double rate = static_cast<double>(done) / secs;
-    printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes, done,
-           rate, rate * bytes / 1e9, lat.empty() ? 0.0 : lat[lat.size() / 2], lat.empty() ? 0.0 : lat[lat.size() * 99 / 100],
-           gap / 1e6, rejected);
+    printf("register,%u,%.3f,%.3f\n", id, pin_ns / 1e6, hello_ns / 1e6);
+    printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes,
+           done, rate, rate * bytes / 1e9, pc.p50, pc.p99, pc.p999, gap / 1e6, rejected);
     return 0;  // closing the socket tells the server this tenant is gone
 }
 

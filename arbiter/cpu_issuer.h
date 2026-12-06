@@ -46,7 +46,8 @@ public:
 
     // Bus addresses (per 64 KiB) of len bytes of VRAM, pinned for the drive under the issuer's file: pin, memory this
     // process exported as vfd (mapped at va); adopt, the pins of another /dev/xmem file (a tenant's), which move here.
-    // Either way the addresses come from the kernel, never from a tenant.
+    // Either way the addresses come from the kernel, never from a tenant. claim: the uid of the claim the adopted pins
+    // stay charged to ("" for /dev/xmem).
     std::vector<uint64_t> pin(int vfd, uint64_t va, uint64_t len) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
@@ -55,12 +56,13 @@ public:
             throw std::runtime_error("cpu issuer: pin VRAM: " + std::string(strerror(errno)));
         return bus;
     }
-    std::vector<uint64_t> adopt(int xfd, uint64_t len) const
+    std::vector<uint64_t> adopt(int xfd, uint64_t len, std::string& claim) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
         xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}};
         if (len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
             throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
+        claim.assign(a.uid, strnlen(a.uid, sizeof a.uid));
         return bus;
     }
 

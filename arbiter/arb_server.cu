@@ -106,7 +106,8 @@ static bool register_one(int s, std::vector<T>& ts, const xmem::namespace_info& 
     CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
     if (cuMemSetAccess(va, h.bytes, &acc, 1)) return refuse("access");
     std::vector<uint64_t> vb;
-    try { vb = is.adopt(fds[1], h.bytes); } catch (const std::exception& e) { return refuse(e.what()); }
+    std::string claim;
+    try { vb = is.adopt(fds[1], h.bytes, claim); } catch (const std::exception& e) { return refuse(e.what()); }
     close(fds[0]), close(fds[1]);  // the mapping keeps the memory, the issuer's file the pin
     T& t = ts[h.tenant];
     const uint32_t id = ex.add({h.tenant, h.bytes, vb});
@@ -116,6 +117,8 @@ static bool register_one(int s, std::vector<T>& ts, const xmem::namespace_info& 
     snprintf(rp.shm, sizeof rp.shm, "%s", shm_name(h.tenant).c_str());
     t.sock = s;
     t.dead = send(s, &rp, sizeof rp, MSG_NOSIGNAL) != sizeof rp;  // gone already: counted in, never served
+    fprintf(stderr, "arb_server: tenant %u (uid %u) registered, pin adopted from %s%s\n", h.tenant, unsigned(cr.uid),
+            claim.empty() ? "/dev/xmem" : "claim ", claim.c_str());
     return true;
 }
 
