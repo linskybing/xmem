@@ -13,7 +13,7 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `issuer.h` | The issuer interface (`submit`, `kick`, `reap`), the null issuer, the issuer kinds, `CommitRing<N>`, and `serve()` / `serve_ordered()`: tenant rings -> arbiter -> issuer -> completion rings. |
 | `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
-| `ring.h` | Per-tenant request and completion rings in shared memory; a request names an extent and an offset, never a bus address. |
+| `ring.h` | Per-tenant request and completion rings in shared memory, and the server's need-wakeup flag; a request names an extent and an offset, never a bus address. |
 | `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
 | `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering. |
 | `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
@@ -22,14 +22,14 @@ node; data still moves SSD <-> VRAM by P2P (a command carries VRAM bus addresses
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
 | `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
 | `cuda_raii.h` | CUDA RAII guards and bounded stream-drain helpers. |
-| `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`, and the server's loop `serve_live()` (liveness, busy time). |
+| `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`, and the server's loop `serve_live()` (liveness, busy time, spin-then-sleep idle path: `doze()`, `wake()`). |
 | `bench_arbiter.cu` | One process: issuer, arbiter and tenants as threads. |
 | `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the issuer and arbiter; each tenant is a process. |
 | `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
-| `bench_serve.cpp` | The server's loop with the null issuer, no drive or GPU: requests/s, busy and CPU ns per request, latency p50 / p99 / p99.9 for 1, 4, 16 tenants. |
+| `bench_serve.cpp` | The server's loop with the null issuer, no drive or GPU: requests/s, busy and CPU ns per request, latency p50 / p99 / p99.9 for 1, 4, 16 tenants; idle CPU; wake-up latency. |
 | `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
 | `test_extent.cpp` | Ring, extent-check, arbiter-issuer loop and serving-loop tests with the null issuer; queue-pair doorbell tests with fake doorbells. |
-| `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, and ordered-commit tests of `Ring`, `Extents`, `serve()`, and `serve_ordered()`. |
+| `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, ordered-commit and lost-wakeup tests of `Ring`, `Extents`, `serve()`, `serve_ordered()` and the idle path. |
 
 ## Build and run
 
@@ -70,6 +70,7 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
 | `ARB_LIVENESS_MS` | `arb_server`, `bench_serve`: how often the tenants' sockets are checked for a dead tenant (100); a dead tenant is found within it, meanwhile at most `XRING` of its requests run. |
 | `ARB_NULL` | `arb_server`: 1 serves with the null issuer (pins as usual, no command reaches the drive) (0). |
+| `ARB_SPIN_US` | `arb_server`, `bench_serve`: microseconds the serving thread spins without work, with nothing queued or in flight, before it sleeps until a tenant pushes (0: never sleeps). Tenants that push without `wake()` (GPU-fed rings) wait up to `ARB_LIVENESS_MS` after such a sleep. |
 | `XMEM_DEV` | `arb_tenant`: a claim's node (`/dev/xmem-<uid>`) to pin the extent through, charged to the claim (unset: `/dev/xmem`). |
 
 ## Configuration

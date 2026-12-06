@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "issuer.h"
 #include "ring.h"
 #include "wfq.h"
+#include "xproc.h"
 #include "xmem/main.h"
 
 using namespace xmem::arbiter;
@@ -419,13 +421,63 @@ static void check_ordered_commit()
     }
 }
 
+// The idle path under races: the server sleeps 1 us after its last work; one request at a time is pushed on one of two
+// rings at a random moment around that sleep (half within 3 us, as it sets the flags). A lost wakeup would leave a request waiting for the 10 s poll timeout.
+static void check_no_lost_wakeup()
+{
+    constexpr unsigned K = 2, ITER = 20000;
+    std::vector<std::unique_ptr<XRings>> own;
+    std::vector<XRings*> rings;
+    std::vector<int> socks, peers;
+    Extents ex(4096, 131072);
+    for (uint32_t i = 0; i < K; ++i) {
+        own.emplace_back(new XRings());
+        rings.push_back(own.back().get());
+        int sv[2];
+        CK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+        socks.push_back(sv[0]), peers.push_back(sv[1]);
+        ex.add({i, 16 * GPU_PAGE, std::vector<uint64_t>(16, (i + 1ULL) << 24)});
+        ex.drive(i, {i * 100000ULL, 100000ULL});
+    }
+    Config cfg;
+    cfg.depth = 128;
+    cfg.classes = {{0x02, 131072, 100.0, 0.01}};
+    Wfq q(cfg, std::vector<double>(K, 1.0));
+    NullIssuer nul;
+    std::vector<TenantStats> st(K);
+    std::atomic<bool> stop{false};
+    std::thread arb([&] { serve_live(rings, socks, ex, q, nul, st, 10e9, 1e3, [&](double) { return !stop.load(); }); });
+    std::mt19937 rng(1);
+    unsigned asleep = 0, done = 0;
+    double worst = 0;
+    for (; done < ITER && worst < 2e9; ++done) {
+        XRings& r = *rings[done % K];
+        for (const double until = cli::now_ns() + rng() % (done % 2 ? 3000 : 30000); cli::now_ns() < until;) {}  // ns
+        asleep += r.sleeping.load(std::memory_order_relaxed);
+        const double t0 = cli::now_ns();
+        CK(r.req.push(Req{done, done % 1000, 0, done % K, 4096, 0x02}));
+        wake(r, peers[done % K]);
+        Cpl c{};
+        while (!r.cpl.pop(c) && cli::now_ns() - t0 < 2e9) {}
+        worst = std::max(worst, cli::now_ns() - t0);
+    }
+    stop = true;
+    for (int p : peers) close(p);  // ends a sleep at once
+    arb.join();
+    printf("  idle path: %u requests, %u pushed while the server announced sleep, slowest %.0f us\n", done, asleep, worst / 1e3);
+    CK(done == ITER && worst < 2e9 && asleep > 0);
+    CK(st[0].lost == 0 && st[1].lost == 0 && st[0].completed + st[1].completed == ITER);
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency();
     check_wfq_fairness();
     check_striping_bijection();
     check_ordered_commit();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit)\n");
+    check_no_lost_wakeup();
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit"
+           " + no lost wakeup)\n");
     return 0;
 }
 

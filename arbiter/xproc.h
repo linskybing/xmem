@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -113,24 +114,55 @@ inline void check_tenants(std::vector<XRings*>& rings, const std::vector<int>& s
     }
 }
 
+// The idle path, without a system call while busy (a need-wakeup flag): the server sets every live ring's flag, then
+// looks at the request rings once more, then sleeps in check_tenants() until a byte, a closed socket or timeout_ms; a
+// tenant pushes, then calls wake(), which sends one byte only when it finds the flag set. The two seq_cst fences make a
+// push either seen by that last look or followed by the byte (a byte sent early stays on the socket: poll returns).
+inline void doze(std::vector<XRings*>& rings, const std::vector<int>& socks, Wfq& q, std::vector<pollfd>& pf, int timeout_ms)
+{
+    for (XRings* r : rings) if (r) r->sleeping.store(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    bool pushed = false;
+    for (XRings* r : rings) pushed = pushed || (r && r->req.tail.load(std::memory_order_relaxed) != r->req.head.load(std::memory_order_relaxed));
+    if (!pushed) check_tenants(rings, socks, q, pf, timeout_ms);
+    for (XRings* r : rings) if (r) r->sleeping.store(0, std::memory_order_relaxed);
+}
+inline void wake(XRings& r, int sock)
+{
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (r.sleeping.load(std::memory_order_relaxed) && r.sleeping.exchange(0, std::memory_order_relaxed))
+        send(sock, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL);  // a full socket already holds bytes that wake the server
+}
+
 // The server's loop: serve() over the tenants' rings (rings[i] null: tenant i is gone) until tick(now), called every
-// millisecond, returns false; every live_ns check_tenants(). A dead tenant is found within live_ns; until then at most N
-// of its requests run, as its completion ring fills. Returns the busy time: ns in polls that moved anything.
+// millisecond, returns false; every live_ns check_tenants(). A dead tenant is found within live_ns (at once while the
+// server sleeps); until then at most N of its requests run, as its completion ring fills. spin_ns > 0: after that long
+// without work, and with nothing queued or in flight, doze() for at most live_ns. Returns the busy time: ns in polls that
+// moved anything.
 template <class Tick>
 double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, const Extents& ex, Wfq& q, Issuer& is,
-                  std::vector<TenantStats>& st, double live_ns, Tick&& tick)
+                  std::vector<TenantStats>& st, double live_ns, double spin_ns, Tick&& tick)
 {
     std::vector<pollfd> pf;
-    double busy = 0, last_tick = 0, last_live = 0;
-    for (double now = cli::now_ns();;) {
+    double busy = 0, last_tick = 0, last_live = 0, last_work = cli::now_ns();
+    for (double now = last_work;;) {
         if (now - last_tick >= 1e6) {
             last_tick = now;
             if (now - last_live >= live_ns) last_live = now, check_tenants(rings, socks, q, pf, 0);
             if (!tick(now)) return busy;
         }
         const unsigned moved = serve(rings, ex, q, is, now, st);
-        const double t = cli::now_ns();
-        if (moved) busy += t - now;
+        double t = cli::now_ns();
+        if (moved) {
+            busy += t - now, last_work = t;
+        } else if (spin_ns > 0 && t - last_work >= spin_ns && !q.inflight()) {
+            uint32_t i = 0;
+            while (i < rings.size() && !q.queued(i)) i++;
+            if (i == rings.size()) {
+                doze(rings, socks, q, pf, int(live_ns / 1e6));
+                t = last_work = cli::now_ns(), last_tick = 0;  // tick at once: the sleep may have found every tenant gone
+            }
+        }
         now = t;
     }
 }

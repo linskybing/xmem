@@ -194,7 +194,7 @@ static int run()
         Stuck stuck;
         const double live_ns = 20e6;
         double closed = 0, found = 0;
-        serve_live(rings, socks, ex, w, stuck, st, live_ns, [&](double now) {
+        serve_live(rings, socks, ex, w, stuck, st, live_ns, 0, [&](double now) {
             if (!closed && w.queued(0)) close(peers[0]), closed = now;  // tenant 0 dies with commands queued
             if (closed && !rings[0]) found = now;
             return !found && (!closed || now - closed < 1e9);

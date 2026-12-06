@@ -80,12 +80,14 @@ static int run(int argc, char** argv)
     unsigned long long done = 0, rejected = 0;
     double last = 0, gap = 0;
     while (cli::now_ns() < m1) {
+        const uint64_t tag0 = tag;
         while (out < n) {
             Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, extent, bytes, op};
             sent[tag % XRING] = cli::now_ns();
             if (!r->req.push(q)) break;
             tag++, out++;
         }
+        if (tag != tag0) wake(*r, s);  // a system call only if the server announced it sleeps
         for (Cpl c; r->cpl.pop(c);) {
             out--;
             const double t = cli::now_ns();
