@@ -61,23 +61,23 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
 }
 
 // One clock origin for all threads (the first to start sets it); completions at [origin + warm, + run) are counted.
-// Queue j's threads are i in [j * per_q, (j + 1) * per_q), of which the first depth / nq (+1 for j < depth % nq) run:
-// per_q is a multiple of 32, so the lanes of one warp never write two queues' doorbells (docs/design.md, NVMe queues).
-__global__ void io_reads(xmem::cache c, unsigned depth, unsigned per_q, uint64_t page0, uint64_t span, uint64_t warm_ns,
-                         uint64_t run_ns, unsigned long long* origin, float* lat, unsigned long long room,
-                         unsigned long long* done, unsigned long long* failed)
+// The threads share the queues in whole warps (xmem::warp_queue).
+__global__ void io_reads(xmem::cache c, unsigned depth, uint64_t page0, uint64_t span, uint64_t warm_ns, uint64_t run_ns,
+                         unsigned long long* origin, float* lat, unsigned long long room, unsigned long long* done,
+                         unsigned long long* failed)
 {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, j = i / per_q;
-    if (j >= c.dev.nq || i % per_q >= depth / c.dev.nq + (j < depth % c.dev.nq))  // at most IDS per queue
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned rank = 0;
+    xmem::nvme_queue* q = xmem::warp_queue(c.dev, depth, i, rank);
+    if (!q)
         return;
     const unsigned long long t = xmem::now(), o = atomicCAS(origin, 0ull, t);
     const uint64_t m0 = (o ? o : t) + warm_ns, m1 = m0 + run_ns;
-    xmem::nvme_queue& q = c.dev.q[j];
     uint64_t x = i * 0x9E3779B97F4A7C15ull + 1;
     for (uint64_t t1 = t; t1 < m1;) {
         x ^= x << 13, x ^= x >> 7, x ^= x << 17;
         const uint64_t page = page0 + (x >> 8) % span, t0 = xmem::now();
-        const unsigned st = xmem::nvme_io(q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + page * c.dev.lbas, c.dev.lbas,
+        const unsigned st = xmem::nvme_io(*q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + page * c.dev.lbas, c.dev.lbas,
                                           c.dev.bus[i], c.dev.bus[c.dev.slots + i]);
         t1 = xmem::now();
         if (st) {
@@ -109,7 +109,7 @@ static int io(int argc, char** argv)
     if (first % page || first + len < first || first + len > ns.bytes)
         throw std::runtime_error("ssd io: FIRST a multiple of XMEM_PAGE, [FIRST, FIRST + LEN) inside " + parts[0]);
     const unsigned nq = xmem::checked_queues(o.queues, 1), depth = xmem::u64_in(argv[2], "DEPTH", 1, nq * xmem::IDS);
-    const unsigned per_q = ((depth + nq - 1) / nq + 31) / 32 * 32, threads = nq * per_q;
+    const unsigned threads = nq * xmem::warp_queue_threads(depth, nq);
     xmem::device hw(threads, 0, 0, nullptr, o);  // L1 = one slot per thread; no page table (the cache is not used)
     const xmem::cache& c = hw.get();
     const size_t room = xmem::bench::sample_room();
@@ -119,7 +119,7 @@ static int io(int argc, char** argv)
         throw std::runtime_error("ssd io: GPU memory for the samples");
     n[0] = n[1] = n[2] = 0;
     io_reads<<<(threads + 127) / 128, std::min(threads, 128u)>>>(
-        c, depth, per_q, first / page, len / page, uint64_t(warm * 1e9), uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2);
+        c, depth, first / page, len / page, uint64_t(warm * 1e9), uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2);
     if (cudaError_t e = cudaDeviceSynchronize())
         throw std::runtime_error(std::string("kernel: ") + cudaGetErrorString(e));
     xmem::bench::samples s(room);

@@ -1,7 +1,8 @@
 // Tenants' registered VRAM extents and drive extents, and the checks every request passes before it becomes a command.
 // A VRAM extent is memory the arbiter imported from the tenant and pinned through xmem.ko;
 // `bus` holds its bus address per 64 KiB GPU page. The arbiter builds every PRP
-// from (extent, offset), so a tenant never passes a bus address.
+// from (extent, offset), so a tenant never passes a bus address. Extents of Memory::host are pinned host RAM, 4 KiB
+// pages (a CPU-issued queue into host memory, no P2P).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -31,22 +32,26 @@ inline constexpr uint64_t stripe_local_to_global_4k(uint64_t local_4k, size_t dr
 
 struct Extent {
     uint32_t tenant = 0;
-    uint64_t len = 0;              // bytes, a multiple of GPU_PAGE
-    std::vector<uint64_t> bus;  // per GPU page
+    uint64_t len = 0;              // bytes, a multiple of the extents' page
+    std::vector<uint64_t> bus;  // per page: GPU_PAGE for VRAM, NVME_PAGE for pinned host memory
 };
 
 struct DriveExtent { uint64_t lba0, lbas; };  // the tenant's LBA range on the drive
 
+enum class Memory { vram, host };
+
 class Extents {
 public:
-    Extents(uint32_t lba_bytes, uint32_t max_bytes) : lba_bytes_(lba_bytes), max_bytes_(max_bytes)
+    Extents(uint32_t lba_bytes, uint32_t max_bytes, Memory m = Memory::vram)
+        : lba_bytes_(lba_bytes), max_bytes_(max_bytes), page_(m == Memory::vram ? GPU_PAGE : NVME_PAGE)
     {
         if (!lba_bytes || NVME_PAGE % lba_bytes || !max_bytes || max_bytes % NVME_PAGE)
             throw std::invalid_argument("extents: LBA size must divide 4 KiB, max transfer a multiple of it");
     }
+    bool vram() const { return page_ == GPU_PAGE; }
     uint32_t add(Extent e)
     {
-        if (e.len == 0 || e.len % GPU_PAGE || e.bus.size() != e.len / GPU_PAGE)
+        if (e.len == 0 || e.len % page_ || e.bus.size() != e.len / page_)
             throw std::invalid_argument("extents: length and bus addresses do not match");
         vram_.push_back(std::move(e));
         return uint32_t(vram_.size() - 1);
@@ -84,8 +89,9 @@ public:
     }
 
 private:
-    static uint64_t bus_of(const Extent& e, uint64_t off) { return e.bus[off / GPU_PAGE] + off % GPU_PAGE; }
+    uint64_t bus_of(const Extent& e, uint64_t off) const { return e.bus[off / page_] + off % page_; }
     uint32_t lba_bytes_, max_bytes_;
+    uint64_t page_;
     std::vector<Extent> vram_;
     std::vector<DriveExtent> drives_;
 };

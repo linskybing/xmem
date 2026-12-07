@@ -5,7 +5,7 @@
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
 // On a GPU without GPUDirect RDMA write ordering reap flushes the peer writes before it returns completions, so
 // the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed. One SQ doorbell
-// write per queue and kick().
+// write per queue and kick(). Over Memory::host extents (pin_host) the data land in host RAM instead: no P2P, no flush.
 #pragma once
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -56,7 +56,7 @@ public:
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
         xmem_pin p{vfd, 0, len, reinterpret_cast<uint64_t>(bus.data()), dma_, 0, va};
-        if (len % GPU_PAGE || ioctl(xm_, XMEM_PIN, &p))
+        if (!ex_.vram() || len % GPU_PAGE || ioctl(xm_, XMEM_PIN, &p))
             throw std::runtime_error("cpu issuer: pin VRAM: " + std::string(strerror(errno)));
         return bus;
     }
@@ -64,9 +64,18 @@ public:
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
         xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}};
-        if (len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
+        if (!ex_.vram() || len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
             throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
         claim.assign(a.uid, strnlen(a.uid, sizeof a.uid));
+        return bus;
+    }
+    // Bus addresses (per 4 KiB) of len bytes of host RAM at p, pinned under the issuer's file, for Memory::host extents.
+    std::vector<uint64_t> pin_host(void* p, uint64_t len) const
+    {
+        std::vector<uint64_t> bus(len / NVME_PAGE);
+        xmem_host h{reinterpret_cast<uint64_t>(p), len, reinterpret_cast<uint64_t>(bus.data()), dma_, 0};
+        if (ex_.vram() || len % NVME_PAGE || reinterpret_cast<uint64_t>(p) % NVME_PAGE || ioctl(xm_, XMEM_HOST, &h))
+            throw std::runtime_error("cpu issuer: pin host memory: " + std::string(strerror(errno)));
         return bus;
     }
 
@@ -159,7 +168,7 @@ private:
         check_cu(cuCtxGetDevice(&dev), "cpu issuer: current CUDA device");
         check_cu(cuDeviceGetAttribute(&order, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev),
                  "gpu direct rdma ordering");
-        flush_ = order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;
+        flush_ = ex_.vram() && order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;  // host extents: no peer write to the GPU
         if (flush_) {
             int flush_opts = 0;
             check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),

@@ -13,7 +13,6 @@
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
 //   then, with ARB_VERIFY: verify,ID,reads,bad   (bad: reads that failed or whose bytes in VRAM differ from the drive's)
 #include <cuda.h>
-#include <sys/ioctl.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -24,8 +23,7 @@
 #include "../bench/latency.h"
 #include "cli.h"
 #include "extent.h"
-#include "xmem/host.h"
-#include "xproc.h"
+#include "tenant.h"
 #include "xmem/main.h"
 
 using namespace xmem::arbiter;
@@ -85,36 +83,10 @@ static int run(int argc, char** argv)
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
-    const CUmemAllocationProp prop = xmem::p2p_vram(cd);
-    CUmemGenericAllocationHandle h; int vfd;
-    if (cuMemCreate(&h, ext, &prop, 0)) throw std::runtime_error("cuMemCreate");
-    if (cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("export");
-    CUdeviceptr va;
-    CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-    if (cuMemAddressReserve(&va, ext, 0, 0, 0) || cuMemMap(va, ext, 0, h, 0) || cuMemSetAccess(va, ext, &acc, 1)) throw std::runtime_error("map");
-    const std::string node = xmem::env_str("XMEM_DEV", "/dev/xmem");
-    const double p0 = cli::now_ns();
-    const int xfd = open(node.c_str(), O_RDWR);
-    std::vector<uint64_t> vb(ext / GPU_PAGE);  // the pin's addresses; the server reads its own copy from the kernel
-    xmem::xmem_pin p{vfd, 0, ext, (uint64_t) vb.data(), ns.pci, 0, (uint64_t) va};
-    if (xfd < 0 || ioctl(xfd, XMEM_PIN, &p)) throw std::runtime_error("pin through " + node + ": " + strerror(errno));
-    const double pin_ns = cli::now_ns() - p0;
-
-    const int s = socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un a = addr(sockp);
-    for (int i = 0; connect(s, (sockaddr*) &a, sizeof a); i++) { if (i > 600) throw std::runtime_error("connect"); usleep(100000); }
-    Hello hl{id, ext};
-    const int fds[2] = {vfd, xfd};
-    const double h0 = cli::now_ns();
-    send_fds(s, &hl, sizeof hl, fds, 2);
-    Reply rp{};
-    if (recv(s, &rp, sizeof rp, MSG_WAITALL) != sizeof rp || rp.ok <= 0 || !rp.lba) throw std::runtime_error("refused by the server");
-    const double hello_ns = cli::now_ns() - h0;
-    rp.shm[sizeof rp.shm - 1] = 0;
-    const uint32_t extent = rp.ok - 1;
-    XRings* r = map_rings(rp.shm, false);
-    char go;
-    if (recv(s, &go, 1, MSG_WAITALL) != 1) throw std::runtime_error("no start");
+    const Tenant tn = join(id, ext, sockp, ns.pci, xmem::env_str("XMEM_DEV", "/dev/xmem"));
+    XRings* r = tn.r;
+    const Reply& rp = tn.rp;
+    const int s = tn.sock;
 
     std::mt19937_64 rng(id + 1);
     std::vector<double> sent(XRING);
@@ -128,7 +100,7 @@ static int run(int argc, char** argv)
     while (cli::now_ns() < m1) {
         const uint64_t tag0 = tag;
         while (out < n) {
-            Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, extent, bytes, op};
+            Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, tn.extent, bytes, op};
             sent[tag % XRING] = cli::now_ns();
             if (!r->req.push(q)) break;
             tag++, out++;
@@ -144,11 +116,11 @@ static int run(int argc, char** argv)
             if (qd) lat.add(float((t - sent[c.tag % XRING]) / 1e3));
         }
     }
-    const unsigned bad = nv ? verify(*r, s, out, dfd, va, rp, extent, bytes, slots, nv, rng, tag) : 0;
+    const unsigned bad = nv ? verify(*r, s, out, dfd, tn.va, rp, tn.extent, bytes, slots, nv, rng, tag) : 0;
     const std::string dump = xmem::env_str("XMEM_LAT_DUMP");  // one file per tenant: several run at once
     const xmem::bench::pct pc = xmem::bench::summarize(lat, qd && !dump.empty() ? dump + "." + std::to_string(id) : "");
     const double rate = static_cast<double>(done) / secs;
-    printf("register,%u,%.3f,%.3f\n", id, pin_ns / 1e6, hello_ns / 1e6);
+    printf("register,%u,%.3f,%.3f\n", id, tn.pin_ns / 1e6, tn.hello_ns / 1e6);
     printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes,
            done, rate, rate * bytes / 1e9, pc.p50, pc.p99, pc.p999, gap / 1e6, rejected);
     if (nv) printf("verify,%u,%u,%u\n", id, nv, bad);

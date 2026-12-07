@@ -15,7 +15,7 @@ and the zero-SM channel's streams: [docs/zerosm-tuning.md](../docs/zerosm-tuning
 | `cli.h` | Shared program helpers: clock, CPU pinning (`ARB_CORE`, `ARB_CORES`). |
 | `sim.h` | A trace-driven simulated drive (channels, a FIFO behind them) for the tests. |
 | `ring.h` | Per-tenant request and completion rings in shared memory, and the server's need-wakeup flag; a request names an extent and an offset, never a bus address. |
-| `extent.h` | Registered VRAM and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
+| `extent.h` | Registered VRAM (or, `Memory::host`, pinned host RAM) and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
 | `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering (counted and timed). |
 | `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
 | `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`: one flush for the completions of all its drives) and the raw-partition seeder `seed_nvme_pattern`. |
@@ -23,6 +23,7 @@ and the zero-SM channel's streams: [docs/zerosm-tuning.md](../docs/zerosm-tuning
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
 | `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
 | `cuda_raii.h` | CUDA RAII guards and bounded stream-drain helpers. |
+| `tenant.h` | A tenant's side of the hand-over: its VRAM extent pinned through its node, the hello with both fds, the ring mapped (`arb_tenant`, `apps/vsearch`). |
 | `xproc.h` | Cross-process protocol between `arb_server` and `arb_tenant`, and the server's loop `serve_live()` (liveness, busy time, spin-then-sleep idle path: `doze()`, `wake()`). |
 | `bench_arbiter.cu` | One process: issuer, arbiter and tenants as threads. |
 | `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the issuer and arbiter; each tenant is a process. |

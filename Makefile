@@ -12,7 +12,7 @@ PROGS := tests/pins tests/claim_node tests/nvme_soft tests/cache_soft tests/cach
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the claim limits of xmem.ko, the split policies, the path registry, the conformance kit,
 # topology, the resource model and the benchmarks' latency summary; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/bench_serve
+HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/bench_serve apps/vsearch/vsearch_host
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -32,6 +32,7 @@ check-host: host
 	build/arbiter/test_zerosm_ring
 	build/arbiter/test_extent
 	build/arbiter/test_wfq
+	build/apps/vsearch/vsearch_host --selftest
 	XMEM_PATHS='emu:write=1;emu:pages=512,page=16384,slots=64,batch=32,lat_ns=50000,mbps=4000,write=1' build/tests/conformance
 
 # Only the default copy is fetched; a CCCL=DIR without the headers is an error, never touched.
@@ -88,6 +89,19 @@ build/arbiter/%: arbiter/%.cpp $(wildcard arbiter/*.h include/xmem/*.h bench/*.h
 
 arbiter: build/arbiter/test_zerosm_ring build/arbiter/bench_multireader
 
+build/apps/vsearch/%: apps/vsearch/%.cpp $(wildcard apps/vsearch/*.h include/xmem/*.h)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -Iinclude $< -o $@
+
+# The vector-search application (apps/vsearch), not in all: FAISS (C++, GPU) and liburing. FAISS_DIR / URING_DIR: their
+# install prefixes (include/, lib/) where they are not on the compiler's own paths.
+vsearch: build/apps/vsearch/vsearch build/apps/vsearch/vsearch_host
+
+build/apps/vsearch/vsearch: apps/vsearch/vsearch.cu $(wildcard apps/vsearch/* arbiter/*.h include/xmem/* bench/latency.h) | cccl
+	@mkdir -p $(@D)
+	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude -Iarbiter $(foreach d,$(FAISS_DIR) $(URING_DIR),-I$(d)/include) $< \
+	  $(foreach d,$(FAISS_DIR) $(URING_DIR),-L$(d)/lib -Xlinker -rpath=$(d)/lib) -lfaiss -luring -lcublas -lcuda -o $@
+
 build/arbiter/bench_multireader: arbiter/bench_multireader.cu $(wildcard arbiter/*.h include/xmem/*.h) | cccl
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude -Iarbiter $< -lcuda -lcublas -o $@
@@ -118,4 +132,4 @@ build/tests/conformance-rdma: tests/conformance.cpp $(wildcard include/xmem/*.h 
 	@mkdir -p $(@D)
 	$(NVCC) -O2 -std=c++17 $(CCCL_INC) -x cu -DXMEM_KIT_CUDA=1 -Xcompiler -pthread -Iinclude -include xmem/paths/rdma.h $< --library ibverbs -lcuda -o $@
 
-.PHONY: all host arbiter check check-host check-compile check-gpu check-model cccl print-cccl rdma clean
+.PHONY: all host arbiter vsearch check check-host check-compile check-gpu check-model cccl print-cccl rdma clean

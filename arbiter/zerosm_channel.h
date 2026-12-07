@@ -103,13 +103,19 @@ public:
     // Zero-kernel pipelined submission and completion wait across decoupled sub_stream_ and wait_stream_:
     //   sub_stream_: CE D2H batch -> WriteValue64(req.tail)
     //   wait_stream_: WaitValue64(cpl.tail >= next) -> [WriteValue64(cpl.head)] -> [WriteValue64(done_seq)]
-    uint64_t enqueue_io_wave(uint32_t slot)
+    // count: the slot's first count requests (0: all batch); a shorter wave may leave later ones crossing the ring's end.
+    uint64_t enqueue_io_wave(uint32_t slot, uint32_t count = 0)
     {
+        if (!count) count = batch_;
+        if (count > batch_) throw std::invalid_argument("zerosm: a wave larger than the batch");
         const uint64_t cur = submitted_;
-        const uint64_t next = cur + batch_;
-        const uint64_t ring_idx = cur & (N - 1);
-        check_cu(cuMemcpyDtoHAsync(&rings_->req.slot[ring_idx], slot_dev_ptr(slot), batch_ * sizeof(Req), sub_stream_.s),
+        const uint64_t next = cur + count;
+        const uint64_t ring_idx = cur & (N - 1), head = std::min<uint64_t>(count, N - ring_idx);
+        check_cu(cuMemcpyDtoHAsync(&rings_->req.slot[ring_idx], slot_dev_ptr(slot), head * sizeof(Req), sub_stream_.s),
                  "ce dtoh req");
+        if (head < count)
+            check_cu(cuMemcpyDtoHAsync(&rings_->req.slot[0], slot_dev_ptr(slot) + head * sizeof(Req), (count - head) * sizeof(Req),
+                                       sub_stream_.s), "ce dtoh req (wrapped)");
         check_cu(cuStreamWriteValue64(sub_stream_.s, d_req_tail_, next, CU_STREAM_WRITE_VALUE_DEFAULT),
                  "fe write req_tail");
 
@@ -174,6 +180,8 @@ public:
     }
 
     CUstream comp_stream() const { return comp_stream_.s; }
+    // Work that fills a slot on this stream lands before the slot's wave is copied, and after its previous copy.
+    CUstream sub_stream() const { return sub_stream_.s; }
     uint64_t submitted() const { return submitted_; }
 
 private:
