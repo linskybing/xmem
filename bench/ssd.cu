@@ -1,6 +1,7 @@
 // xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
 // XMEM_SOFT=1: no NVMe; a CPU thread plays the controller on the partitions of XMEM_PART (tests/softnvme.h), so pages
-// really reach the disks, through Linux, but timings are the CPU's.
+// really reach the disks, through Linux, but timings are the CPU's; XMEM_SOFT=DIR: on files of those names in DIR. It
+// checks the queue protocol (a doorbell watcher, completions out of order over passes) and fails the run on a break.
 //   ssd fill PAGES [L1 L2]       GPU writes a pattern into every page of the partition's first PAGES pages
 //   ssd check PAGES L1 L2        GPU reads every word back and counts mismatches
 //   ssd rand PAGES L1 L2 THREADS READS HOT
@@ -14,7 +15,8 @@
 //                                (XMEM_DEV: through a claim's node); WARM seconds (2) first, then SECONDS measured;
 //                                latency: GPU global timer from asking for a command id to the completion, per read that
 //                                completes in the window (closed loop; XMEM_LAT_SAMPLES, XMEM_LAT_DUMP: bench/latency.h);
-//                                prints CSV: page,depth,first,len,seconds,reads,iops,p50_us,p99_us,p999_us,errors
+//                                prints CSV: page,depth,first,len,seconds,reads,iops,p50_us,p99_us,p999_us,errors;
+//                                XMEM_IO_BLOCK: threads per block (128, a multiple of 32)
 #include <fcntl.h>
 
 #include <cerrno>
@@ -92,33 +94,66 @@ __global__ void io_reads(xmem::cache c, unsigned depth, uint64_t page0, uint64_t
     }
 }
 
+// The files XMEM_SOFT plays the partitions with: /dev/PART for XMEM_SOFT=1, else XMEM_SOFT/PART.
+static std::vector<int> soft_fds(const std::vector<std::string>& parts)
+{
+    const std::string soft = xmem::env_str("XMEM_SOFT"), dir = soft == "1" ? "/dev" : soft;
+    std::vector<int> fds;
+    for (const std::string& part : parts) {
+        const std::string dev = dir + "/" + part;
+        fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
+        if (fds.back() < 0)
+            throw std::runtime_error("xmem: " + dev + ": " + strerror(errno));
+    }
+    return fds;
+}
+
+// The soft controller of a run: checks on, completions spread over passes.
+static void strict(soft_device& sw)
+{
+    sw.controller().defer = true;
+    sw.controller().watch();
+}
+
 static int io(int argc, char** argv)
 {
     if (argc != 6 && argc != 7)
         throw std::runtime_error("usage: ssd io DEPTH SECONDS FIRST LEN [WARM]");
-    if (!xmem::env_str("XMEM_SOFT").empty())
-        throw std::runtime_error("ssd io: a real SSD only (unset XMEM_SOFT)");
     const xmem::drive_options o = xmem::drive_options::from_env();
     const std::vector<std::string> parts = xmem::checked_parts(o.parts);
     if (parts.size() != 1)
         throw std::runtime_error("ssd io: set XMEM_PART to one partition");
-    const xmem::namespace_info ns = xmem::probe("/sys", parts[0], o.nvme.empty() ? "" : o.nvme[0]);
+    const bool soft = !xmem::env_str("XMEM_SOFT").empty();
+    const std::vector<int> fds = soft ? soft_fds(parts) : std::vector<int>{};
+    const off_t end = soft ? lseek(fds[0], 0, SEEK_END) : 0;
+    if (end < 0)
+        throw std::runtime_error("ssd io: size of " + parts[0] + ": " + strerror(errno));
+    const uint64_t bytes = soft ? end : xmem::probe("/sys", parts[0], o.nvme.empty() ? "" : o.nvme[0]).bytes;
     const uint64_t page = uint64_t{1} << xmem::page_shift_of(o.page), first = xmem::u64_in(argv[4], "FIRST"),
                    len = xmem::u64_in(argv[5], "LEN", page);
     const double secs = xmem::f64_in(argv[3], "SECONDS", 1e-3), warm = argc == 7 ? xmem::f64_in(argv[6], "WARM", 0) : 2;
-    if (first % page || first + len < first || first + len > ns.bytes)
+    if (first % page || first + len < first || first + len > bytes)
         throw std::runtime_error("ssd io: FIRST a multiple of XMEM_PAGE, [FIRST, FIRST + LEN) inside " + parts[0]);
     const unsigned nq = xmem::checked_queues(o.queues, 1), depth = xmem::u64_in(argv[2], "DEPTH", 1, nq * xmem::IDS);
-    const unsigned threads = nq * xmem::warp_queue_threads(depth, nq);
-    xmem::device hw(threads, 0, 0, nullptr, o);  // L1 = one slot per thread; no page table (the cache is not used)
-    const xmem::cache& c = hw.get();
+    const unsigned threads = nq * xmem::warp_queue_threads(depth, nq), block = xmem::env_u64("XMEM_IO_BLOCK", 128, 32, 1024);
+    if (block % 32)
+        throw std::runtime_error("ssd io: XMEM_IO_BLOCK a multiple of 32");
+    // L1 = one slot per thread; no page table (the cache is not used)
+    std::unique_ptr<xmem::device> hw;
+    std::unique_ptr<soft_device> sw;
+    if (soft) {
+        sw = std::make_unique<soft_device>(fds, 512, threads, 0, 0, xmem::page_shift_of(o.page), 0, nq);
+        strict(*sw);
+    } else
+        hw = std::make_unique<xmem::device>(threads, 0, 0, nullptr, o);
+    const xmem::cache& c = sw ? sw->get() : hw->get();
     const size_t room = xmem::bench::sample_room();
     float* lat;
     unsigned long long* n;  // origin, done, failed
     if (cudaMalloc(&lat, room * sizeof(float)) || cudaMallocManaged(&n, 3 * sizeof(*n)))
         throw std::runtime_error("ssd io: GPU memory for the samples");
     n[0] = n[1] = n[2] = 0;
-    io_reads<<<(threads + 127) / 128, std::min(threads, 128u)>>>(
+    io_reads<<<(threads + block - 1) / block, std::min(threads, block)>>>(
         c, depth, first / page, len / page, uint64_t(warm * 1e9), uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2);
     if (cudaError_t e = cudaDeviceSynchronize())
         throw std::runtime_error(std::string("kernel: ") + cudaGetErrorString(e));
@@ -129,7 +164,7 @@ static int io(int argc, char** argv)
     const xmem::bench::pct p = xmem::bench::summarize(s, xmem::env_str("XMEM_LAT_DUMP"));
     printf("%llu,%u,%llu,%llu,%.3f,%llu,%.0f,%.1f,%.1f,%.1f,%llu\n", (unsigned long long) page, depth, (unsigned long long) first,
            (unsigned long long) len, secs, n[1], n[1] / secs, p.p50, p.p99, p.p999, n[2]);
-    return n[2] ? 1 : 0;
+    return n[2] || (sw && sw->controller().violations()) ? 1 : 0;
 }
 
 static int run(int argc, char** argv)
@@ -151,17 +186,14 @@ static int run(int argc, char** argv)
     std::unique_ptr<xmem::device> hw;
     std::unique_ptr<soft_device> sw;
     if (soft) {
-        std::vector<int> fds;
-        for (const std::string& part : xmem::checked_parts(xmem::options::from_env().drives.parts)) {
-            const std::string dev = "/dev/" + part;
-            fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
-            if (fds.back() < 0)
-                throw std::runtime_error("xmem: " + dev + ": " + strerror(errno));
-        }
+        const xmem::drive_options o = xmem::options::from_env().drives;
+        const std::vector<int> fds = soft_fds(xmem::checked_parts(o.parts));
         for (int fd : fds)
             if (lseek(fd, 0, SEEK_END) < (off_t) ((pages + fds.size() - 1) / fds.size() << xmem::page_shift()))
                 throw std::runtime_error("xmem: a partition of XMEM_PART is smaller than its share of the array");
-        sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, xmem::page_shift(), 0);  // pages from block 0, as the SSD path
+        // pages from block 0, as the SSD path
+        sw = std::make_unique<soft_device>(fds, 512, n1, n2, pages, xmem::page_shift(), 0, xmem::checked_queues(o.queues, fds.size()));
+        strict(*sw);
     } else
         hw = std::make_unique<xmem::device>(n1, n2, pages, nullptr, xmem::drive_options::from_env());
     const xmem::cache& c = sw ? sw->get() : hw->get();
@@ -195,7 +227,7 @@ static int run(int argc, char** argv)
     else
         printf("%s %llu pages: %.0f ms (%.2f GB/s), SSD reads %llu, SSD writes %llu, wrong words %llu, NVMe error 0x%x\n",
                mode, (unsigned long long) pages, ms, static_cast<double>(pages * xmem::page_bytes(c)) / (ms * 1e6), n[2], n[3], *out, err);
-    return err || (strcmp(mode, "rand") != 0 && *out) ? 1 : 0;  // rand: out is a checksum
+    return err || (strcmp(mode, "rand") != 0 && *out) || (sw && sw->controller().violations()) ? 1 : 0;  // rand: out is a checksum
 }
 
 int main(int argc, char** argv) { return xmem::guarded("ssd", run, argc, argv); }

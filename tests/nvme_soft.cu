@@ -2,7 +2,8 @@
 // positions and phases wrap many times) read random 1- and 2-block extents of a patterned file
 // into VRAM (PRP1, PRP1+PRP2), and write then read back private blocks. Then the two halves of a command apart: one
 // kernel submits reads and ends, the stream waits for their completions on no SM (xmem::nvme_wait), another takes them.
-// Last, a usual read behind reads nobody takes (see behind).
+// Then a usual read behind reads nobody takes (see behind). Last, the controller's strict checks catch each kind of break
+// written straight to a queue (strict_catches).
 // Usage: nvme_soft [THREADS=4096 REQS=64 QUEUES=4]   (file in $TMPDIR, default /tmp)
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -131,6 +132,21 @@ __global__ void behind(xmem::nvme_queue* q, unsigned* result, unsigned* flags, c
         atomicAdd(err, 1ull);
 }
 
+// Word v at p, alone: a doorbell write for strict_catches.
+__global__ void store(volatile uint32_t* p, uint32_t v)
+{
+    *p = v;
+    __threadfence_system();
+}
+
+// Queue q's ring positions 0 and 1 both with id 5 (they should hold ids 0 and 1), the second with an unknown opcode.
+__global__ void bad_entries(xmem::nvme_queue* q)
+{
+    for (unsigned k = 0; k < 8; k++)
+        q->sq[k] = k % 4 ? make_uint4(0, 0, 0, 0) : make_uint4((k ? 0x7fu : xmem::NVME_READ) | 5u << 16, 1, 0, 0);
+    __threadfence_system();
+}
+
 constexpr int WATCH_MS = 50, HANDSHAKE_MS = 10000;  // how long "did not start" is watched; a handshake's deadline
 
 // Waits up to ms for flags[f] to reach want (the kernel's side of a handshake); false at the deadline.
@@ -142,6 +158,39 @@ static bool until(const volatile unsigned* flags, int f, unsigned want, int ms)
         std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     return true;
+}
+
+// A fresh queue gets every break but a full CQ, each written alone and held longer than the controller's polling;
+// true if the controller counted each kind.
+static bool strict_catches(int fd, uint64_t* buf, size_t bytes)
+{
+    constexpr auto HOLD = std::chrono::milliseconds(20);
+    std::unique_ptr<soft_nvme> ctrl;
+    xmem::nvme_queue* dq = soft_queues(1, {fd}, BLK, {{BUS, bytes, nullptr, (CUdeviceptr) buf}}, ctrl);
+    xmem::nvme_queue q;
+    CK(dq && cudaMemcpy(&q, dq, sizeof q, cudaMemcpyDeviceToHost) == cudaSuccess);
+    ctrl->watch();
+    const auto put = [&](volatile uint32_t* p, uint32_t v) {
+        store<<<1, 1>>>(p, v);
+        CK(cudaDeviceSynchronize() == cudaSuccess);
+        std::this_thread::sleep_for(HOLD);
+    };
+    ctrl->stalled = true;  // fetches nothing: the watcher sees the tail go back
+    bad_entries<<<1, 1>>>(dq);
+    put(q.sq_db, 5);
+    put(q.sq_db, 2);
+    ctrl->stalled = false;  // positions 0 and 1: ids out of order, the second's busy and its opcode unknown
+    std::this_thread::sleep_for(HOLD);
+    put(q.sq_db, 3);   // position 2 never written
+    put(q.sq_db, 70);  // out of range
+    put(q.cq_db, 9);   // past the 6 completions posted
+    put(q.cq_db, 70);  // out of range
+    bool all = true;
+    for (unsigned k = 0; k < soft_nvme::KINDS; k++)
+        all &= k == soft_nvme::CQ_FULL || ctrl->broken[k] > 0;
+    ctrl.reset();  // prints what it saw
+    printf("%s\n", all ? "STRICT CONTROLLER OK" : "STRICT CONTROLLER FAILED");
+    return all;
 }
 
 static int run(int argc, char** argv)
@@ -242,10 +291,11 @@ static int run(int argc, char** argv)
     printf("usual reads behind %u reads nobody takes: %llu wrong\n", xmem::IDS, h_behind);
     printf("%s\n", h_err || h_split || h_behind ? "NVME QUEUES FAILED" : "NVME QUEUES OK");
     ctrl.reset();  // the controller stopped before the memory it serves goes
+    const bool strict = strict_catches(fd, buf, bytes);
     cudaFree(buf), cudaFree(err), cudaFree(pos), cudaFree(result), cudaFreeHost(flags);
     cudaEventDestroy(t0), cudaEventDestroy(t1), cudaEventDestroy(submitted), cudaStreamDestroy(s);
     close(fd);
-    return h_err || h_split || h_behind;
+    return h_err || h_split || h_behind || !strict;
 }
 
 int main(int argc, char** argv) { return xmem::guarded("nvme_soft", run, argc, argv); }
