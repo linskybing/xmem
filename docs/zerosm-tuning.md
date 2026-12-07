@@ -25,3 +25,11 @@ structure; `ARB_FLUSH=0` (`arb_server` only) skips the flush to time it by its a
   the verified count once per block.
 - `--pattern rand`: each reader steps through its blocks with a stride coprime with their count from its own offset,
   so every block is read once per pass, in scattered order.
+
+## Arbiter threads
+
+`bench_multireader` runs `ARB_WORKERS` arbiter threads (default one per drive). Thread w serves readers w, w + W, ...
+with its own `Wfq` and its own `MultiDriveCpuP2P` on queues `w x ARB_QUEUES` past the first isolated id of every drive,
+as SPDK gives each thread its own queue pair: no lock and no shared queue between threads; each reader's ring and commit
+ring belong to one thread. Fairness holds among one thread's readers. A thread's in-flight cap is its queues
+(`ARB_QUEUES x ARB_QDEPTH`) over all drives, so `ARB_WORKERS x ARB_QUEUES` sets the depth per drive.

@@ -113,46 +113,59 @@ inline void seed_nvme_pattern(const std::string& part, uint64_t seed_bytes, size
         throw std::runtime_error("seed_nvme_pattern: fsync: " + std::string(std::strerror(errno)));
 }
 
-// Striped multi-drive CpuP2P issuer over 1..DRIVES NVMe partitions bound to reserved GPU/arbiter queue ids.
-class MultiDriveCpuP2P : public Issuer {
+// The partitions, held O_EXCL (refused while mounted or in use) for as long as the issuers on them run: made once, before
+// every MultiDriveCpuP2P on them, so several queue sets of one process can share the drives.
+class HeldParts {
 public:
-    MultiDriveCpuP2P(const std::vector<std::string>& parts, const std::string& nvme_given, unsigned nq, unsigned qd)
-        : min_drive_qd_(nq * qd)
+    explicit HeldParts(const std::vector<std::string>& parts) : parts_(parts)
     {
         if (parts.empty() || parts.size() > xmem::DRIVES)
             throw std::invalid_argument("nvme_p2p: 1..DRIVES partitions required");
+        for (const std::string& p : parts) {
+            fds_.emplace_back(open(("/dev/" + p).c_str(), O_RDONLY | O_EXCL));
+            if (fds_.back().get() < 0)
+                throw std::runtime_error("nvme_p2p: open /dev/" + p + " (O_EXCL): " + std::strerror(errno));
+        }
+    }
+    const std::vector<std::string>& parts() const { return parts_; }
 
+private:
+    std::vector<std::string> parts_;
+    std::vector<FdGuard> fds_;
+};
+
+// Striped multi-drive CpuP2P issuer over 1..DRIVES NVMe partitions bound to reserved GPU/arbiter queue ids: queues
+// first_queue .. first_queue + nq - 1 past the first isolated id of each drive, so several issuers (one per arbiter thread,
+// as SPDK's one queue pair per thread) drive the same drives on disjoint queues. Drives may differ in LBA size: commands
+// count in the largest one.
+class MultiDriveCpuP2P : public Issuer {
+public:
+    MultiDriveCpuP2P(const HeldParts& held, const std::string& nvme_given, unsigned nq, unsigned qd, unsigned first_queue = 0)
+        : min_drive_qd_(nq * qd)
+    {
+        const std::vector<std::string>& parts = held.parts();
         drives_.resize(parts.size());
         min_part_bytes_ = UINT64_MAX;
         for (size_t d = 0; d < parts.size(); ++d) {
             Drive& dr = drives_[d];
             dr.ns = xmem::probe("/sys", parts[d], nvme_given);
-            dr.blk = FdGuard(open(("/dev/" + parts[d]).c_str(), O_RDONLY | O_EXCL));
-            if (dr.blk.get() < 0)
-                throw std::runtime_error("nvme_p2p: open /dev/" + parts[d] + " (O_EXCL): " + std::strerror(errno));
             if (dr.ns.linux_queues < 0)
                 throw std::runtime_error("nvme_p2p: cannot count Linux queues of " + parts[d]);
             if (!dr.ns.lba_bytes || xmem::arbiter::NVME_PAGE % dr.ns.lba_bytes != 0)
                 throw std::runtime_error("nvme_p2p: LBA size must divide 4096B (" + parts[d] + ")");
-            if (d > 0 && dr.ns.lba_bytes != drives_[0].ns.lba_bytes)
-                throw std::runtime_error("nvme_p2p: all partitions in --parts must share the same LBA size");
-            const unsigned qid0 = xmem_first_qid(static_cast<uint32_t>(dr.ns.linux_queues));
+            const unsigned qid0 = xmem_first_qid(static_cast<uint32_t>(dr.ns.linux_queues)) + first_queue;
             if (qid0 + nq - 1U > 0xffffU)
                 throw std::runtime_error("nvme_p2p: queue ids exceed 65535 on " + parts[d]);
             min_part_bytes_ = std::min(min_part_bytes_, dr.ns.bytes);
             max_xfer_ = std::min(max_xfer_, static_cast<uint32_t>(std::min<uint64_t>(dr.ns.max_transfer, 131072ULL)));
+            lba_bytes_ = std::max(lba_bytes_, dr.ns.lba_bytes);
             dr.ex = std::make_unique<Extents>(dr.ns.lba_bytes, max_xfer_);
             dr.issuer = std::make_unique<CpuP2P>(dr.ns.bdf, dr.ns.pci, static_cast<uint16_t>(qid0), nq, qd,
                                                  dr.ns.nsid, dr.ns.lba_bytes, *dr.ex);
             total_qd_ += nq * qd;
         }
-        stripe_lbas_ = STRIPE_4K * (NVME_PAGE / drives_[0].ns.lba_bytes);
-    }
-
-    ~MultiDriveCpuP2P() override
-    {
-        // Destroy CpuP2P instances (closing /dev/xmem and deleting NVMe queues) before releasing block fds.
-        for (Drive& dr : drives_) dr.issuer.reset();
+        stripe_lbas_ = STRIPE_4K * (NVME_PAGE / lba_bytes_);
+        for (Drive& dr : drives_) dr.scale = lba_bytes_ / dr.ns.lba_bytes;
     }
 
     MultiDriveCpuP2P(const MultiDriveCpuP2P&) = delete;
@@ -163,7 +176,7 @@ public:
         for (Drive& dr : drives_) {
             const FdGuard vfd = ext.export_fd();
             dr.ex->add(Extent{tenant, ext.len, dr.issuer->pin(vfd.get(), static_cast<uint64_t>(ext.ptr), ext.len)});
-            dr.ex->drive(tenant, DriveExtent{dr.ns.lba0, max_lbas_per_drive});
+            dr.ex->drive(tenant, DriveExtent{dr.ns.lba0, max_lbas_per_drive * dr.scale});
         }
     }
 
@@ -178,8 +191,9 @@ public:
         if ((c.lba % stripe_lbas_) + (c.bytes / lba_bytes()) > stripe_lbas_)
             throw std::invalid_argument("nvme_p2p: request crosses stripe boundary");
         const StripeAddr sa = stripe_global_to_local(c.lba, stripe_lbas_, nd);
+        const Drive& dr = drives_[sa.drive];
         Cmd dc = c;
-        dc.lba = drives_[sa.drive].ns.lba0 + sa.lba;
+        dc.lba = dr.ns.lba0 + sa.lba * dr.scale;
         return drives_[sa.drive].issuer->submit(dc, now_ns);
     }
 
@@ -205,18 +219,19 @@ public:
         return errs;
     }
 
-    uint64_t min_part_lbas() const { return min_part_bytes_ / drives_.at(0).ns.lba_bytes; }
-    uint32_t lba_bytes() const { return drives_.at(0).ns.lba_bytes; }
+    uint64_t min_part_lbas() const { return min_part_bytes_ / lba_bytes_; }
+    uint32_t lba_bytes() const { return lba_bytes_; }
     uint32_t max_transfer() const { return max_xfer_; }
     unsigned total_qd() const { return total_qd_; }
     unsigned min_drive_qd() const { return min_drive_qd_; }
     size_t num_drives() const { return drives_.size(); }
     const xmem::namespace_info& drive_ns(size_t i) const { return drives_.at(i).ns; }
+    unsigned long long drive_taken(size_t i) const { return drives_.at(i).issuer->taken(); }
 
 private:
     struct Drive {
         xmem::namespace_info ns{};
-        FdGuard blk;
+        uint64_t scale = 1;  // drive LBAs per command LBA (the largest LBA size of the drives)
         std::unique_ptr<Extents> ex;
         std::unique_ptr<CpuP2P> issuer;
     };
@@ -224,6 +239,7 @@ private:
     uint64_t stripe_lbas_ = 64;
     uint64_t min_part_bytes_ = 0;
     uint32_t max_xfer_ = 131072;
+    uint32_t lba_bytes_ = 0;
     unsigned total_qd_ = 0;
     unsigned min_drive_qd_ = 0;
     size_t reap_next_ = 0;
