@@ -50,7 +50,9 @@ struct TimedMockIssuer : Issuer {
     unsigned errors() const override { return 0; }
 };
 
-static void check_multireader_concurrency()
+// W arbiter threads, as bench_multireader runs them: each serves readers r = w, w + W, ... with its own fair queue and
+// issuer; the Extents, the tenant stats and (ordered) the commit rings are shared, each entry touched by one thread only.
+static void check_multireader_concurrency(unsigned W, bool ordered)
 {
     using R1024 = Ring<Req, 1024>;
     static_assert(offsetof(R1024, tail) - offsetof(R1024, head) >= 64,
@@ -79,9 +81,14 @@ static void check_multireader_concurrency()
     cfg.depth = 128;
     cfg.classes = {{0x02, 131072, 100.0, 0.01}};
     std::vector<double> w(K, 1.0);
-    Wfq q(cfg, w);
-    TimedMockIssuer is;
+    std::vector<std::unique_ptr<Wfq>> qs;
+    std::vector<std::unique_ptr<TimedMockIssuer>> iss;
+    for (unsigned a = 0; a < W; ++a) {
+        qs.push_back(std::make_unique<Wfq>(cfg, w));
+        iss.push_back(std::make_unique<TimedMockIssuer>());
+    }
     std::vector<TenantStats> st(K);
+    std::vector<CommitRing<RING_N>> cr(ordered ? K : 0);
 
     std::atomic<bool> stop{false};
     std::vector<std::atomic<unsigned>> done(K);
@@ -92,13 +99,18 @@ static void check_multireader_concurrency()
         bad_cpl[i].store(0, std::memory_order_relaxed);
     }
 
-    std::thread arb([&]() {
-        double t = 0.0;
-        while (!stop.load(std::memory_order_acquire)) {
-            t += 100.0;
-            serve(rp, ex, q, is, t, st);
-        }
-    });
+    std::vector<std::thread> arbs;
+    for (unsigned a = 0; a < W; ++a)
+        arbs.emplace_back([&, a]() {
+            std::vector<TenantRings<RING_N>*> mine(K, nullptr);
+            for (unsigned i = a; i < K; i += W) mine[i] = rp[i];
+            double t = 0.0;
+            while (!stop.load(std::memory_order_acquire)) {
+                t += 100.0;
+                if (ordered) serve_ordered(mine, ex, *qs[a], *iss[a], t, st, cr);
+                else serve(mine, ex, *qs[a], *iss[a], t, st);
+            }
+        });
 
     std::vector<std::thread> readers;
     for (unsigned i = 0; i < K; ++i) {
@@ -112,7 +124,7 @@ static void check_multireader_concurrency()
                     ++sent;
                 }
                 for (Cpl c; rp[i]->cpl.pop(c);) {
-                    if (c.status != 0 || c.tag >= PER_READER || seen[i][c.tag] != 0)
+                    if (c.status != 0 || c.tag >= PER_READER || seen[i][c.tag] != 0 || (ordered && c.tag != got))
                         ++errs;
                     else
                         seen[i][c.tag] = 1;
@@ -125,7 +137,7 @@ static void check_multireader_concurrency()
     }
     for (auto& th : readers) th.join();
     stop.store(true, std::memory_order_release);
-    arb.join();
+    for (auto& th : arbs) th.join();
 
     for (unsigned i = 0; i < K; ++i) {
         CK(bad_cpl[i].load(std::memory_order_acquire) == 0);
@@ -694,7 +706,8 @@ static void check_death_while_asleep()
 
 static int run_test(int, char**)
 {
-    check_multireader_concurrency();
+    check_multireader_concurrency(1, false);
+    check_multireader_concurrency(3, true);
     check_wfq_fairness();
     check_striping_bijection();
     check_ordered_commit();
@@ -703,7 +716,7 @@ static int run_test(int, char**)
     check_no_lost_wakeup();
     check_sleep_beside_full_ring();
     check_death_while_asleep();
-    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit"
+    printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests, 1 and 3 arbiter threads + 3:1 WFQ fairness + striping bijection + ordered commit"
            " + one kick per batch, completions after their flush, flush hold"
            " + idle path: no lost wakeup, sleep beside a full ring, death while asleep)\n");
     return 0;

@@ -18,7 +18,7 @@ and the zero-SM channel's streams: [docs/zerosm-tuning.md](../docs/zerosm-tuning
 | `extent.h` | Registered VRAM (or, `Memory::host`, pinned host RAM) and drive extents; checks every request (owner, range, alignment, LBA range, size) and builds PRP pieces. |
 | `cpu_issuer.h` | CPU-issued P2P issuer on xmem's reserved queues; pins extents under its own `/dev/xmem` file; one doorbell write per queue per batch; flushes peer writes before it returns completions on GPUs without write ordering (counted and timed). |
 | `queue_pair.h` | One NVMe queue pair driven from the CPU (SQ entries, tail doorbell per batch, CQ phase and head doorbell), no CUDA. |
-| `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`: one flush for the completions of all its drives) and the raw-partition seeder `seed_nvme_pattern`. |
+| `nvme_p2p_issuer.h` | Multi-drive CPU-issued P2P issuer (`MultiDriveCpuP2P`: one flush for the completions of all its drives; a queue set per instance, drives of mixed LBA size), the drives' exclusive hold (`HeldParts`) and the raw-partition seeder `seed_nvme_pattern`. |
 | `emu_issuer.h` | Emulated P2P SSD issuer with a set channel count. |
 | `posix_io_baseline.h` | Linux CPU I/O baseline: `O_DIRECT pread`, host bounce buffer, `cudaMemcpyHtoDAsync`. |
 | `zerosm_channel.h` | Multi-reader CUDA stream channel: decoupled submit and wait streams (`WriteValue64` / `WaitValue64`), zero SM kernels. |
@@ -64,10 +64,11 @@ root, on a drive bound to `xmem_nvme`; their arguments are in the header comment
 | Variable | Meaning (default) |
 |---|---|
 | `ARB_PART` | Partition or namespace of the drive, not mounted; a comma-separated list for `bench_multireader`. |
-| `ARB_QUEUES` | Reserved queues the issuer uses (6), from the first id clear of Linux's doorbells (`xmem/doorbell.h`). |
+| `ARB_QUEUES` | Reserved queues the issuer uses (6), from the first id clear of Linux's doorbells (`xmem/doorbell.h`); in `bench_multireader`, per arbiter thread, thread w on ids `w x ARB_QUEUES` further. |
 | `ARB_QDEPTH` | Queue depth (63, at most `IDS`). |
 | `ARB_CORE` | CPU of the serving thread in `arb_server`, of the process in `arb_tenant` (unset: not pinned). |
-| `ARB_CORES` | Comma-separated CPUs for the arbiter, then the tenants (default: the last CPUs the process may use). |
+| `ARB_CORES` | Comma-separated CPUs for the arbiter threads, then the tenants (default: the last CPUs the process may use). |
+| `ARB_WORKERS` | `bench_multireader`: arbiter threads, each with its own fair queue and queues on every drive, serving readers w, w + W, ... (default: one per drive, at most one per reader; 1 with `--issuer emu`). |
 | `ARB_EXTENT_MB` | `arb_tenant`: VRAM extent size in MiB (64). |
 | `ARB_SOCK` | `arb_server`, `arb_tenant`: unix socket path (required). |
 | `ARB_WARM` | `arb_server`, `arb_tenant`: seconds before measuring (2). |
