@@ -9,8 +9,10 @@
 // Slack rule: CpuP2P while the node has an idle core per ~3 M commands/s; Resident when cores are the bottleneck.
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 #include "extent.h"
 #include "wfq.h"
@@ -18,6 +20,7 @@
 namespace xmem::arbiter {
 
 struct Done { Cmd c; double observed_ns = 0; uint16_t status = 0; };  // a completion: the command, dispatch -> completion, NVMe status
+static_assert(std::is_trivially_copyable_v<Done> && std::is_trivially_destructible_v<Done>, "step() keeps Done in raw storage");
 
 struct Issuer {
     virtual ~Issuer() = default;
@@ -56,7 +59,9 @@ inline Kind choose(double idle_cores, double rate)
 // `notify` hands each completion back to its tenant (the tenant ring's completion side).
 template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& notify)
 {
-    Done d[64];
+    // Storage only: reap writes every entry it returns. `Done d[64]` zeroed 4.6 KiB on every poll, idle ones included.
+    alignas(Done) std::byte raw[64 * sizeof(Done)];
+    Done* const d = reinterpret_cast<Done*>(raw);
     for (unsigned n; (n = is.reap(d, 64, now_ns)) > 0;)
         for (unsigned i = 0; i < n; i++) {
             q.done(d[i].c.tenant, d[i].c, d[i].observed_ns);
