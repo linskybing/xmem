@@ -23,6 +23,9 @@ build/tests/array            # xmem::array / pin through xmem::store: typed arra
                              # chunks, ordering, unwinding, two policies
 build/tests/store 65536      # xmem::store end to end, on the SSD the environment names (none, XMEM_EMU or XMEM_PART)
 build/tests/stream           # xmem::stream<T>: home reservation, views, copy_reader, path_reader over emu_path, and ssd_reader with XMEM_PART + XMEM_STREAM_QUEUES
+build/tests/io_verify        # the data check of `ssd io` on the CPU-played controller, 512 B and 4096 B blocks: a clean
+                             # run, a byte changed on the drive, reads completed without their data
+build/tests/verify           # the page digest and its three references (bench/verify.h), no GPU
 build/tests/split            # xmem::split policies on synthetic steps (no GPU work)
 build/tests/ring_pump        # the ring's pump with host threads as lanes over the path emulator (`make check-tsan`)
 build/tests/ring             # the ring when the plugin stops answering: TIMEOUT, then NOT_SENT, no hang
@@ -66,6 +69,8 @@ Benchmarks:
 ```sh
 sudo -E build/bench/ssd fill ...    # also check and rand: fill, check and random reads on XMEM_PART
 sudo -E build/bench/ssd io DEPTH SECONDS FIRST LEN [WARM]   # per-read latency on the GPU's queues, cache off, reads only, in [FIRST, FIRST + LEN)
+                                                            # XMEM_IO_VERIFY=1|fill|FILE: every read's bytes checked on the GPU (bench/ssd.cu)
+build/bench/ssd digest FIRST LEN > FILE                     # the page digests of a range read through Linux, for XMEM_IO_VERIFY=FILE
 build/bench/vm ...                  # tiers and queues against a GPU-played SSD with a set latency, IOPS and bandwidth
 build/bench/bfs ...                 # BFS against the same GPU-played SSD
 build/bench/store ELEMENTS REPS     # store open / load / fetch / zero reads / first writes / destroy, against pinned copies

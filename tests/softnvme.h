@@ -4,7 +4,7 @@
 // (several files play several drives: the queues are divided evenly among them, in order; drive d answers only to
 // namespace d + 1 and addresses every region at its bus + d * STEP, so a command built with another drive's values fails),
 // writes data and completions with cuMemcpy and completes each batch in shuffled order. Timings are the CPU's, not an SSD's.
-// Tests can make it fail reads or writes (DATA_ERROR), stop answering, run writes late (fetched, held past the GPU's
+// Tests can make it fail reads or writes (DATA_ERROR), complete reads without their data, stop answering, run writes late (fetched, held past the GPU's
 // timeout, then run with the source as it is then: a controller slow but alive) or send a completion with a bad CID.
 // It is strict about the queue protocol and counts every break it sees (kind below), the first few verbatim: raw doorbell
 // values out of range, an SQ tail that moves back, an entry fetched before it was (fully) written (each fetched entry is
@@ -75,6 +75,7 @@ public:
     }
 
     std::atomic<bool> fail_reads{false}, fail_writes{false}, stalled{false};  // faults for tests
+    std::atomic<bool> drop_reads{false};  // READs complete without their data: the buffers keep what they held
     std::atomic<unsigned> late{0};       // writes still to hold for late_ns before running them
     std::atomic<uint64_t> late_ns{0};
     std::atomic<int> wrong_cid{-1};      // the next completion names this CID instead of its own
@@ -274,7 +275,7 @@ private:
         const auto at = static_cast<off_t>(lba * blk_);
         if ((op == xmem::NVME_READ ? pread(fd, buf_.data(), len, at) : pwrite(fd, buf_.data(), len, at)) != (ssize_t) len)
             return DATA_ERROR;
-        if (op == xmem::NVME_READ && !move(prp_, len, first, true))
+        if (op == xmem::NVME_READ && !drop_reads && !move(prp_, len, first, true))
             return DATA_ERROR;
         (op == xmem::NVME_READ ? read_bytes : write_bytes) += len;
         return OK;

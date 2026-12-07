@@ -19,6 +19,15 @@
 //                                XMEM_IO_BLOCK: threads per block (128, a multiple of 32); XMEM_IO_BELL: who rings
 //                                the doorbells: gpu (each lane, per command), batch (the GPU, once per warp batch, as the
 //                                cache path) or host (a CPU thread, same values per queue; its writes go to stderr)
+//                                XMEM_IO_VERIFY (0): every completed read's bytes, checked on the GPU where they landed,
+//                                against a reference taken before the run (the range must not change meanwhile): 1 reads
+//                                the range through Linux first, fill expects what `ssd fill` wrote (same XMEM_PAGE), else
+//                                a file from `ssd digest`. Each lane fills its slot with a pattern before a read, so a
+//                                completion without data shows. Adds a line: verify,reads,mismatches,unwritten,
+//                                check_us_per_read,lane_time_share (the share of the lanes' time spent filling and
+//                                digesting their slots: in this closed loop, the reads it costs); the first mismatches
+//                                go to stderr; a mismatch, or no read checked, fails the run. 8 B of VRAM per page
+//   ssd digest FIRST LEN         the digests of [FIRST, FIRST + LEN) read through Linux, to stdout (no GPU, no queue)
 #include <fcntl.h>
 
 #include <atomic>
@@ -32,13 +41,14 @@
 #include <utility>
 
 #include "xmem/options.h"
+#include "io_reads.cuh"
 #include "latency.h"
 #include "../arbiter/queue_pair.h"
 #include "../tests/softnvme.h"
 #include "xmem/host.h"
 #include "xmem/main.h"
 
-__host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }
+using xmem::bench::fill_word;
 __device__ inline unsigned words(const xmem::cache& c) { return xmem::page_bytes(c) / 8; }
 
 __global__ void fill(xmem::cache c, uint64_t pages)
@@ -46,7 +56,7 @@ __global__ void fill(xmem::cache c, uint64_t pages)
     const uint64_t warps = gridDim.x * blockDim.x / 32;
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
         for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
-            xmem::write<uint64_t>(c, p * words(c) + w, word(p, w));
+            xmem::write<uint64_t>(c, p * words(c) + w, fill_word(p, w));
 }
 
 __global__ void check(xmem::cache c, uint64_t pages, unsigned long long* wrong)
@@ -54,7 +64,7 @@ __global__ void check(xmem::cache c, uint64_t pages, unsigned long long* wrong)
     const uint64_t warps = gridDim.x * blockDim.x / 32;
     for (uint64_t p = (blockIdx.x * blockDim.x + threadIdx.x) / 32; p < pages; p += warps)
         for (unsigned w = xmem::lane_id(); w < words(c); w += 32)
-            if (xmem::read<uint64_t>(c, p * words(c) + w) != word(p, w))
+            if (xmem::read<uint64_t>(c, p * words(c) + w) != fill_word(p, w))
                 atomicAdd(wrong, 1ull);
 }
 
@@ -67,45 +77,6 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
         s += xmem::read<uint64_t>(c, p * words(c) + (x >> 40) % words(c));
     }
     atomicAdd(sum, (unsigned long long) s);  // keeps the reads
-}
-
-// One clock origin for all threads (the first to start sets it); completions at [origin + warm, + run) are counted.
-// The threads share the queues in whole warps (xmem::warp_queue). LOCKSTEP: a warp sends its commands together and
-// waits for all of them before the next round, so one lane usually publishes the whole batch.
-template <bool LOCKSTEP>
-__global__ void io_reads(xmem::cache c, unsigned depth, uint64_t page0, uint64_t span, uint64_t warm_ns, uint64_t run_ns,
-                         unsigned long long* origin, float* lat, unsigned long long room, unsigned long long* done,
-                         unsigned long long* failed)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned rank = 0;
-    xmem::nvme_queue* q = xmem::warp_queue(c.dev, depth, i, rank);
-    const unsigned warp = LOCKSTEP ? __ballot_sync(~0u, q != nullptr) : 0;  // the lanes that read
-    if (!q)
-        return;
-    const unsigned long long t = xmem::now(), o = atomicCAS(origin, 0ull, t);
-    const uint64_t m0 = (o ? o : t) + warm_ns, m1 = m0 + run_ns;
-    uint64_t x = i * 0x9E3779B97F4A7C15ull + 1;
-    for (uint64_t t1 = t; t1 < m1;) {
-        if (LOCKSTEP)
-            __syncwarp(warp);
-        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
-        const uint64_t page = page0 + (x >> 8) % span, t0 = xmem::now();
-        const unsigned st = xmem::nvme_io(*q, c.dev.nsid[0], xmem::NVME_READ, c.dev.lba0[0] + page * c.dev.lbas, c.dev.lbas,
-                                          c.dev.bus[i], c.dev.bus[c.dev.slots + i]);
-        t1 = xmem::now();
-        if (st) {
-            atomicAdd(failed, 1ull);
-            if (!LOCKSTEP)
-                return;
-        } else if (t1 >= m0 && t1 < m1) {
-            const unsigned long long k = atomicAdd(done, 1ull);
-            if (k < room)
-                lat[k] = (t1 - t0) * 1e-3f;
-        }
-        if (LOCKSTEP && __any_sync(warp, st || t1 >= m1))  // the warp stops as one: no lane left waiting at the sync
-            break;
-    }
 }
 
 // XMEM_IO_BELL=host: the lanes write their queues' SQ tails and CQ heads into host RAM instead of the doorbells, and a CPU
@@ -185,13 +156,19 @@ private:
     std::thread thread_;
 };
 
-// The files XMEM_SOFT plays the partitions with: /dev/PART for XMEM_SOFT=1, else XMEM_SOFT/PART.
+// Where Linux reads a partition: /dev/PART, or the file XMEM_SOFT=DIR plays it with, DIR/PART.
+static std::string part_path(const std::string& part)
+{
+    const std::string soft = xmem::env_str("XMEM_SOFT");
+    return (soft.empty() || soft == "1" ? "/dev" : soft) + "/" + part;
+}
+
+// The files XMEM_SOFT plays the partitions with.
 static std::vector<int> soft_fds(const std::vector<std::string>& parts)
 {
-    const std::string soft = xmem::env_str("XMEM_SOFT"), dir = soft == "1" ? "/dev" : soft;
     std::vector<int> fds;
     for (const std::string& part : parts) {
-        const std::string dev = dir + "/" + part;
+        const std::string dev = part_path(part);
         fds.push_back(open(dev.c_str(), O_RDWR | O_EXCL));  // a mounted partition is busy
         if (fds.back() < 0)
             throw std::runtime_error("xmem: " + dev + ": " + strerror(errno));
@@ -206,14 +183,50 @@ static void strict(soft_device& sw)
     sw.controller().watch();
 }
 
+// The one partition `ssd io` and `ssd digest` work on.
+static std::vector<std::string> one_part(const xmem::drive_options& o)
+{
+    std::vector<std::string> parts = xmem::checked_parts(o.parts);
+    if (parts.size() != 1)
+        throw std::runtime_error("ssd io: set XMEM_PART to one partition");
+    return parts;
+}
+
+// The reference digests of the pages of [first, first + pages * page) of part, from where XMEM_IO_VERIFY says (how).
+static std::vector<uint64_t> reference(const std::string& how, const std::string& part, uint64_t first, uint64_t pages, uint64_t page)
+{
+    if (how == "fill")
+        return xmem::bench::digests_fill(first / page, pages, page);
+    if (how != "1")
+        return xmem::bench::digests_file(how, pages);
+    const std::string path = part_path(part);
+    // a drive: O_DIRECT, what it holds now (xmem's own writes pass Linux's page cache by)
+    xmem::detail::unique_fd fd;
+    if (fd.reset(open(path.c_str(), xmem::env_str("XMEM_SOFT").empty() ? O_RDONLY | O_DIRECT : O_RDONLY)) < 0)
+        throw std::runtime_error("ssd: reference read of " + path + ": " + strerror(errno));
+    return xmem::bench::digests_read(fd, first, pages * page, page);
+}
+
+static int digest(int argc, char** argv)
+{
+    if (argc != 4)
+        throw std::runtime_error("usage: ssd digest FIRST LEN");
+    const xmem::drive_options o = xmem::drive_options::from_env();
+    const uint64_t page = uint64_t{1} << xmem::page_shift_of(o.page), first = xmem::u64_in(argv[2], "FIRST"),
+                   len = xmem::u64_in(argv[3], "LEN", page);
+    if (first % page || len % page)
+        throw std::runtime_error("ssd digest: FIRST and LEN multiples of XMEM_PAGE");
+    xmem::bench::write_digests(stdout, reference("1", one_part(o)[0], first, len / page, page));
+    return 0;
+}
+
 static int io(int argc, char** argv)
 {
+    using xmem::bench::io_reads;
     if (argc != 6 && argc != 7)
         throw std::runtime_error("usage: ssd io DEPTH SECONDS FIRST LEN [WARM]");
     const xmem::drive_options o = xmem::drive_options::from_env();
-    const std::vector<std::string> parts = xmem::checked_parts(o.parts);
-    if (parts.size() != 1)
-        throw std::runtime_error("ssd io: set XMEM_PART to one partition");
+    const std::vector<std::string> parts = one_part(o);
     const bool soft = !xmem::env_str("XMEM_SOFT").empty();
     const std::vector<int> fds = soft ? soft_fds(parts) : std::vector<int>{};
     const off_t end = soft ? lseek(fds[0], 0, SEEK_END) : 0;
@@ -232,6 +245,8 @@ static int io(int argc, char** argv)
     const std::string bell = xmem::env_str("XMEM_IO_BELL", "gpu");
     if (bell != "gpu" && bell != "batch" && bell != "host")
         throw std::runtime_error("ssd io: XMEM_IO_BELL gpu, batch or host");
+    const std::string how = xmem::env_str("XMEM_IO_VERIFY", "0");
+    std::vector<uint64_t> ref = how == "0" ? std::vector<uint64_t>{} : reference(how, parts[0], first, len / page, page);
     // L1 = one slot per thread; no page table (the cache is not used)
     std::unique_ptr<xmem::device> hw;
     std::unique_ptr<soft_device> sw;
@@ -247,11 +262,15 @@ static int io(int argc, char** argv)
     if (cudaMalloc(&lat, room * sizeof(float)) || cudaMallocManaged(&n, 3 * sizeof(*n)))
         throw std::runtime_error("ssd io: GPU memory for the samples");
     n[0] = n[1] = n[2] = 0;
+    const std::unique_ptr<xmem::bench::io_verify> check = ref.empty() ? nullptr : std::make_unique<xmem::bench::io_verify>(ref, page);
+    std::vector<uint64_t>().swap(ref);  // on the GPU now
     std::unique_ptr<host_bells> host = bell == "host" ? std::make_unique<host_bells>(c.dev) : nullptr;  // stops before sw
     const auto t0 = std::chrono::steady_clock::now();
-    const auto kernel = bell == "batch" ? io_reads<true> : io_reads<false>;
+    const auto kernel = bell == "batch" ? (check ? io_reads<true, true> : io_reads<true, false>)
+                                        : (check ? io_reads<false, true> : io_reads<false, false>);
     kernel<<<(threads + block - 1) / block, std::min(threads, block)>>>(
-        c, depth, first / page, len / page, uint64_t(warm * 1e9), uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2);
+        c, depth, first / page, len / page, uint64_t(warm * 1e9), uint64_t(secs * 1e9), n, lat, room, n + 1, n + 2,
+        check ? check->state() : xmem::bench::verify_state{});
     if (cudaError_t e = cudaDeviceSynchronize())
         throw std::runtime_error(std::string("kernel: ") + cudaGetErrorString(e));
     const double ran = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -263,21 +282,34 @@ static int io(int argc, char** argv)
     const xmem::bench::pct p = xmem::bench::summarize(s, xmem::env_str("XMEM_LAT_DUMP"));
     printf("%llu,%u,%llu,%llu,%.3f,%llu,%.0f,%.1f,%.1f,%.1f,%llu\n", (unsigned long long) page, depth, (unsigned long long) first,
            (unsigned long long) len, secs, n[1], n[1] / secs, p.p50, p.p99, p.p999, n[2]);
+    bool wrong = false;
+    if (check) {
+        const xmem::bench::io_verify::result r = check->read();
+        wrong = r.mismatches || !r.verified;  // nothing checked proves nothing
+        printf("verify,%llu,%llu,%llu,%.2f,%.4f\n", (unsigned long long) r.verified, (unsigned long long) r.mismatches,
+               (unsigned long long) r.unwritten, r.verified ? r.check_ns * 1e-3 / r.verified : 0, r.check_ns / (threads * (warm + secs) * 1e9));
+        for (const xmem::bench::mismatch& m : r.first)
+            fprintf(stderr, "ssd io: mismatch: lane %u, queue %u of %u, LBA %llu: expected digest %016llx, got %016llx%s\n", m.lane,
+                    m.queue, nq, (unsigned long long) m.lba, (unsigned long long) m.expected, (unsigned long long) m.got,
+                    m.got == check->state().poison ? " (buffer not written)" : "");
+    }
     if (bell == "host")
         fprintf(stderr, "ssd io: host doorbell writes in %.3f s: SQ %llu, CQ %llu (%.0f per s)\n", ran,
                 (unsigned long long) sq_writes, (unsigned long long) cq_writes, (sq_writes + cq_writes) / ran);
     if (sw)
         fprintf(stderr, "ssd io: soft controller read %llu pages\n", (unsigned long long) (sw->controller().read_bytes / page));
-    return n[2] || (sw && sw->controller().violations()) ? 1 : 0;
+    return n[2] || wrong || (sw && sw->controller().violations()) ? 1 : 0;
 }
 
 static int run(int argc, char** argv)
 {
     if (argc > 1 && strcmp(argv[1], "io") == 0)
         return io(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "digest") == 0)
+        return digest(argc, argv);
     const char* mode = argc > 2 ? argv[1] : "";
     if (strcmp(mode, "fill") != 0 && strcmp(mode, "check") != 0 && strcmp(mode, "rand") != 0) {
-        fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT], or ssd io DEPTH SECONDS FIRST LEN [WARM]\n");
+        fprintf(stderr, "usage: ssd fill|check|rand PAGES [L1 L2 THREADS READS HOT], ssd io DEPTH SECONDS FIRST LEN [WARM], or ssd digest FIRST LEN\n");
         return 2;
     }
     const uint64_t pages = xmem::arg_u64(argc, argv, 2, 0);
