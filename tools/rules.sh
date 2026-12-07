@@ -59,13 +59,20 @@ allowed='^include/xmem/main\.h:.*fprintf\(stderr|^include/xmem/registry\.h:.*fpr
 code_of "${lib[@]}" | grep -E '\b(printf|puts|fprintf|fputs|perror|vprintf|vfprintf|putchar)\b|std::(cout|cerr|clog)' | grep -vE "$allowed" &&
   fail "library prints above (only errors and warnings may, see allowed)"
 
-# Ordering: the CPU issuers flush peer writes before they return completions (GPUs without write ordering): CpuP2P's and
-# MultiDriveCpuP2P's reap return through flushed(), the only other caller of take_unflushed() is MultiDriveCpuP2P
+# Ordering: the CPU issuers flush peer writes before they return completions (GPUs without write ordering): CpuP2P's reap
+# returns through flushed() or through FlushHold with flushed() as its flush, MultiDriveCpuP2P's through flushed(); the
+# only other caller of take_unflushed() is MultiDriveCpuP2P
 flushed=$(code_of arbiter/cpu_issuer.h | awk '/unsigned flushed\(unsigned n\)/, /return n;/')
 grep -q 'cuFlushGPUDirectRDMAWrites(' <<< "$flushed" && grep -q 'if (n && flush_ && !timing_only_)' <<< "$flushed" ||
   fail "arbiter/cpu_issuer.h: flushed() returns completions without cuFlushGPUDirectRDMAWrites, or skips it on another condition"
-code_of arbiter/cpu_issuer.h | grep -qF 'unsigned reap(Done* out, unsigned max, double now_ns) override { return flushed(take_unflushed(out, max, now_ns)); }' ||
-  fail "arbiter/cpu_issuer.h: CpuP2P::reap does not return flushed(take_unflushed(...))"
+reap=$(code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(Done\* out, unsigned max, double now_ns\) override/, /: +}$/')
+reap=$(sed -E 's/^[^:]*:[0-9]+: *//; s/ *$//' <<< "$reap")  # whole lines, so an allowed piece cannot carry another return
+ok=('if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));'
+  'return hold_.reap(out, max, now_ns, flushes_ ? flush_ns_ / flushes_ : 0, in_flight_,'
+  '[&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });')
+grep -qxF "${ok[0]}" <<< "$reap" && grep -qxF "${ok[2]}" <<< "$reap" &&
+  ! grep 'return' <<< "$reap" | grep -qvxF -e "${ok[0]}" -e "${ok[1]}" -e "${ok[2]}" ||
+  fail "arbiter/cpu_issuer.h: CpuP2P::reap does not return through flushed(take_unflushed(...)) or FlushHold with flushed()"
 code_of arbiter/nvme_p2p_issuer.h | grep -qF 'return drives_[0].issuer->flushed(total);' ||
   fail "arbiter/nvme_p2p_issuer.h: MultiDriveCpuP2P::reap does not return through flushed()"
 code_of "${code[@]}" | grep -E '\btake_unflushed\(' | grep -vE '^arbiter/(cpu_issuer|nvme_p2p_issuer)\.h:' &&

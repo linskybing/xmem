@@ -3,6 +3,7 @@
 // run one at a time, each stage after the previous one (no overlap between stages, no cache), each timed on its own.
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range
+//                            (VSEARCH_FILE=PATH: of that regular file instead, arms vram, uring and skip)
 // ARM (only the read phase differs; the self-test is `vsearch_host --selftest`):
 //   vram   all vectors in VRAM, loaded before the run           uring  io_uring O_DIRECT into pinned host RAM + copy
 //   cpuq   a polled reserved queue into pinned host RAM + copy  gpu    xmem direct: GPU-issued P2P reads (root)
@@ -38,6 +39,7 @@
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/index_io.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -163,12 +165,19 @@ static int run(int argc, char** argv)
 {
     if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|skip FIRST LEN");
     setup s{argv[1], "", xmem::drive_options::from_env(), {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
-    const std::vector<std::string> parts = xmem::checked_parts(s.o.parts);
-    if (parts.size() != 1) throw std::runtime_error("set XMEM_PART to the one partition that holds the dataset");
-    s.ns = xmem::probe("/sys", parts[0], s.o.nvme.empty() ? "" : s.o.nvme[0]);
-    s.dev = "/dev/" + parts[0];
+    if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
+        struct stat sb;
+        if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
+        if (stat(file.c_str(), &sb) || !S_ISREG(sb.st_mode)) throw std::runtime_error("VSEARCH_FILE: " + file + " is not a regular file");
+        s.dev = file, s.ns.bytes = uint64_t(sb.st_size);
+    } else {
+        const std::vector<std::string> parts = xmem::checked_parts(s.o.parts);
+        if (parts.size() != 1) throw std::runtime_error("set XMEM_PART to the one partition that holds the dataset");
+        s.ns = xmem::probe("/sys", parts[0], s.o.nvme.empty() ? "" : s.o.nvme[0]);
+        s.dev = "/dev/" + parts[0];
+    }
     if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns.bytes)
-        throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + parts[0]);
+        throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev);
     const uint64_t synth = xmem::env_u64("VSEARCH_SYNTH", 0, 0, 1u << 18), warm = xmem::env_u64("VSEARCH_WARM", 2, 0, 1u << 20);
     const uint64_t batches = xmem::env_u64("VSEARCH_BATCHES", 10, 1, 1u << 20), nprobe = xmem::env_u64("VSEARCH_NPROBE", 128, 1, 2048);
     const double qps = xmem::env_f64("VSEARCH_QPS", 0, 0), tol = xmem::env_f64("VSEARCH_TOL", 1e-5, 0);

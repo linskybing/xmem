@@ -8,9 +8,12 @@
 //             needs a GPU kernel per batch, so it queues behind tenants' kernels.
 // Slack rule: CpuP2P while the node has an idle core per ~3 M commands/s; Resident when cores are the bottleneck.
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 #include "extent.h"
 #include "wfq.h"
@@ -18,14 +21,52 @@
 namespace xmem::arbiter {
 
 struct Done { Cmd c; double observed_ns = 0; uint16_t status = 0; };  // a completion: the command, dispatch -> completion, NVMe status
+static_assert(std::is_trivially_copyable_v<Done> && std::is_trivially_destructible_v<Done>, "step() keeps Done in raw storage");
 
 struct Issuer {
     virtual ~Issuer() = default;
     virtual bool submit(const Cmd& c, double now_ns) = 0;    // false: the queue is full now
     virtual void kick() {}  // sends what submit() queued since the last kick; step() calls it once per batch
-    // Completions since the last call, their data visible to the GPU already (CpuP2P flushes peer writes first).
+    // Completions since the last call, their data visible to the GPU already (CpuP2P flushes peer writes first and may
+    // hold some for a later call, so that one flush covers several: FlushHold).
     virtual unsigned reap(Done* out, unsigned max, double now_ns) = 0;
     virtual unsigned errors() const = 0;
+    // Completions taken from the device so far, returned or held; serve_live counts a poll that took one as busy.
+    virtual unsigned long long taken() const { return 0; }
+};
+
+// Completions taken from a drive, held until one GPU write flush covers them all, then returned (CpuP2P on a GPU without
+// write ordering, where one flush costs more than the rest of a request). The hold ends when the oldest has waited
+// hold_ns (CpuP2P passes one flush's mean time: a completion waits at most about what the flush it shares costs), when
+// it is full, or when nothing else is in flight (the last completion of a burst never waits). A completion is returned
+// only after a flush that began after it was taken.
+class FlushHold {
+public:
+    // take(d, max): new completions, not flushed; flush_all(n): one flush covering every completion taken so far;
+    // in_flight: commands sent and not yet taken, read after take.
+    template <class Take, class Flush>
+    unsigned reap(Done* out, unsigned max, double now_ns, double hold_ns, const unsigned& in_flight, Take&& take, Flush&& flush_all)
+    {
+        if (given_ == ready_) {  // nothing flushed is left to return: take more, flush when the hold ends
+            const unsigned had = held_;
+            held_ += take(d_ + held_, CAP - held_);
+            if (!had && held_) since_ = now_ns;
+            if (!held_ || (held_ < CAP && in_flight && now_ns - since_ < hold_ns)) return 0;
+            flush_all(held_);
+            ready_ = held_, given_ = 0;
+        }
+        const unsigned n = std::min(max, ready_ - given_);
+        std::copy_n(d_ + given_, n, out);
+        given_ += n;
+        if (given_ == ready_) held_ = ready_ = given_ = 0;
+        return n;
+    }
+    static constexpr unsigned CAP = 64;
+
+private:
+    Done d_[CAP];
+    unsigned held_ = 0, ready_ = 0, given_ = 0;
+    double since_ = 0;
 };
 
 // Completes every command on the next reap, moving no data: the arbiter's own cost without a drive (tests, ARB_NULL).
@@ -56,7 +97,9 @@ inline Kind choose(double idle_cores, double rate)
 // `notify` hands each completion back to its tenant (the tenant ring's completion side).
 template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& notify)
 {
-    Done d[64];
+    // Not initialised: reap writes every entry it returns. `Done d[64]` zeroed 4.6 KiB on every poll, idle ones included.
+    union Buf { Buf() {} Done d[64]; } buf;
+    Done* const d = buf.d;
     for (unsigned n; (n = is.reap(d, 64, now_ns)) > 0;)
         for (unsigned i = 0; i < n; i++) {
             q.done(d[i].c.tenant, d[i].c, d[i].observed_ns);

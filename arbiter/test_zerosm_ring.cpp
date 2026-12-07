@@ -515,6 +515,53 @@ static void check_kick_and_flush_order()
     }
 }
 
+// FlushHold: no completion comes back before a flush that began after it was taken; the hold ends at hold_ns, when
+// full, or when nothing else is in flight; a short max returns the rest without a second flush and takes nothing new.
+static void check_flush_hold()
+{
+    FlushHold h;
+    std::vector<Done> posted;  // completions the drive wrote, not taken yet
+    unsigned other = 0, in_flight = 0, flushes = 0;
+    uint64_t next_tag = 0, taken = 0, covered = 0, want = 0;  // covered: completions taken before the last flush began
+    const auto post = [&](unsigned k) {
+        for (unsigned i = 0; i < k; i++) posted.push_back(Done{Cmd{}, 0, 0}), posted.back().c.tag = next_tag++;
+        in_flight = other + unsigned(posted.size());
+    };
+    const auto reap = [&](unsigned max, double now) {
+        Done out[FlushHold::CAP];
+        const unsigned n = h.reap(out, max, now, 100.0, in_flight,
+            [&](Done* d, unsigned m) {
+                const unsigned k = std::min<unsigned>(m, unsigned(posted.size()));
+                std::copy_n(posted.begin(), k, d);
+                posted.erase(posted.begin(), posted.begin() + k);
+                in_flight -= k, taken += k;
+                return k;
+            },
+            [&](unsigned) { flushes++, covered = taken; });
+        for (unsigned i = 0; i < n; i++) CK(out[i].c.tag == want++ && out[i].c.tag < covered);
+        return n;
+    };
+    other = 10;
+    post(2);
+    CK(reap(64, 0) == 0 && reap(64, 50) == 0);  // held while others are in flight and the oldest is younger than 100
+    post(1);
+    CK(reap(64, 99) == 0 && flushes == 0);
+    CK(reap(64, 100) == 3 && flushes == 1);  // the oldest waited 100: one flush for all three
+    other = 0;
+    post(1);
+    CK(reap(64, 200) == 1 && flushes == 2);  // nothing else in flight: no wait
+    other = 10;
+    post(70);
+    CK(reap(64, 300) == FlushHold::CAP && flushes == 3);  // full: flushed at once
+    CK(reap(64, 301) == 0);                                // the other 6 are held
+    CK(reap(4, 400) == 0 && reap(4, 401) == 4 && flushes == 4);
+    post(5);
+    CK(reap(4, 402) == 2 && flushes == 4);  // the rest of that flush; the 5 new ones stay untaken
+    CK(posted.size() == 5 && reap(64, 403) == 0 && posted.empty());
+    other = in_flight = 0;
+    CK(reap(64, 404) == 5 && flushes == 5 && want == next_tag);
+}
+
 // K tenant rings and sockets served by serve_live() on its own thread, the null issuer behind it. Tenants use own[i];
 // rings (the server's, nulled when a tenant dies) is read here only after finish().
 struct LiveServer {
@@ -652,11 +699,12 @@ static int run_test(int, char**)
     check_striping_bijection();
     check_ordered_commit();
     check_kick_and_flush_order();
+    check_flush_hold();
     check_no_lost_wakeup();
     check_sleep_beside_full_ring();
     check_death_while_asleep();
     printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests + 3:1 WFQ fairness + striping bijection + ordered commit"
-           " + one kick per batch, completions after their flush"
+           " + one kick per batch, completions after their flush, flush hold"
            " + idle path: no lost wakeup, sleep beside a full ring, death while asleep)\n");
     return 0;
 }

@@ -4,7 +4,8 @@
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
 // On a GPU without GPUDirect RDMA write ordering reap flushes the peer writes before it returns completions, so
-// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed. One SQ doorbell
+// the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed, and completions are
+// held so that one flush covers several (FlushHold, issuer.h). One SQ doorbell
 // write per queue and kick(). Over Memory::host extents (pin_host) the data land in host RAM instead: no P2P, no flush.
 #pragma once
 #include <fcntl.h>
@@ -112,6 +113,7 @@ public:
         e[12] = c.bytes / lba_bytes_ - 1;
         q->cmd[id] = c;
         q->sent[id] = now_ns;
+        in_flight_++;
         return true;
     }
     void kick() override
@@ -119,7 +121,12 @@ public:
         for (Q& q : q_) q.kick();
     }
 
-    unsigned reap(Done* out, unsigned max, double now_ns) override { return flushed(take_unflushed(out, max, now_ns)); }
+    unsigned reap(Done* out, unsigned max, double now_ns) override
+    {
+        if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));  // no flush to share: none held
+        return hold_.reap(out, max, now_ns, flushes_ ? flush_ns_ / flushes_ : 0, in_flight_,
+                          [&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });
+    }
     // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
     // (MultiDriveCpuP2P: one flush covers all its drives)
     unsigned take_unflushed(Done* out, unsigned max, double now_ns)
@@ -134,6 +141,7 @@ public:
                 out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
                 q.free.push_back(id);
             });
+        in_flight_ -= n, taken_ += n;
         return n;
     }
     // n completions just taken, returned once their data are visible to the GPU
@@ -150,6 +158,7 @@ public:
         return n;
     }
     unsigned errors() const override { return errors_; }
+    unsigned long long taken() const override { return taken_; }
 
     // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
     // completion before its data have landed.
@@ -249,7 +258,9 @@ private:
     };
     const Extents& ex_;
     uint32_t nsid_, lba_bytes_;
-    unsigned depth_, next_ = 0, errors_ = 0;
+    unsigned depth_, next_ = 0, errors_ = 0, in_flight_ = 0;
+    unsigned long long taken_ = 0;
+    FlushHold hold_;
     uint32_t dma_;
     int xm_ = -1;
     uint8_t* db_ = nullptr;
