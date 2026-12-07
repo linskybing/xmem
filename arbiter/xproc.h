@@ -144,7 +144,7 @@ inline void wake(XRings& r, int sock)
 // most N of its requests run, as its completion ring fills. spin_ns > 0: after that long without work, and with nothing
 // queued or in flight, doze() for at most live_ns, which is then also the longest a tenant that never calls wake() waits
 // and the longest between two ticks (otherwise every millisecond; a tick follows every sleep, before any serve). Returns
-// the busy time: ns in polls that moved anything.
+// the busy time: ns in polls that moved anything or took a completion the issuer holds.
 template <class Tick>
 double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, const Extents& ex, Wfq& q, Issuer& is,
                   std::vector<TenantStats>& st, double live_ns, double spin_ns, Tick&& tick)
@@ -157,9 +157,10 @@ double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, co
             if (now - last_live >= live_ns) last_live = now, check_tenants(rings, socks, q, pf, 0);
             if (!tick(now)) return busy;
         }
+        const unsigned long long taken = is.taken();
         const unsigned moved = serve(rings, ex, q, is, now, st);
         double t = cli::now_ns();
-        if (moved) {
+        if (moved || is.taken() != taken) {
             busy += t - now, last_work = t;
         } else if (spin_ns > 0 && t - last_work >= spin_ns && !q.inflight()) {
             uint32_t i = 0;
