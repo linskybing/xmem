@@ -42,22 +42,23 @@ struct Issuer {
 // only after a flush that began after it was taken.
 class FlushHold {
 public:
-    // take(d, max): new completions, not flushed; flush(n): one flush covering every completion taken so far;
+    // take(d, max): new completions, not flushed; flush_all(n): one flush covering every completion taken so far;
     // in_flight: commands sent and not yet taken, read after take.
     template <class Take, class Flush>
-    unsigned reap(Done* out, unsigned max, double now_ns, double hold_ns, const unsigned& in_flight, Take&& take, Flush&& flush)
+    unsigned reap(Done* out, unsigned max, double now_ns, double hold_ns, const unsigned& in_flight, Take&& take, Flush&& flush_all)
     {
         if (given_ == ready_) {  // nothing flushed is left to return: take more, flush when the hold ends
             const unsigned had = held_;
             held_ += take(d_ + held_, CAP - held_);
             if (!had && held_) since_ = now_ns;
             if (!held_ || (held_ < CAP && in_flight && now_ns - since_ < hold_ns)) return 0;
-            flush(held_);
+            flush_all(held_);
             ready_ = held_, given_ = 0;
         }
         const unsigned n = std::min(max, ready_ - given_);
         std::copy_n(d_ + given_, n, out);
-        if ((given_ += n) == ready_) held_ = ready_ = given_ = 0;
+        given_ += n;
+        if (given_ == ready_) held_ = ready_ = given_ = 0;
         return n;
     }
     static constexpr unsigned CAP = 64;
