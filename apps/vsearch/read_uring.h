@@ -1,9 +1,11 @@
 // Arm ii-a, Linux best practice: io_uring O_DIRECT reads of the partition into pinned host RAM, registered file and
 // buffer, completions by interrupt (no poll queues needed), sqpoll: a kernel thread takes the submissions; then the
-// staged copy to VRAM (host_staging.h). Reads only: the partition is opened O_RDONLY (O_EXCL: refused while mounted).
+// staged copy to VRAM (host_staging.h). Reads only: the partition is opened O_RDONLY (O_EXCL: refused while mounted;
+// a regular file is opened without it, O_EXCL without O_CREAT being defined for block devices only).
 #pragma once
 #include <fcntl.h>
 #include <liburing.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -21,7 +23,7 @@ class uring_reader : public reader {
 public:
     // dev: the partition; first: the range's first byte; depth: reads in flight
     uring_reader(const std::string& dev, uint64_t first, size_t pages, unsigned depth, bool sqpoll, uint32_t chunk, place how, const layout& l)
-        : st_(pages, chunk, how, l), fd_(open(dev.c_str(), O_RDONLY | O_DIRECT | O_EXCL)), first_(first), depth_(depth)
+        : st_(pages, chunk, how, l), fd_(open(dev.c_str(), O_RDONLY | O_DIRECT | (is_block(dev) ? O_EXCL : 0))), first_(first), depth_(depth)
     {
         if (fd_.fd < 0) throw std::runtime_error("open " + dev + " (O_EXCL): " + strerror(errno));
         io_uring_params p{};
@@ -66,6 +68,7 @@ public:
     }
 
 private:
+    static bool is_block(const std::string& dev) { struct stat sb; return !stat(dev.c_str(), &sb) && S_ISBLK(sb.st_mode); }
     host_staging st_;
     xmem::arbiter::FdGuard fd_;
     uint64_t first_;
