@@ -1055,8 +1055,8 @@ void test_multithread_live_wake_and_client_stress(bool torture)
     for (unsigned v = 8; v < CLIENTS; ++v) {
         for (unsigned d = 0; d < DRIVES; ++d) {
             for (unsigned i = 0; i < 4; ++i)
-                srvs[d]->rings[v]->req.push(Req{i, i, 0, srvs[d]->ext_ids[v], 4096, 0x02});
-            wake(*srvs[d]->rings[v], srvs[d]->cli_socks[v]);
+                srvs[d]->rings_own[v].get()->req.push(Req{i, i, 0, srvs[d]->ext_ids[v], 4096, 0x02});
+            wake(*srvs[d]->rings_own[v].get(), srvs[d]->cli_socks[v]);
             close(srvs[d]->cli_socks[v]);
             srvs[d]->cli_socks[v] = -1;
         }
@@ -1073,7 +1073,7 @@ void test_multithread_live_wake_and_client_stress(bool torture)
                 const unsigned nd = (c < 2) ? 1u : ((c < 4) ? 3u : 4u);
                 std::vector<DriveBinding> bs;
                 for (unsigned d = 0; d < nd; ++d) {
-                    bs.push_back(DriveBinding{srvs[d]->rings[c], srvs[d]->cli_socks[c],
+                    bs.push_back(DriveBinding{srvs[d]->rings_own[c].get(), srvs[d]->cli_socks[c],
                                               srvs[d]->ext_ids[c], 0, 4096, 65536, 4096});
                 }
                 ArbClient cli(std::move(bs));
@@ -1115,7 +1115,7 @@ void test_multithread_live_wake_and_client_stress(bool torture)
                 cap.slots = 128;
                 cap.batch = 32;
                 cap.uses.push_back({"ssd:seq", 1.0});
-                std::vector<DriveBinding> single{DriveBinding{srvs[0]->rings[c], srvs[0]->cli_socks[c],
+                std::vector<DriveBinding> single{DriveBinding{srvs[0]->rings_own[c].get(), srvs[0]->cli_socks[c],
                                                             srvs[0]->ext_ids[c], 0, 4096, 65536, 4096}};
                 const size_t base_v = c * PER_DRIVE_SLICE;
                 ArbPath path(std::move(single), srvs[0]->vram.data() + base_v, cap);
@@ -1160,7 +1160,7 @@ void test_multithread_live_wake_and_client_stress(bool torture)
     for (unsigned d = 0; d < DRIVES; ++d) {
         srvs[d]->stop.store(true, std::memory_order_release);
         for (unsigned c = 0; c < CLIENTS - 2; ++c) {
-            if (srvs[d]->cli_socks[c] >= 0) wake(*srvs[d]->rings[c], srvs[d]->cli_socks[c]);
+            if (srvs[d]->cli_socks[c] >= 0) wake(*srvs[d]->rings_own[c].get(), srvs[d]->cli_socks[c]);
         }
         srvs[d]->th.join();
         check_cond(srvs[d]->rings[8] == nullptr && srvs[d]->rings[9] == nullptr,
