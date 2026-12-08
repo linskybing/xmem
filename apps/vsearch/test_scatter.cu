@@ -25,7 +25,7 @@ bool one(const std::vector<uint64_t>& page, uint32_t nd)
 {
     const uint32_t n = uint32_t(page.size());
     std::vector<uint32_t> cnt, off;
-    drive_partition(page, nd, cnt, off);
+    vsearch::drive_partition(page, nd, cnt, off);
     uint64_t *dp = nullptr, *dout = nullptr;
     uint32_t *dcur = nullptr, *dslot = nullptr;
     ck(cudaMalloc(&dp, n * 8ull), "page"), ck(cudaMalloc(&dout, n * 8ull), "out"), ck(cudaMalloc(&dslot, n * 4ull), "slot");
@@ -47,7 +47,7 @@ bool one(const std::vector<uint64_t>& page, uint32_t nd)
         ok &= cur[d] == off[d] + cnt[d];  // every block's reservation accounted for
         for (uint32_t k = off[d]; k < off[d] + cnt[d]; k++) {
             const uint32_t j = slot[k];
-            if (j >= n || seen[j] || out[k] != page[j] || drive_of(page[j], nd) != d) { ok = false; continue; }
+            if (j >= n || seen[j] || out[k] != page[j] || vsearch::drive_of(page[j], nd) != d) { ok = false; continue; }
             seen[j] = 1;
         }
     }

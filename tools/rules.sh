@@ -68,7 +68,7 @@ grep -q 'cuFlushGPUDirectRDMAWrites(' <<< "$flushed" && grep -q 'if (n && flush_
 reap=$(code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(Done\* out, unsigned max, double now_ns\) override/, /: +}$/')
 reap=$(sed -E 's/^[^:]*:[0-9]+: *//; s/ *$//' <<< "$reap")  # whole lines, so an allowed piece cannot carry another return
 ok=('if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));'
-  'return hold_.reap(out, max, now_ns, flushes_ ? flush_ns_ / flushes_ : 0, in_flight_,'
+  'return hold_.reap(out, max, now_ns, hold_ns(), in_flight_,'
   '[&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });')
 grep -qxF "${ok[0]}" <<< "$reap" && grep -qxF "${ok[2]}" <<< "$reap" &&
   ! grep 'return' <<< "$reap" | grep -qvxF -e "${ok[0]}" -e "${ok[1]}" -e "${ok[2]}" ||

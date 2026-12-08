@@ -129,8 +129,7 @@ public:
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));  // no flush to share: none held
-        const double hold = hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0;  // default: one mean flush
-        return hold_.reap(out, max, now_ns, hold, in_flight_,
+        return hold_.reap(out, max, now_ns, hold_ns(), in_flight_,
                           [&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });
     }
     // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
@@ -171,6 +170,7 @@ public:
     void skip_flush_for_timing() { timing_only_ = true; }
     // How long the oldest held completion may wait for others to share its flush (default: one mean flush time).
     void hold_for(double ns) { hold_ns_ = ns; }
+    double hold_ns() const { return hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0; }
     bool needs_flush() const { return flush_; }
     unsigned long long flushes() const { return flushes_; }
     double flush_ns() const { return flush_ns_; }
