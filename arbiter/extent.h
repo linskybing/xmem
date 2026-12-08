@@ -43,18 +43,22 @@ enum class Memory { vram, host };
 class Extents {
 public:
     Extents(uint32_t lba_bytes, uint32_t max_bytes, Memory m = Memory::vram)
-        : lba_bytes_(lba_bytes), max_bytes_(max_bytes), page_(m == Memory::vram ? GPU_PAGE : NVME_PAGE)
+        : lba_bytes_(lba_bytes), max_bytes_(max_bytes), page_(m == Memory::vram ? GPU_PAGE : NVME_PAGE),
+          page_mask_(page_ - 1), lba_shift_(ctz(lba_bytes_)), page_shift_(ctz(page_))
     {
         if (!lba_bytes || NVME_PAGE % lba_bytes || !max_bytes || max_bytes % NVME_PAGE)
             throw std::invalid_argument("extents: LBA size must divide 4 KiB, max transfer a multiple of it");
     }
     bool vram() const { return page_ == GPU_PAGE; }
+    unsigned lba_shift() const { return lba_shift_; }
+    uint64_t bus_addr(uint32_t extent, uint64_t off) const { return bus_of(bus_.at(extent), off); }
     uint32_t add(Extent e)
     {
-        if (e.len == 0 || e.len % page_ || e.bus.size() != e.len / page_)
+        if (e.len == 0 || (e.len & page_mask_) || e.bus.size() != (e.len >> page_shift_))
             throw std::invalid_argument("extents: length and bus addresses do not match");
-        vram_.push_back(std::move(e));
-        return uint32_t(vram_.size() - 1);
+        meta_.push_back(ExtentMeta{e.tenant, 0u, e.len});
+        bus_.push_back(std::move(e.bus));
+        return uint32_t(meta_.size() - 1);
     }
     void drive(uint32_t tenant, DriveExtent d)
     {
@@ -65,15 +69,17 @@ public:
     // sizes are whole NVMe pages; otherwise nothing is sent (the caller answers REJECTED).
     bool command(uint32_t tenant, const Req& r, Cmd& out) const
     {
-        if (r.extent >= vram_.size() || vram_[r.extent].tenant != tenant || tenant >= drives_.size())
+        if (__builtin_expect(r.extent >= meta_.size() || tenant >= drives_.size(), 0))
             return false;
-        const Extent& e = vram_[r.extent];
+        const ExtentMeta& m = meta_[r.extent];
         const DriveExtent& d = drives_[tenant];
-        if ((r.op != 0x01 && r.op != 0x02) || !r.bytes || r.bytes % NVME_PAGE || r.bytes > max_bytes_ ||
-            r.offset % NVME_PAGE || r.offset > e.len || r.bytes > e.len - r.offset)
-            return false;
-        const uint64_t n = r.bytes / lba_bytes_;
-        if (r.lba > d.lbas || n > d.lbas - r.lba)
+        const uint64_t bad_bits = (m.tenant ^ tenant) | ((r.op - 1u) & ~1u) | ((r.bytes | r.offset) & NVME_MASK);
+        const uint64_t end_off = r.offset + r.bytes;
+        const uint64_t n = r.bytes >> lba_shift_;
+        const uint64_t end_lba = r.lba + n;
+        const bool invalid = (bad_bits != 0) | (r.bytes == 0) | (r.bytes > max_bytes_) | (end_off < r.offset) |
+                             (end_off > m.len) | (end_lba < r.lba) | (end_lba > d.lbas);
+        if (__builtin_expect(invalid, 0))
             return false;
         out = Cmd{tenant, r.op, d.lba0 + r.lba, r.bytes, r.extent, r.offset, r.tag};
         return true;
@@ -81,18 +87,28 @@ public:
     // The bus address of every 4 KiB piece of a command (PRP1, then PRP2 or the PRP list entries).
     unsigned pieces(const Cmd& c, uint64_t* out, unsigned max) const
     {
-        const Extent& e = vram_.at(c.extent);
+        const auto& b = bus_.at(c.extent);
         unsigned n = 0;
         for (uint64_t o = c.offset; o < c.offset + c.bytes && n < max; o += NVME_PAGE)
-            out[n++] = bus_of(e, o);
+            out[n++] = bus_of(b, o);
         return n;
     }
 
 private:
-    uint64_t bus_of(const Extent& e, uint64_t off) const { return e.bus[off / page_] + off % page_; }
+    static constexpr uint64_t NVME_MASK = NVME_PAGE - 1;
+    struct ExtentMeta { uint32_t tenant = 0; uint32_t pad = 0; uint64_t len = 0; };
+    static unsigned ctz(uint64_t v)
+    {
+        unsigned s = 0;
+        if (v) while ((v & 1ull) == 0) v >>= 1, s++;
+        return s;
+    }
+    uint64_t bus_of(const std::vector<uint64_t>& b, uint64_t off) const { return b[off >> page_shift_] + (off & page_mask_); }
     uint32_t lba_bytes_, max_bytes_;
-    uint64_t page_;
-    std::vector<Extent> vram_;
+    uint64_t page_, page_mask_;
+    unsigned lba_shift_, page_shift_;
+    std::vector<ExtentMeta> meta_;
+    std::vector<std::vector<uint64_t>> bus_;
     std::vector<DriveExtent> drives_;
 };
 

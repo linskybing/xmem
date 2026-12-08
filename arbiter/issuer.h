@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#include "arch.h"
 #include "extent.h"
 #include "wfq.h"
 
@@ -176,36 +177,131 @@ template <unsigned N> struct CommitRing {
 namespace detail {
 
 // owed(i): requests taken from tenant i whose completion is not in its ring yet.
-template <unsigned N, class OwedFn, class AssignFn, class CommitFn>
+template <unsigned N, class OwedFn, class AssignFn, class CommitFn, class FlushFn>
 unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
-                    std::vector<TenantStats>& st, OwedFn&& owed, AssignFn&& assign, CommitFn&& commit)
+                    OwedFn&& owed, AssignFn&& assign, CommitFn&& commit, FlushFn&& flush)
 {
     unsigned moved = 0;
-    const auto answer = [&](uint32_t i, uint64_t seq, const Cpl& c) {
-        st[i].completed++;
-        if (c.status) t[i]->failed.fetch_add(1, std::memory_order_relaxed);  // seen by whoever sees the post (release)
-        st[i].lost += commit(i, seq, c, t[i]->cpl);
-    };
+    Req reqs[64];
     for (uint32_t i = 0; i < t.size(); i++) {
         if (!t[i]) continue;
         const uint64_t unread = t[i]->cpl.tail.load(std::memory_order_relaxed) - t[i]->cpl.head.load(std::memory_order_acquire);
-        Req r;  // each request taken uses one place in the completion ring; bogus indices (unread > N) give none
-        for (uint64_t used = unread > N ? N : owed(i) + unread; used < N && t[i]->req.pop(r); used++, moved++) {
-            Cmd c;
-            const bool valid = ex.command(i, r, c);
-            c.seq = assign(i);
-            if (!valid || !q.enqueue(c)) {
-                st[i].rejected++;
-                answer(i, c.seq, Cpl{r.tag, REJECTED});
+        uint64_t used = unread > N ? N : owed(i) + unread;  // bogus indices (unread > N) read none
+        while (used < N) {
+            const unsigned want = static_cast<unsigned>(std::min<uint64_t>(64, N - used));
+            const unsigned got = t[i]->req.pop_batch(reqs, want);
+            if (!got) break;
+            used += got;
+            moved += got;
+            for (unsigned j = 0; j < got; j++) {
+                Cmd c;
+                const bool valid = ex.command(i, reqs[j], c);
+                c.seq = assign(i);
+                if (!valid || !q.enqueue(c)) commit(i, c.seq, Cpl{reqs[j].tag, REJECTED}, true);
             }
         }
     }
     step(q, is, now_ns, [&](const Done& d) {
         moved++;
-        if (t[d.c.tenant]) answer(d.c.tenant, d.c.seq, Cpl{d.c.tag, d.status});
+        if (t[d.c.tenant]) commit(d.c.tenant, d.c.seq, Cpl{d.c.tag, d.status}, false);
     });
+    flush();
     return moved;
 }
+
+template <unsigned N> struct CplStager {
+    uint32_t tid[64];
+    Cpl cpl[64];
+    uint64_t dirty = 0;
+    unsigned n = 0;
+    bool overflow_tid = false;
+    void push(uint32_t i, const Cpl& c, const std::vector<TenantRings<N>*>& t, std::vector<TenantStats>& st)
+    {
+        tid[n] = i;
+        cpl[n] = c;
+        if (i < 64) dirty |= (1ull << i);
+        else overflow_tid = true;
+        if (++n == 64) flush(t, st);
+    }
+    void flush(const std::vector<TenantRings<N>*>& t, std::vector<TenantStats>& st)
+    {
+        if (!n) return;
+        if (n == 1 || (!overflow_tid && arch::blsr64(dirty) == 0)) {
+            const uint32_t i = tid[0];
+            st[i].completed += n;
+            unsigned fail = 0;
+            for (unsigned k = 0; k < n; k++) fail += (cpl[k].status != 0);
+            if (fail) t[i]->failed.fetch_add(fail, std::memory_order_relaxed);  // seen before cpl.tail release
+            st[i].lost += (n - t[i]->cpl.push_batch(cpl, n));
+            n = 0;
+            dirty = 0;
+            overflow_tid = false;
+            return;
+        }
+        flush_multi(t, st);
+    }
+
+private:
+    __attribute__((noinline)) void flush_multi(const std::vector<TenantRings<N>*>& t, std::vector<TenantStats>& st)
+    {
+        if (!overflow_tid) {  // O(n + popcnt) two-pass counting scatter across active tenants
+            uint8_t cnt[64];
+            uint8_t fail_cnt[64];
+            uint8_t off[64];
+            uint8_t start[64];
+            Cpl tmp[64];
+            for (uint64_t m = dirty; m; m = arch::blsr64(m)) {
+                const uint32_t i = arch::ctz64(m);
+                cnt[i] = 0;
+                fail_cnt[i] = 0;
+            }
+            for (unsigned k = 0; k < n; k++) {
+                const uint32_t i = tid[k];
+                cnt[i]++;
+                fail_cnt[i] += static_cast<uint8_t>(cpl[k].status != 0);
+            }
+            uint8_t pos = 0;
+            for (uint64_t m = dirty; m; m = arch::blsr64(m)) {
+                const uint32_t i = arch::ctz64(m);
+                start[i] = pos;
+                off[i] = pos;
+                pos += cnt[i];
+            }
+            for (unsigned k = 0; k < n; k++) tmp[off[tid[k]]++] = cpl[k];
+            for (uint64_t m = dirty; m; m = arch::blsr64(m)) {
+                const uint32_t i = arch::ctz64(m);
+                const unsigned m_cnt = cnt[i];
+                st[i].completed += m_cnt;
+                if (fail_cnt[i]) t[i]->failed.fetch_add(fail_cnt[i], std::memory_order_relaxed);
+                st[i].lost += (m_cnt - t[i]->cpl.push_batch(&tmp[start[i]], m_cnt));
+            }
+            n = 0;
+            dirty = 0;
+            return;
+        }
+        uint64_t rem = (n == 64) ? ~0ull : ((1ull << n) - 1ull);
+        Cpl tmp[64];
+        while (rem) {
+            const unsigned a = arch::ctz64(rem);
+            const uint32_t i = tid[a];
+            unsigned m = 0, fail = 0;
+            for (uint64_t scan = rem; scan; scan = arch::blsr64(scan)) {
+                const unsigned b = arch::ctz64(scan);
+                if (tid[b] == i) {
+                    rem &= ~(1ull << b);
+                    tmp[m++] = cpl[b];
+                    fail += (cpl[b].status != 0);
+                }
+            }
+            st[i].completed += m;
+            if (fail) t[i]->failed.fetch_add(fail, std::memory_order_relaxed);  // seen before cpl.tail release
+            st[i].lost += (m - t[i]->cpl.push_batch(tmp, m));
+        }
+        n = 0;
+        dirty = 0;
+        overflow_tid = false;
+    }
+};
 
 }  // namespace detail
 
@@ -219,11 +315,16 @@ unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wf
 template <unsigned N>
 unsigned serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
 {
+    detail::CplStager<N> cs;
     return detail::serve_loop(
-        t, ex, q, is, now_ns, st,
+        t, ex, q, is, now_ns,
         [&](uint32_t i) { return uint64_t{q.queued(i) + q.inflight(i)}; },  // completions are pushed as they are reaped
         [](uint32_t) { return uint64_t{0}; },
-        [](uint32_t, uint64_t, const Cpl& c, Ring<Cpl, N>& cpl) { return unsigned{!cpl.push(c)}; });
+        [&](uint32_t i, uint64_t, const Cpl& c, bool rejected) {
+            if (rejected) st[i].rejected++;
+            cs.push(i, c, t, st);
+        },
+        [&]() { if (cs.n) cs.flush(t, st); });
 }
 
 // Variant of serve() that commits completions into t[i]->cpl strictly in submission order via CommitRing<N>.
@@ -233,10 +334,16 @@ unsigned serve_ordered(const std::vector<TenantRings<N>*>& t, const Extents& ex,
 {
     if (cr.size() < t.size()) throw std::invalid_argument("serve_ordered: CommitRing count < tenant count");
     return detail::serve_loop(
-        t, ex, q, is, now_ns, st,
+        t, ex, q, is, now_ns,
         [&](uint32_t i) { return cr[i].next_seq - cr[i].head; },  // queued, in flight, or held for an earlier one
         [&](uint32_t i) { return cr[i].assign(); },
-        [&](uint32_t i, uint64_t seq, const Cpl& c, Ring<Cpl, N>& cpl) { return cr[i].commit(seq, c, cpl); });
+        [&](uint32_t i, uint64_t seq, const Cpl& c, bool rejected) {
+            if (rejected) st[i].rejected++;
+            st[i].completed++;
+            if (c.status) t[i]->failed.fetch_add(1, std::memory_order_relaxed);
+            st[i].lost += cr[i].commit(seq, c, t[i]->cpl);
+        },
+        []() {});
 }
 
 }  // namespace xmem::arbiter

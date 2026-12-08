@@ -48,6 +48,17 @@ inline void make_plan(const int64_t* cand, size_t n, uint64_t ntotal, const layo
 // into the same slot as with one drive; so any n reads the same bytes and each drive serves about 1/n of a batch.
 inline unsigned drive_of(uint64_t pg, size_t n) { return unsigned(pg % n); }
 
+// Per-drive page counts and exclusive prefix offsets for partitioning `page` by drive_of(pg, nd).
+inline void drive_partition(const std::vector<uint64_t>& page, size_t nd, std::vector<uint32_t>& count, std::vector<uint32_t>& offset)
+{
+    if (!nd || page.size() > UINT32_MAX) throw std::invalid_argument("drive_partition: invalid drive count or page count");
+    count.assign(nd, 0);
+    for (uint64_t pg : page) count[drive_of(pg, nd)]++;
+    offset.resize(nd);
+    uint32_t pos = 0;
+    for (size_t r = 0; r < nd; r++) offset[r] = pos, pos += count[r];
+}
+
 // The first slot of share r of t contiguous shares of n slots (share t is n): how a reader splits a batch over its rings.
 inline size_t share(size_t n, size_t r, size_t t) { return n * r / t; }
 

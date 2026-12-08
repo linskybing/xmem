@@ -37,6 +37,19 @@ static int run()
         order = order && ring->push(x) && ring->pop(x) && x.tag == i;
     }
     check(order, "indices past N several times keep the order");
+    auto ring8 = std::make_unique<Ring<Req, 8>>();
+    Req in_b[12]{}, out_b[12]{};
+    for (unsigned i = 0; i < 12; i++) in_b[i].tag = 100 + i;
+    check(ring8->push_batch(in_b, 5) == 5 && ring8->pop_batch(out_b, 3) == 3 &&
+          out_b[0].tag == 100 && out_b[2].tag == 102, "push_batch and pop_batch transfer contiguous slice cleanly");
+    check(ring8->push_batch(in_b + 5, 7) == 6 && ring8->push_batch(in_b, 1) == 0,
+          "push_batch wraps around ring end and stops cleanly at full capacity");
+    Req wrap_out[8]{};
+    check(ring8->pop_batch(wrap_out, 8) == 8 && ring8->pop_batch(wrap_out, 1) == 0 &&
+          wrap_out[0].tag == 103 && wrap_out[7].tag == 110, "pop_batch wraps around ring end and drains exact FIFO order");
+    ring8->head = 1;
+    ring8->tail = ring8->head + 10;  // bogus corrupt tail
+    check(ring8->push_batch(in_b, 1) == 0, "push_batch refuses to overflow when ring indices appear beyond capacity");
 
     puts("extents");
     Extents ex(4096, 65536);
@@ -211,6 +224,67 @@ static int run()
         check(found && found - closed <= live_ns + 50e6 && w.queued(0) == 0 && rings[1],
               "a dead tenant is found within the liveness interval, its queued commands dropped, the other kept");
         close(peers[1]), close(socks[1]);
+    }
+
+    puts("fast clock, wraparound & stager scatter");
+    {
+        using namespace xmem::arbiter::arch;
+        const auto& clk = FastClock::instance();
+        uint64_t prev = clk.ticks();
+        bool mono = true;
+        for (int i = 0; i < 10000; ++i) {
+            const uint64_t cur = clk.ticks();
+            if (cur < prev) mono = false;
+            prev = cur;
+        }
+        const uint64_t t0 = clk.ticks();
+        const auto s0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s0).count() < 10) {}
+        const double dt_ns = clk.ticks_to_ns_delta(clk.ticks() - t0);
+        check(mono && dt_ns >= 5e6 && dt_ns <= 200e6, "FastClock ticks are monotonic and calibrated near 10 ms");
+
+        Cmd wrap_cmd{};
+        check(!ex.command(0, {1, 0, UINT64_MAX - 4095ull, a, 8192, 0x02}, wrap_cmd),
+              "Extents::command rejects uint64 offset + bytes wraparound");
+        check(!ex.command(0, {1, UINT64_MAX, 0, a, 4096, 0x02}, wrap_cmd),
+              "Extents::command rejects uint64 lba + n wraparound");
+
+        auto test_stager_k = [&](uint32_t K, const char* label) {
+            constexpr unsigned N = 128;
+            Extents mx(4096, 65536);
+            std::vector<std::unique_ptr<TenantRings<N>>> own(K);
+            std::vector<TenantRings<N>*> tv(K);
+            std::vector<uint32_t> ext(K);
+            for (uint32_t t = 0; t < K; ++t) {
+                own[t] = std::make_unique<TenantRings<N>>();
+                tv[t] = own[t].get();
+                ext[t] = mx.add({t, GPU_PAGE, {0x100000ull * (t + 1)}});
+                mx.drive(t, {t * 1024ull, 1024});
+            }
+            std::istringstream cfg_in("depth 128\nclass read 65536 50000 0.05\n");
+            Wfq qw(parse_config(cfg_in), std::vector<double>(K, 1.0));
+            NullIssuer ni;
+            std::vector<TenantStats> st(K);
+            const unsigned per_t = (K <= 16) ? 6 : 2;
+            for (uint32_t rnd = 0; rnd < per_t; ++rnd)
+                for (uint32_t t = 0; t < K; ++t)
+                    tv[t]->req.push(Req{uint64_t(t) * 1000 + rnd, 0, 0, ext[t], 4096, 0x02});
+            for (int poll = 0; poll < 8; ++poll) serve(tv, mx, qw, ni, double(poll) * 1e4, st);
+            bool ok = true;
+            for (uint32_t t = 0; t < K; ++t) {
+                if (st[t].completed != per_t || st[t].lost != 0) ok = false;
+                for (uint32_t rnd = 0; rnd < per_t; ++rnd) {
+                    Cpl cp{};
+                    if (!tv[t]->cpl.pop(cp) || cp.tag != uint64_t(t) * 1000 + rnd || cp.status != 0) ok = false;
+                }
+                Cpl extra{};
+                if (tv[t]->cpl.pop(extra)) ok = false;
+            }
+            check(ok, label);
+        };
+        test_stager_k(1, "CplStager K=1 single-tenant fast path preserves all completions in order");
+        test_stager_k(16, "CplStager K=16 O(n + popcnt) scatter preserves all completions in order");
+        test_stager_k(70, "CplStager K=70 overflow_tid fallback preserves all completions in order");
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;

@@ -29,8 +29,14 @@ and the zero-SM channel's streams: [docs/zerosm-tuning.md](../docs/zerosm-tuning
 | `arb_server.cu`, `arb_tenant.cu` | Cross-process: the server owns the issuer and arbiter; each tenant is a process. |
 | `bench_multireader.cu` | Multi-reader read benchmark over several methods and issuers. |
 | `bench_serve.cpp` | The server's loop with the null issuer, no drive or GPU: requests/s, busy and CPU ns per request, latency p50 / p99 / p99.9 for 1, 4, 16 tenants; idle CPU; wake-up latency. |
+| `bench_scenario.cpp` | Realistic multi-tenant scenario benchmark (QD 8 victim beside a mid-DMA `SIGKILL` aggressor and an unmediated Linux `ext4`/`fio` latency storm). |
+| `bench_parallel.cpp` | Parallel scaling and bitwise/ASM clock & data-structure microbenchmarks (`FastClock`, class LUT, Winner Tree, multi-shard scaling). |
+| `arch.h` | Architecture bitwise primitives (`ctz64`, `clz32`, `blsr64`), relaxed spin hints, and startup-cost-gated hardware monotonic clock (`FastClock`). |
+| `client.h` | Non-invasive host client adapters: blocking `read`/`write`, non-blocking `submit_batch`/`poll`/`io_batch`, and `ArbPath` (`xmem::path` + `xmem::writable`). |
+| `stream_client.h` | Zero-SM CUDA stream-ordered drop-in adapter (`ArbStreamClient`) preserving application `CUstream`s and kernels via `cuStreamBatchMemOp` (`WaitValue64`/`WriteValue64`). |
 | `test_wfq.cpp` | Fair-queue tests against the simulated drive. |
 | `test_extent.cpp` | Ring, extent-check, arbiter-issuer loop and serving-loop tests with the null issuer; queue-pair doorbell tests with fake doorbells. |
+| `test_client.cpp` | Drop-in `ArbClient`, `ArbPath` 8-rule conformance, 4-drive striping, and overhead tests against `MemIssuer`/`NullIssuer`. |
 | `test_zerosm_ring.cpp` | Multi-reader host concurrency, weighted-fairness, ordered-commit and lost-wakeup tests of `Ring`, `Extents`, `serve()`, `serve_ordered()` and the idle path. |
 
 ## Build and run

@@ -125,6 +125,28 @@ static int selftest()
               ("n = " + std::to_string(nd) + ": each page read once, from drive page % n; every candidate finds its vector").c_str());
         drive[drive_of(1, nd)].assign(packed.size(), 0);  // negative control: the drive that serves page 1 lacks the data
         check(read_all(drive, served) > 0, ("n = " + std::to_string(nd) + ", negative control: a drive without the data is seen").c_str());
+        std::vector<uint32_t> cnt, off;
+        drive_partition(pa.page, nd, cnt, off);
+        std::vector<uint32_t> cur = off;
+        std::vector<uint64_t> part_pg(pa.page.size());
+        std::vector<uint32_t> part_slot(pa.page.size());
+        for (size_t j = 0; j < pa.page.size(); j++) {
+            const uint32_t pos = cur[drive_of(pa.page[j], nd)]++;
+            part_pg[pos] = pa.page[j], part_slot[pos] = uint32_t(j);
+        }
+        std::vector<char> got_part(pa.page.size() * PAGE, 0);
+        bool part_ok = true;
+        for (size_t r = 0; r < nd; r++) {
+            part_ok = part_ok && cur[r] == off[r] + cnt[r] && cnt[r] == want[r];
+            for (uint32_t i = 0; i < cnt[r]; i++) {
+                const uint64_t pg = part_pg[off[r] + i];
+                const uint32_t sl = part_slot[off[r] + i];
+                part_ok = part_ok && drive_of(pg, nd) == r;
+                memcpy(&got_part[uint64_t(sl) * PAGE], &packed[pg * PAGE], PAGE);
+            }
+        }
+        check(part_ok && wrong(pa, all, offa, got_part.data(), l) == 0,
+              ("n = " + std::to_string(nd) + ": drive_partition scatters pages to drive buckets and restores every vector slot").c_str());
     }
     bool cover = true;
     for (size_t nn : {size_t(0), size_t(1), size_t(7), size_t(60000), size_t(262144) * 1024})

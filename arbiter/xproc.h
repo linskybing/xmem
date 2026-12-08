@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "arch.h"
 #include "cli.h"
 #include "issuer.h"
 #include "ring.h"
@@ -149,28 +150,49 @@ template <class Tick>
 double serve_live(std::vector<XRings*>& rings, const std::vector<int>& socks, const Extents& ex, Wfq& q, Issuer& is,
                   std::vector<TenantStats>& st, double live_ns, double spin_ns, Tick&& tick)
 {
+    const auto& clk = arch::FastClock::instance();
+    const uint64_t tick_1ms = std::max<uint64_t>(1, clk.ns_to_ticks(1e6));
+    const uint64_t tick_live = std::max<uint64_t>(1, clk.ns_to_ticks(live_ns));
+    const uint64_t tick_spin = spin_ns > 0 ? clk.ns_to_ticks(spin_ns) : 0;
     std::vector<pollfd> pf;
-    double busy = 0, last_tick = 0, last_live = 0, last_work = cli::now_ns();
-    for (double now = last_work;;) {
-        if (now - last_tick >= 1e6) {
-            last_tick = now;
-            if (now - last_live >= live_ns) last_live = now, check_tenants(rings, socks, q, pf, 0);
-            if (!tick(now)) return busy;
+    uint64_t busy_ticks = 0, last_tick = 0, last_live = 0;
+    uint64_t now_t = clk.ticks(), last_work = now_t;
+    bool need_tick = true, need_live = true;
+    unsigned idle_polls = 0;
+    for (;;) {
+        if (need_tick || (now_t >= last_tick && now_t - last_tick >= tick_1ms)) {
+            need_tick = false;
+            last_tick = now_t;
+            if (need_live || (now_t >= last_live && now_t - last_live >= tick_live)) {
+                need_live = false;
+                last_live = now_t;
+                check_tenants(rings, socks, q, pf, 0);
+            }
+            if (!tick(clk.to_ns(now_t))) return clk.ticks_to_ns_delta(busy_ticks);
         }
         const unsigned long long taken = is.taken();
-        const unsigned moved = serve(rings, ex, q, is, now, st);
-        double t = cli::now_ns();
+        const unsigned moved = serve(rings, ex, q, is, clk.to_ns(now_t), st);
+        uint64_t t = clk.ticks();
+        const uint64_t dt = (t >= now_t) ? (t - now_t) : 0;
         if (moved || is.taken() != taken) {
-            busy += t - now, last_work = t;
-        } else if (spin_ns > 0 && t - last_work >= spin_ns && !q.inflight()) {
-            uint32_t i = 0;
-            while (i < rings.size() && !q.queued(i)) i++;
-            if (i == rings.size()) {
-                doze(rings, socks, q, pf, int(live_ns / 1e6));
-                t = last_work = cli::now_ns(), last_tick = 0;  // tick at once: the sleep may have found every tenant gone
+            busy_ticks += dt;
+            last_work = t;
+            idle_polls = 0;
+        } else {
+            if (spin_ns > 0 && t >= last_work && (t - last_work) >= tick_spin && !q.inflight()) {
+                uint32_t i = 0;
+                while (i < rings.size() && !q.queued(i)) i++;
+                if (i == rings.size()) {
+                    doze(rings, socks, q, pf, int(live_ns / 1e6));
+                    t = last_work = clk.ticks();
+                    need_tick = true;  // tick at once: the sleep may have found every tenant gone
+                    idle_polls = 0;
+                }
+            } else if (++idle_polls >= 64) {
+                arch::cpu_relax();
             }
         }
-        now = t;
+        now_t = t;
     }
 }
 

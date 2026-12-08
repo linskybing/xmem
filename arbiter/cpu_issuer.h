@@ -90,27 +90,32 @@ public:
         }
         if (!q)
             return false;
-        uint64_t piece[64];  // up to 256 KiB in 4 KiB pieces; the Extents' max transfer sets the real limit
-        const unsigned n = ex_.pieces(c, piece, 64);
-        if (n == 0 || n * NVME_PAGE != c.bytes || n > 1 + 4096 / 8)
-            throw std::logic_error("cpu issuer: command pieces do not match its size");
+        uint64_t prp1 = 0, prp2 = 0;
         const unsigned id = q->free.back();
+        if (c.bytes == NVME_PAGE) {
+            prp1 = ex_.bus_addr(c.extent, c.offset);
+        } else {
+            uint64_t piece[64];  // up to 256 KiB in 4 KiB pieces; the Extents' max transfer sets the real limit
+            const unsigned n = ex_.pieces(c, piece, 64);
+            if (n == 0 || n * NVME_PAGE != c.bytes || n > 1 + 4096 / 8)
+                throw std::logic_error("cpu issuer: command pieces do not match its size");
+            prp1 = piece[0];
+            if (n == 2)
+                prp2 = piece[1];
+            else if (n > 2) {
+                memcpy(q->list[id], piece + 1, (n - 1) * sizeof(uint64_t));
+                prp2 = q->list_bus[id];
+            }
+        }
         q->free.pop_back();
         q->busy[id] = 1;
-        uint64_t prp2 = 0;
-        if (n == 2)
-            prp2 = piece[1];
-        else if (n > 2) {
-            memcpy(q->list[id], piece + 1, (n - 1) * sizeof(uint64_t));
-            prp2 = q->list_bus[id];
-        }
         uint32_t* e = q->entry();
         e[0] = uint32_t(c.op) | id << 16;
         e[1] = nsid_;
-        e[6] = uint32_t(piece[0]), e[7] = uint32_t(piece[0] >> 32);
+        e[6] = uint32_t(prp1), e[7] = uint32_t(prp1 >> 32);
         e[8] = uint32_t(prp2), e[9] = uint32_t(prp2 >> 32);
         e[10] = uint32_t(c.lba), e[11] = uint32_t(c.lba >> 32);
-        e[12] = c.bytes / lba_bytes_ - 1;
+        e[12] = (c.bytes >> ex_.lba_shift()) - 1;
         q->cmd[id] = c;
         q->sent[id] = now_ns;
         in_flight_++;

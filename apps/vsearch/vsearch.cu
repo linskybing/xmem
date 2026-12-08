@@ -10,7 +10,7 @@
 //   vram   all vectors in VRAM, loaded before the run           uring  io_uring O_DIRECT into pinned host RAM + copy
 //   cpuq   a polled reserved queue into pinned host RAM + copy  gpu    xmem direct: GPU-issued P2P reads (root)
 //   arb    a tenant of one arb_server per drive: requests pushed from the host, P2P by the servers
-//   arbz   the same tenant, one drive, requests made on the GPU and handed over by the zero-SM channel
+//   arbz   the same tenant, one or more drives, requests made on the GPU and handed over by the zero-SM channel
 //   skip   no read: the other stages alone (recall not scored)
 // env: VSEARCH_INDEX (FAISS index file), VSEARCH_QUERIES (.fbin), VSEARCH_GT (big-ann .bin; data.h),
 //      VSEARCH_BATCH (queries per batch, 1000), VSEARCH_NPROBE (128), VSEARCH_R (candidates per query, 60, at most 1024),
