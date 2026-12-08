@@ -2,12 +2,15 @@
 // hold them are read into VRAM by one read path (the arm), and an exact float32 re-rank keeps the 10 nearest. Batches
 // run one at a time, each stage after the previous one (no overlap between stages, no cache), each timed on its own.
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
-//                            `vsearch_host repack`; every arm only reads, only inside that range
+//                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
+//                            several drives, each holding the same range (replicated layout, pages.h drive_of): arms
+//                            uring and arb read page p from drive p % N; vram loads from the first
 //                            (VSEARCH_FILE=PATH: of that regular file instead, arms vram, uring and skip)
 // ARM (only the read phase differs; the self-test is `vsearch_host --selftest`):
 //   vram   all vectors in VRAM, loaded before the run           uring  io_uring O_DIRECT into pinned host RAM + copy
 //   cpuq   a polled reserved queue into pinned host RAM + copy  gpu    xmem direct: GPU-issued P2P reads (root)
-//   arb    a tenant of arb_server: requests made on the GPU, handed over by the zero-SM channel, P2P by the server
+//   arb    a tenant of one arb_server per drive: requests pushed from the host, P2P by the servers
+//   arbz   the same tenant, one drive, requests made on the GPU and handed over by the zero-SM channel
 //   skip   no read: the other stages alone (recall not scored)
 // env: VSEARCH_INDEX (FAISS index file), VSEARCH_QUERIES (.fbin), VSEARCH_GT (big-ann .bin; data.h),
 //      VSEARCH_BATCH (queries per batch, 1000), VSEARCH_NPROBE (128), VSEARCH_R (candidates per query, 60, at most 1024),
@@ -17,9 +20,11 @@
 //      VSEARCH_DIM (96) dims: the read phase alone), VSEARCH_DEPTH (reads in flight: io_uring entries, cpuq commands over
 //      XMEM_QUEUES queues, gpu threads over XMEM_QUEUES queues in whole warps, at most XMEM_QUEUES x 63; 256),
 //      VSEARCH_COPY (pages; records: uring and cpuq copy one vector per distinct candidate instead of its page),
-//      VSEARCH_CHUNK (pages per staged copy, 1024), VSEARCH_SQPOLL (uring: 1 = SQPOLL),
-//      VSEARCH_WAVE (arb: requests per wave, 512), VSEARCH_TOL (recall tie tolerance, 1e-5; recall.h),
-//      XMEM_QUEUES, XMEM_QID, XMEM_NVME, XMEM_DEV (a claim's node: gpu's queues, arb's pin), ARB_SOCK, ARB_TENANT (0),
+//      VSEARCH_CHUNK (pages per staged copy, 1024), uring: VSEARCH_RINGS (1; rings, one thread each; VSEARCH_DEPTH is per
+//      ring), VSEARCH_IOPOLL (0), VSEARCH_SQPOLL (0), VSEARCH_FIXED (1: registered buffer; 0: plain reads),
+//      VSEARCH_WAVE (arbz: requests per wave, 512), VSEARCH_TOL (recall tie tolerance, 1e-5; recall.h),
+//      XMEM_QUEUES, XMEM_QID, XMEM_NVME, XMEM_DEV (a claim's node: gpu's queues, arb's pin), ARB_SOCK (arb: one socket per
+//      drive, in XMEM_PART's order), ARB_TENANT (0),
 //      XMEM_LAT_DUMP (the batch latencies, us; bench/latency.h)
 // Stage clocks (host steady clock, each ends with the GPU idle): search = FAISS search on queries already in VRAM
 // into VRAM; pages = candidates to the host, the page list and offsets (pages.h), both to VRAM; read = the arm, until
@@ -30,8 +35,8 @@
 // then: summary arm place (pages, records, packed) batch R nprobe batches queries seconds qps latency_p50/p99/p999_ms, each stage's p50/p99 ms,
 //   pages_per_batch drive_bytes_per_query host_bytes_per_query recall_id recall_tie check_bad
 // host_bytes: payload through host RAM (host_staging.h); check_bad: of up to 8 candidates of the last batch, those whose
-// vector in VRAM differs from the drive's bytes (pread O_DIRECT; -1: not checked, for skip or without read access to
-// the partition); exit status 1 if any.
+// vector in VRAM differs from the bytes of the drive it was read from (pread O_DIRECT; -1: not checked, for skip or
+// without read access to the partition); exit status 1 if any.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <faiss/gpu/GpuAutoTune.h>
@@ -105,9 +110,10 @@ __global__ void rerank(const float* q, unsigned dim, const int64_t* cand, const 
 static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct setup {  // what the readers are made from
-    std::string arm, dev;
+    std::string arm;
     xmem::drive_options o;
-    xmem::namespace_info ns;
+    std::vector<std::string> dev;         // the drives' block devices (or one regular file)
+    std::vector<xmem::namespace_info> ns;  // the same order
     uint64_t first, len, cap;
 };
 
@@ -119,24 +125,30 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (copy != "pages" && (copy != "records" || (s.arm != "uring" && s.arm != "cpuq")))
         throw std::runtime_error("VSEARCH_COPY: pages, or records with uring or cpuq");
     const place how = copy == "pages" ? place::pages : place::records;
-    if (s.arm == "vram") return std::make_unique<vram_reader>(s.dev, s.first, l.pages(ntotal) * PAGE);
+    if (s.arm == "vram") return std::make_unique<vram_reader>(s.dev[0], s.first, l.pages(ntotal) * PAGE);
     if (s.arm == "skip") return std::make_unique<skip_reader>(s.cap);
-    if (s.arm == "uring")
-        return std::make_unique<uring_reader>(s.dev, s.first, s.cap, depth, xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1), chunk, how, l);
+    if (s.arm == "uring") {
+        uring_reader::knobs k{depth, unsigned(xmem::env_u64("VSEARCH_RINGS", 1, 1, 256)), xmem::env_u64("VSEARCH_IOPOLL", 0, 0, 1) == 1,
+                              xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1) == 1, xmem::env_u64("VSEARCH_FIXED", 1, 0, 1) == 1};
+        return std::make_unique<uring_reader>(s.dev, s.first, s.cap, k, chunk, how, l);
+    }
+    if (s.arm == "arb" || s.arm == "arbz") {
+        const std::vector<std::string> sock = xmem::env_list("ARB_SOCK", xmem::DRIVES);
+        if (sock.size() != s.dev.size()) throw std::runtime_error("arb: ARB_SOCK names one arb_server socket per drive of XMEM_PART");
+        std::vector<arb_reader::server> sv;
+        for (size_t d = 0; d < sock.size(); d++) sv.push_back({sock[d], s.ns[d].pci});
+        return std::make_unique<arb_reader>(xmem::env_u64("ARB_TENANT", 0, 0, UINT32_MAX), s.cap, sv, s.o.dev.empty() ? "/dev/xmem" : s.o.dev,
+                                            s.first, s.arm == "arbz", s.arm == "arbz" ? xmem::env_u64("VSEARCH_WAVE", 512, 1, 1024) : 0);
+    }
+    if (s.dev.size() != 1) throw std::runtime_error(s.arm + ": one drive (XMEM_PART)");
     if (s.arm == "cpuq") {
         const unsigned nq = xmem::checked_queues(s.o.queues, 1);
-        if (s.ns.linux_queues < 0 && (s.o.qid.empty() || s.o.qid[0].empty())) throw std::runtime_error("set XMEM_QID: Linux's queue count is unknown");
-        const uint64_t qid0 = s.o.qid.empty() || s.o.qid[0].empty() ? xmem_first_qid(uint32_t(s.ns.linux_queues)) : xmem::u64_in(s.o.qid[0], "XMEM_QID", 1, 0xffff - nq + 1);
-        return std::make_unique<cpuq_reader>(s.ns, s.dev, s.first, s.len, s.cap, uint16_t(qid0), nq,
+        if (s.ns[0].linux_queues < 0 && (s.o.qid.empty() || s.o.qid[0].empty())) throw std::runtime_error("set XMEM_QID: Linux's queue count is unknown");
+        const uint64_t qid0 = s.o.qid.empty() || s.o.qid[0].empty() ? xmem_first_qid(uint32_t(s.ns[0].linux_queues)) : xmem::u64_in(s.o.qid[0], "XMEM_QID", 1, 0xffff - nq + 1);
+        return std::make_unique<cpuq_reader>(s.ns[0], s.dev[0], s.first, s.len, s.cap, uint16_t(qid0), nq,
                                              std::min<unsigned>(xmem::IDS, (depth + nq - 1) / nq), chunk, how, l);
     }
     if (s.arm == "gpu") return std::make_unique<gpu_reader>(s.o, s.cap, depth, s.first);
-    if (s.arm == "arb") {
-        const std::string sock = xmem::env_str("ARB_SOCK");
-        if (sock.empty()) throw std::runtime_error("arb: set ARB_SOCK to arb_server's socket");
-        return std::make_unique<arb_reader>(xmem::env_u64("ARB_TENANT", 0, 0, UINT32_MAX), s.cap, xmem::env_u64("VSEARCH_WAVE", 512, 1, 1024),
-                                            sock, s.ns.pci, s.o.dev.empty() ? "/dev/xmem" : s.o.dev, s.first);
-    }
     throw std::runtime_error("unknown ARM " + s.arm);
 }
 
@@ -144,10 +156,16 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
 // process may not read the partition (an unprivileged arb tenant).
 static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& off, const reader& rd, const setup& s, const layout& l)
 {
-    xmem::arbiter::FdGuard fd(open(s.dev.c_str(), O_RDONLY | O_DIRECT));
-    if (fd.fd < 0 && (errno == EACCES || errno == EPERM)) return -1;
+    std::vector<xmem::arbiter::FdGuard> fd;
+    for (const std::string& d : s.dev) {
+        const int f = open(d.c_str(), O_RDONLY | O_DIRECT), e = errno;
+        if (f < 0 && (e == EACCES || e == EPERM)) return -1;
+        if (f < 0) throw std::runtime_error("check: open " + d + ": " + strerror(e));
+        fd.emplace_back(f);
+    }
+    const size_t from = rd.where() == place::packed ? 1 : s.dev.size();  // vram loaded from the first drive
     std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
-    if (fd.fd < 0 || !page) throw std::runtime_error("check: open " + s.dev);
+    if (!page) throw std::runtime_error("check: host memory");
     std::vector<char> got(l.record);
     int bad = 0;
     unsigned seen = 0;
@@ -155,7 +173,8 @@ static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& 
         if (cand[c] < 0) continue;
         seen++;
         check_rt(cudaMemcpy(got.data(), rd.base() + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
-        bad += pread(fd.fd, page.get(), PAGE, off_t(s.first + l.page_of(uint64_t(cand[c])) * PAGE)) != ssize_t(PAGE) ||
+        const uint64_t pg = l.page_of(uint64_t(cand[c]));
+        bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
                memcmp(page.get() + uint64_t(cand[c]) % l.per_page * l.record, got.data(), l.record);
     }
     return bad;
@@ -163,21 +182,23 @@ static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& 
 
 static int run(int argc, char** argv)
 {
-    if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|skip FIRST LEN");
-    setup s{argv[1], "", xmem::drive_options::from_env(), {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
+    if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|arbz|skip FIRST LEN");
+    setup s{argv[1], xmem::drive_options::from_env(), {}, {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
         if (stat(file.c_str(), &sb) || !S_ISREG(sb.st_mode)) throw std::runtime_error("VSEARCH_FILE: " + file + " is not a regular file");
-        s.dev = file, s.ns.bytes = uint64_t(sb.st_size);
+        s.dev = {file}, s.ns = {xmem::namespace_info{}}, s.ns[0].bytes = uint64_t(sb.st_size);
     } else {
-        const std::vector<std::string> parts = xmem::checked_parts(s.o.parts);
-        if (parts.size() != 1) throw std::runtime_error("set XMEM_PART to the one partition that holds the dataset");
-        s.ns = xmem::probe("/sys", parts[0], s.o.nvme.empty() ? "" : s.o.nvme[0]);
-        s.dev = "/dev/" + parts[0];
+        const std::vector<std::string> parts = xmem::checked_parts(s.o.parts);  // each holds the whole range
+        for (size_t d = 0; d < parts.size(); d++) {
+            s.ns.push_back(xmem::probe("/sys", parts[d], d < s.o.nvme.size() ? s.o.nvme[d] : ""));
+            s.dev.push_back("/dev/" + parts[d]);
+        }
     }
-    if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns.bytes)
-        throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev);
+    for (size_t d = 0; d < s.dev.size(); d++)
+        if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns[d].bytes)
+            throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev[d]);
     const uint64_t synth = xmem::env_u64("VSEARCH_SYNTH", 0, 0, 1u << 18), warm = xmem::env_u64("VSEARCH_WARM", 2, 0, 1u << 20);
     const uint64_t batches = xmem::env_u64("VSEARCH_BATCHES", 10, 1, 1u << 20), nprobe = xmem::env_u64("VSEARCH_NPROBE", 128, 1, 2048);
     const double qps = xmem::env_f64("VSEARCH_QPS", 0, 0), tol = xmem::env_f64("VSEARCH_TOL", 1e-5, 0);

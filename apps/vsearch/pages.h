@@ -44,6 +44,13 @@ inline void make_plan(const int64_t* cand, size_t n, uint64_t ntotal, const layo
     }
 }
 
+// Replicated layout: each of n drives holds the whole range at the same offset, and page pg is read from drive pg % n,
+// into the same slot as with one drive; so any n reads the same bytes and each drive serves about 1/n of a batch.
+inline unsigned drive_of(uint64_t pg, size_t n) { return unsigned(pg % n); }
+
+// The first slot of share r of t contiguous shares of n slots (share t is n): how a reader splits a batch over its rings.
+inline size_t share(size_t n, size_t r, size_t t) { return n * r / t; }
+
 // Where a reader leaves the vectors: in the plan's page slots, one record per distinct id (in id order), or the whole
 // packed range (all vectors resident).
 enum class place { pages, records, packed };

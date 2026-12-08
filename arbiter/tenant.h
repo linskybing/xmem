@@ -31,9 +31,12 @@ struct Tenant {
     double pin_ns = 0, hello_ns = 0;  // opening the node and XMEM_PIN; hello sent to reply received
 };
 
-// Tenant id with an extent of at least min_bytes (rounded up to the VMM granularity, a multiple of GPU_PAGE) pinned
-// through node for controller pci, at socket sockp.
-inline Tenant join(uint32_t id, uint64_t min_bytes, const std::string& sockp, uint32_t pci, const std::string& node)
+// A VMM extent of VRAM: mapped here and exported as an fd. One extent may be pinned for several controllers, one join
+// per drive, so several servers read into the same memory.
+struct Vram { CUdeviceptr va = 0; uint64_t bytes = 0; int fd = -1; };
+
+// At least min_bytes, rounded up to the VMM granularity (a multiple of GPU_PAGE).
+inline Vram p2p_alloc(uint64_t min_bytes)
 {
     CUdevice cd;
     if (cuCtxGetDevice(&cd)) throw std::runtime_error("CUDA context");
@@ -41,13 +44,23 @@ inline Tenant join(uint32_t id, uint64_t min_bytes, const std::string& sockp, ui
     size_t gran = 0;
     if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) || !gran || gran % GPU_PAGE)
         throw std::runtime_error("VMM allocation granularity");
-    Tenant t;
-    const uint64_t bytes = (min_bytes + gran - 1) / gran * gran;
-    CUmemGenericAllocationHandle h; int vfd;
-    if (cuMemCreate(&h, bytes, &prop, 0)) throw std::runtime_error("cuMemCreate");
-    if (cuMemExportToShareableHandle(&vfd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("export");
+    Vram v;
+    v.bytes = (min_bytes + gran - 1) / gran * gran;
+    CUmemGenericAllocationHandle h;
+    if (cuMemCreate(&h, v.bytes, &prop, 0)) throw std::runtime_error("cuMemCreate");
+    if (cuMemExportToShareableHandle(&v.fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) throw std::runtime_error("export");
     CUmemAccessDesc acc{{CU_MEM_LOCATION_TYPE_DEVICE, cd}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-    if (cuMemAddressReserve(&t.va, bytes, 0, 0, 0) || cuMemMap(t.va, bytes, 0, h, 0) || cuMemSetAccess(t.va, bytes, &acc, 1)) throw std::runtime_error("map");
+    if (cuMemAddressReserve(&v.va, v.bytes, 0, 0, 0) || cuMemMap(v.va, v.bytes, 0, h, 0) || cuMemSetAccess(v.va, v.bytes, &acc, 1)) throw std::runtime_error("map");
+    return v;
+}
+
+// Tenant id with extent v pinned through node for controller pci, at socket sockp.
+inline Tenant join(uint32_t id, const Vram& v, const std::string& sockp, uint32_t pci, const std::string& node)
+{
+    Tenant t;
+    t.va = v.va;
+    const uint64_t bytes = v.bytes;
+    const int vfd = v.fd;
     const double p0 = cli::now_ns();
     const int xfd = open(node.c_str(), O_RDWR);
     std::vector<uint64_t> vb(bytes / GPU_PAGE);  // the pin's addresses; the server reads its own copy from the kernel
@@ -70,6 +83,12 @@ inline Tenant join(uint32_t id, uint64_t min_bytes, const std::string& sockp, ui
     char go;
     if (recv(t.sock, &go, 1, MSG_WAITALL) != 1) throw std::runtime_error("no start");
     return t;
+}
+
+// Tenant id with an extent of its own of at least min_bytes.
+inline Tenant join(uint32_t id, uint64_t min_bytes, const std::string& sockp, uint32_t pci, const std::string& node)
+{
+    return join(id, p2p_alloc(min_bytes), sockp, pci, node);
 }
 
 }  // namespace xmem::arbiter

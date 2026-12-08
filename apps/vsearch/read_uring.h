@@ -1,7 +1,10 @@
-// Arm ii-a, Linux best practice: io_uring O_DIRECT reads of the partition into pinned host RAM, registered file and
-// buffer (plain reads when the buffer exceeds RLIMIT_MEMLOCK), completions by interrupt (no poll queues needed),
-// sqpoll: a kernel thread takes the submissions; then the staged copy to VRAM (host_staging.h). Reads only: the partition is opened O_RDONLY (O_EXCL: refused while mounted;
-// a regular file is opened without it, O_EXCL without O_CREAT being defined for block devices only).
+// Arm ii-a, Linux best practice: io_uring O_DIRECT reads of the drives into pinned host RAM, then the staged copy to VRAM
+// (host_staging.h). Knobs, so the arm can be tuned to its best: rings (one thread each, a contiguous share of the batch's
+// slots), entries per ring, completions by interrupt or polled (IOPOLL: the drive's poll queues), SQPOLL (a kernel thread
+// takes the submissions), registered buffer or plain reads (registration falls back to plain reads over RLIMIT_MEMLOCK).
+// Several drives: the replicated layout (pages.h drive_of), every drive's file registered in every ring. Reads only: each
+// drive opened O_RDONLY (O_EXCL: refused while mounted; a regular file is opened without it, O_EXCL without O_CREAT being
+// defined for block devices only).
 #pragma once
 #include <fcntl.h>
 #include <liburing.h>
@@ -12,7 +15,11 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "cuda_raii.h"
 #include "host_staging.h"
@@ -22,66 +29,96 @@ namespace vsearch {
 
 class uring_reader : public reader {
 public:
-    // dev: the partition; first: the range's first byte; depth: reads in flight
-    uring_reader(const std::string& dev, uint64_t first, size_t pages, unsigned depth, bool sqpoll, uint32_t chunk, place how, const layout& l)
-        : st_(pages, chunk, how, l), fd_(open(dev.c_str(), O_RDONLY | O_DIRECT | (is_block(dev) ? O_EXCL : 0))), first_(first), depth_(depth)
+    struct knobs { unsigned depth = 256, rings = 1; bool iopoll = false, sqpoll = false, fixed = true; };
+    // devs: the drives (or one regular file); first: the range's first byte on each
+    uring_reader(const std::vector<std::string>& devs, uint64_t first, size_t pages, const knobs& k, uint32_t chunk, place how, const layout& l)
+        : st_(pages, chunk, how, l), first_(first), depth_(k.depth)
     {
-        if (fd_.fd < 0) throw std::runtime_error("open " + dev + " (O_EXCL): " + strerror(errno));
-        io_uring_params p{};
-        p.flags = sqpoll ? IORING_SETUP_SQPOLL : 0;
-        if (int e = io_uring_queue_init_params(depth, &ring_, &p)) throw std::runtime_error(std::string("io_uring setup: ") + strerror(-e));
-        up_ = true;
+        std::vector<int> fds;  // registered in every ring; fd_ closes them
+        for (const std::string& d : devs) {
+            const int f = open(d.c_str(), O_RDONLY | O_DIRECT | (is_block(d) ? O_EXCL : 0));
+            if (f < 0) throw std::runtime_error("open " + d + " (O_EXCL): " + strerror(errno));
+            fd_.emplace_back(f), fds.push_back(f);
+        }
         const iovec iov{st_.host(), pages * PAGE};
-        if (int e = io_uring_register_files(&ring_, &fd_.fd, 1)) throw std::runtime_error(std::string("io_uring files: ") + strerror(-e));
-        if (int e = io_uring_register_buffers(&ring_, &iov, 1); e == -ENOMEM) {  // over RLIMIT_MEMLOCK without CAP_IPC_LOCK
-            fixed_ = false;
-            fprintf(stderr, "vsearch: uring: buffer not registered (RLIMIT_MEMLOCK); plain reads, pages pinned per read\n");
-        } else if (e) {
-            throw std::runtime_error(std::string("io_uring buffers: ") + strerror(-e));
+        for (unsigned r = 0; r < k.rings; r++) {
+            rings_.push_back(std::make_unique<ring>(fds, iov, k));
+            if (rings_.back()->fixed != rings_[0]->fixed) throw std::runtime_error("uring: rings differ in buffer registration (RLIMIT_MEMLOCK)");
         }
     }
-    ~uring_reader() override { if (up_) io_uring_queue_exit(&ring_); }
-    uring_reader(const uring_reader&) = delete;
-    uring_reader& operator=(const uring_reader&) = delete;
-
     place where() const override { return st_.where(); }
     const char* base() const override { return st_.vram(); }
     void read(const plan& p, const uint64_t*) override
     {
         st_.begin(p);
-        const size_t n = p.page.size();
-        unsigned out = 0;
-        for (size_t next = 0, done = 0; done < n;) {
-            for (; next < n && out < depth_; next++, out++) {  // out < depth: the SQ has a free entry
-                io_uring_sqe* e = io_uring_get_sqe(&ring_);
-                if (fixed_) io_uring_prep_read_fixed(e, 0, st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE, 0);
-                else io_uring_prep_read(e, 0, st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE);
-                e->flags |= IOSQE_FIXED_FILE;
-                io_uring_sqe_set_data64(e, next);
-            }
-            if (int e = io_uring_submit_and_wait(&ring_, 1); e < 0) throw std::runtime_error(std::string("io_uring submit: ") + strerror(-e));
-            io_uring_cqe* c[64];
-            for (unsigned got; (got = io_uring_peek_batch_cqe(&ring_, c, 64)) > 0;) {
-                for (unsigned i = 0; i < got; i++) {
-                    if (c[i]->res != int(PAGE)) throw std::runtime_error("io_uring: a page read failed or came back short");
-                    st_.landed(io_uring_cqe_get_data64(c[i]));
-                }
-                io_uring_cq_advance(&ring_, got);
-                out -= got, done += got;
-            }
+        const size_t n = p.page.size(), t = rings_.size();
+        if (t == 1) {
+            slice(*rings_[0], p, 0, n);
+        } else {  // shortcut: threads start per batch (~10-20 us each); a persistent pool if a small batch wants several rings
+            std::vector<std::exception_ptr> err(t);
+            std::vector<std::thread> th;
+            try {
+                for (size_t r = 0; r < t; r++)
+                    th.emplace_back([&, r] { try { slice(*rings_[r], p, share(n, r, t), share(n, r + 1, t)); } catch (...) { err[r] = std::current_exception(); } });
+            } catch (...) { for (std::thread& x : th) x.join(); throw; }
+            for (std::thread& x : th) x.join();
+            for (const std::exception_ptr& e : err) if (e) std::rethrow_exception(e);
         }
         host_bytes = st_.finish();
         drive_bytes = n * PAGE;
     }
 
 private:
+    struct ring {  // one io_uring with every drive's file and the slots' host buffer registered
+        io_uring r{};
+        bool fixed;
+        ring(const std::vector<int>& fds, const iovec& iov, const knobs& k) : fixed(k.fixed)
+        {
+            io_uring_params p{};
+            p.flags = (k.sqpoll ? IORING_SETUP_SQPOLL : 0) | (k.iopoll ? IORING_SETUP_IOPOLL : 0);
+            if (int e = io_uring_queue_init_params(k.depth, &r, &p)) throw std::runtime_error(std::string("io_uring setup: ") + strerror(-e));
+            int e = io_uring_register_files(&r, fds.data(), unsigned(fds.size()));
+            if (!e && fixed && (e = io_uring_register_buffers(&r, &iov, 1)) == -ENOMEM) {  // over RLIMIT_MEMLOCK without CAP_IPC_LOCK
+                fixed = false, e = 0;
+                fprintf(stderr, "vsearch: uring: buffer not registered (RLIMIT_MEMLOCK); plain reads, pages pinned per read\n");
+            }
+            if (e) { io_uring_queue_exit(&r); throw std::runtime_error(std::string("io_uring files / buffers: ") + strerror(-e)); }
+        }
+        ~ring() { io_uring_queue_exit(&r); }
+        ring(const ring&) = delete;
+        ring& operator=(const ring&) = delete;
+    };
+    // Slots [lo, hi) of the plan through ring g, at most depth reads in flight.
+    void slice(ring& g, const plan& p, size_t lo, size_t hi)
+    {
+        unsigned out = 0;
+        for (size_t next = lo, done = lo; done < hi;) {
+            for (; next < hi && out < depth_; next++, out++) {  // out < depth: the SQ has a free entry
+                io_uring_sqe* e = io_uring_get_sqe(&g.r);
+                const unsigned d = drive_of(p.page[next], fd_.size());
+                if (g.fixed) io_uring_prep_read_fixed(e, int(d), st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE, 0);
+                else io_uring_prep_read(e, int(d), st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE);
+                e->flags |= IOSQE_FIXED_FILE;
+                io_uring_sqe_set_data64(e, next);
+            }
+            if (int e = io_uring_submit_and_wait(&g.r, 1); e < 0) throw std::runtime_error(std::string("io_uring submit: ") + strerror(-e));
+            io_uring_cqe* c[64];
+            for (unsigned got; (got = io_uring_peek_batch_cqe(&g.r, c, 64)) > 0;) {
+                for (unsigned i = 0; i < got; i++) {
+                    if (c[i]->res != int(PAGE)) throw std::runtime_error("io_uring: a page read failed or came back short");
+                    st_.landed(io_uring_cqe_get_data64(c[i]));
+                }
+                io_uring_cq_advance(&g.r, got);
+                out -= got, done += got;
+            }
+        }
+    }
     static bool is_block(const std::string& dev) { struct stat sb; return !stat(dev.c_str(), &sb) && S_ISBLK(sb.st_mode); }
     host_staging st_;
-    xmem::arbiter::FdGuard fd_;
+    std::vector<xmem::arbiter::FdGuard> fd_;
+    std::vector<std::unique_ptr<ring>> rings_;  // after st_: unregistered before the buffer goes
     uint64_t first_;
     unsigned depth_;
-    io_uring ring_{};
-    bool up_ = false, fixed_ = true;
 };
 
 }  // namespace vsearch

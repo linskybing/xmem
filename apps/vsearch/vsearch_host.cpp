@@ -3,6 +3,7 @@
 //                                count goes to stderr. It writes only stdout: the caller puts the pages in place.
 //   vsearch_host --selftest      the packing, the page list and its way back to every candidate, and recall scoring on
 //                                a tiny synthetic dataset, each with a case that must fail (make check-host)
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -98,6 +99,40 @@ static int selftest()
     check(first == std::vector<uint32_t>{0, 5, 10}, "chunks of one page: ids 2..9, then 20..24");
     chunk_firsts(p, 2, first);
     check(first == std::vector<uint32_t>{0, 10}, "a chunk of two pages holds all ids");
+
+    puts("drives");  // replicated layout: every drive holds the packed range; page pg from drive pg % n, into slot j
+    std::vector<int64_t> all(n);  // one query whose candidates are every id: pages 0, 1, 2
+    for (uint64_t id = 0; id < n; id++) all[id] = int64_t(n - 1 - id);
+    plan pa;
+    make_plan(all.data(), all.size(), n, l, pa);
+    std::vector<uint64_t> offa;
+    offsets(pa, l, place::pages, offa);
+    const auto read_all = [&](const std::vector<std::vector<char>>& drive, std::vector<size_t>& served) {
+        std::vector<char> got_slots(pa.page.size() * PAGE);
+        served.assign(drive.size(), 0);
+        for (size_t j = 0; j < pa.page.size(); j++) {
+            const unsigned d = drive_of(pa.page[j], drive.size());
+            served[d]++;
+            memcpy(&got_slots[j * PAGE], &drive[d][pa.page[j] * PAGE], PAGE);
+        }
+        return wrong(pa, all, offa, got_slots.data(), l);
+    };
+    for (size_t nd : {size_t(1), size_t(2), size_t(3), size_t(4)}) {
+        std::vector<std::vector<char>> drive(nd, packed);
+        std::vector<size_t> served, want(nd, 0);
+        for (uint64_t pg : pa.page) want[pg % nd]++;
+        check(read_all(drive, served) == 0 && served == want,
+              ("n = " + std::to_string(nd) + ": each page read once, from drive page % n; every candidate finds its vector").c_str());
+        drive[drive_of(1, nd)].assign(packed.size(), 0);  // negative control: the drive that serves page 1 lacks the data
+        check(read_all(drive, served) > 0, ("n = " + std::to_string(nd) + ", negative control: a drive without the data is seen").c_str());
+    }
+    bool cover = true;
+    for (size_t nn : {size_t(0), size_t(1), size_t(7), size_t(60000), size_t(262144) * 1024})
+        for (size_t t = 1; t <= 16; t++) {
+            cover = cover && share(nn, 0, t) == 0 && share(nn, t, t) == nn;
+            for (size_t r = 0; r < t; r++) cover = cover && share(nn, r, t) <= share(nn, r + 1, t) && share(nn, r + 1, t) - share(nn, r, t) <= nn / t + 1;
+        }
+    check(cover, "ring shares cover every slot once, in order, sizes within one");
 
     puts("recall");
     const uint32_t truth_id[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};

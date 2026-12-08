@@ -2,9 +2,11 @@
 // slots goes to VRAM as soon as all its pages are in, so the copies overlap the reads. Copied whole (place::pages), or
 // only the vectors the batch needs, one record per distinct id (place::records: GustANN's selected-record rule,
 // re-implemented as a rule only). host_bytes counts payload written into or read from host RAM: the drive's pages,
-// the copy's reads and, for records, the gather's reads and writes.
+// the copy's reads and, for records, the gather's reads and writes. landed() may be called from several threads (the
+// count per chunk is atomic, so the thread that lands a chunk's last page copies it).
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -33,16 +35,19 @@ public:
     void begin(const plan& p)
     {
         p_ = &p;
-        left_.resize((p.page.size() + chunk_ - 1) / chunk_);
-        for (size_t c = 0; c < left_.size(); c++) left_[c] = uint32_t(std::min<size_t>(chunk_, p.page.size() - c * chunk_));
+        chunks_ = (p.page.size() + chunk_ - 1) / chunk_;
+        if (chunks_ > room_) left_.reset(new std::atomic<uint32_t>[room_ = chunks_]);
+        for (size_t c = 0; c < chunks_; c++) left_[c] = uint32_t(std::min<size_t>(chunk_, p.page.size() - c * chunk_));
         if (how_ == place::records) chunk_firsts(p, chunk_, first_);
     }
     // Slot j's page is in host RAM.
     void landed(uint64_t j)
     {
         const size_t c = j / chunk_;
-        if (j >= p_->page.size() || !left_[c]) throw std::logic_error("host staging: a page landed twice or outside the plan");
-        if (--left_[c]) return;
+        if (j >= p_->page.size()) throw std::logic_error("host staging: a page landed outside the plan");
+        const uint32_t was = left_[c].fetch_sub(1, std::memory_order_acq_rel);  // acq_rel: the chunk's other pages are seen
+        if (!was) throw std::logic_error("host staging: a page landed twice");
+        if (was > 1) return;
         if (how_ == place::pages) {
             copy(vram_.ptr + c * chunk_ * PAGE, host_.get() + c * chunk_ * PAGE, std::min<size_t>(chunk_, p_->page.size() - c * chunk_) * PAGE);
             return;
@@ -54,7 +59,7 @@ public:
     // Every page landed: waits for the copies; returns the payload bytes through host RAM.
     uint64_t finish()
     {
-        for (uint32_t n : left_) if (n) throw std::logic_error("host staging: pages missing at the end of a read");
+        for (size_t c = 0; c < chunks_; c++) if (left_[c]) throw std::logic_error("host staging: pages missing at the end of a read");
         xmem::arbiter::check_cu(cuStreamSynchronize(stream_.s), "staged copy to VRAM");
         const uint64_t pages = p_->page.size() * PAGE, records = p_->id.size() * uint64_t(l_.record);
         return how_ == place::pages ? 2 * pages : pages + 3 * records;
@@ -74,7 +79,9 @@ private:
     xmem::arbiter::PinnedHostGuard<char> records_;
     xmem::arbiter::RtDeviceMem<char> vram_;
     xmem::arbiter::StreamGuard stream_;
-    std::vector<uint32_t> left_, first_;
+    std::unique_ptr<std::atomic<uint32_t>[]> left_;  // pages still out, per chunk of this batch
+    size_t chunks_ = 0, room_ = 0;
+    std::vector<uint32_t> first_;
 };
 
 }  // namespace vsearch
