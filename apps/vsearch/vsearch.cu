@@ -26,6 +26,7 @@
 //      XMEM_QUEUES, XMEM_QID, XMEM_NVME, XMEM_DEV (a claim's node: gpu's queues, arb's pin), ARB_SOCK (arb: one socket per
 //      drive, in XMEM_PART's order), ARB_TENANT (0),
 //      XMEM_LAT_DUMP (the batch latencies, us; bench/latency.h)
+// stderr: window_start_epoch S (wall clock, s) when the first measured batch starts
 // Stage clocks (host steady clock, each ends with the GPU idle): search = FAISS search on queries already in VRAM
 // into VRAM; pages = candidates to the host, the page list and offsets (pages.h), both to VRAM; read = the arm, until
 // its data are visible to kernels (staged copies done; gpu: the GPU write flush where needed; arb: the server flushes
@@ -247,7 +248,10 @@ static int run(int argc, char** argv)
     uint64_t pages = 0, drive = 0, host = 0;
     printf("batch\tarrival_ms\tstart_ms\tsearch_ms\tpages_ms\tread_ms\trerank_ms\ttotal_ms\tlatency_ms\tpages\tdrive_bytes\thost_bytes\trecall_id\trecall_tie\n");
     for (uint64_t k = 0; k < warm + batches; k++) {
-        if (k == warm) t0 = now_ms();
+        if (k == warm) {  // the window's start on the wall clock: the harness aligns its 100 ms GPU / CPU / DRAM ticks with it
+            t0 = now_ms();
+            fprintf(stderr, "window_start_epoch %.6f\n", std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
+        }
         const uint64_t qb = synth ? 0 : k % (queries.n / b);  // the batch's block of queries
         if (synth) for (int64_t& c : cand) c = int64_t(rng() % ntotal);
         const double arrival = k >= warm && qps > 0 ? t0 + double(k - warm) * b * 1e3 / qps : now_ms();
