@@ -36,6 +36,7 @@ namespace {
 using namespace xmem::arbiter;
 
 static std::atomic<int> g_fails{0};
+static uint64_t g_seed = 0;  // --seed: XORed into every fixed seed so soak runs explore new schedules
 
 void check_cond(bool ok, const char* msg)
 {
@@ -398,7 +399,7 @@ void test_wfq_differential_fuzz(bool torture)
 
     const unsigned rounds = torture ? 800u : 220u;
     const std::vector<size_t> k_vals = {1u, 2u, 7u, 32u, 33u, 64u, 65u, 128u, 256u};
-    uint64_t seed = 0x123456789abcdef0ULL;
+    uint64_t seed = 0x123456789abcdef0ULL ^ g_seed;
 
     for (size_t K : k_vals) {
         std::vector<double> ws(K);
@@ -518,7 +519,7 @@ void test_wraparound_and_corrupt_rings()
         cpl->head.store(UINT64_MAX - 7ULL, std::memory_order_relaxed);
         cpl->tail.store(UINT64_MAX - 7ULL, std::memory_order_relaxed);
 
-        std::mt19937_64 rng(0xbeefULL);
+        std::mt19937_64 rng(0xbeefULL ^ g_seed);
         uint64_t next_tag = 1000, expect_tag = 1000;
         for (unsigned wave = 0; wave < 80; ++wave) {
             std::vector<uint64_t> seqs, tags;
@@ -616,7 +617,7 @@ void run_stager_mode(unsigned K, unsigned per_tenant, bool ordered)
     cfg.depth = 256;
     cfg.classes = {{0x02, 131072, 100.0, 0.01}, {0x01, 131072, 200.0, 0.02}};
     Wfq q(cfg, std::vector<double>(K, 1.0));
-    AdversarialOooIssuer is(0x98765ULL + K * 17ULL + (ordered ? 1ULL : 0ULL));
+    AdversarialOooIssuer is((0x98765ULL + K * 17ULL + (ordered ? 1ULL : 0ULL)) ^ g_seed);
     for (unsigned i = 0; i < per_tenant; i += 29) is.hold_tag(i, 12);
 
     std::vector<TenantStats> st(K);
@@ -680,7 +681,7 @@ void test_stager_and_commit_ooo_torture(bool torture)
 class VerifiedMemIssuer : public Issuer {
 public:
     VerifiedMemIssuer(std::vector<uint8_t>& ssd, std::vector<uint8_t>& vram, const Extents& ex, bool ooo = false)
-        : ssd_(ssd), vram_(vram), ex_(ex), ooo_(ooo), rng_(0x7777ULL) {}
+        : ssd_(ssd), vram_(vram), ex_(ex), ooo_(ooo), rng_(0x7777ULL ^ g_seed) {}
 
     bool submit(const Cmd& c, double) override
     {
@@ -863,7 +864,7 @@ void test_flush_hold_invariants(bool torture)
     uint64_t total_sent = 0, total_reaped = 0, next_gen = 1, flushed_gen = 0, flushes = 0;
     unsigned in_flight = 0;
     double now_ns = 0.0;
-    std::mt19937_64 rng(0x5151ULL);
+    std::mt19937_64 rng(0x5151ULL ^ g_seed);
 
     const unsigned steps = torture ? 200000u : 25000u;
     for (unsigned step = 0; step < steps; ++step) {
@@ -1377,6 +1378,7 @@ int entry(int argc, char** argv)
         const std::string a = argv[i];
         if (a == "--torture") torture = true;
         else if (a == "--ceiling") ceiling = true;
+        else if (a == "--seed" && i + 1 < argc) g_seed = std::stoull(argv[++i], nullptr, 0);
         else throw std::invalid_argument("unknown arg: " + a);
     }
 

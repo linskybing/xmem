@@ -8,6 +8,12 @@
 //        XMEM_LAT_DUMP.ID.t, each sample's completion time in ms since the window start, float32, same order),
 //      ARB_VERIFY (0; K: after the window, K more reads (OP r only), each into its own place of the extent, compared with
 //      pread(O_DIRECT) of the same bytes of ARB_PART, which needs read access to it; the server counts them in its totals)
+//      ARB_VERIFY_ALL (0; 1, OP r: EVERY read checked on the GPU against pattern.h, written beforehand to [0, ARB_PATTERN_MiB)
+//        of ARB_PART by pattern_fill; reads go to the extent's slots in order, a slot group is checked once all its reads are
+//        back and is zeroed by the check, so a read that never lands fails; uses SMs, so it is a correctness run, not a rate)
+//      ARB_OOB (0; 1: every LBA past the tenant's range, 2: every destination past its extent, 3: another tenant's extent
+//        (id XOR 1), 4: an LBA whose end wraps past 2^64; each must be refused:
+//        exit 0 only if no request was served)
 //      ARB_RATE_GBPS (0: unpaced; X: request k is not sent before start + k x BYTES / X, so the rate is at most X GB/s,
 //        N still bounding what is outstanding)
 // OP w: the extent is first filled with a pattern that differs every 8 bytes and is never zero, so every block written is
@@ -16,11 +22,14 @@
 //   pin_ms: opening the node and XMEM_PIN; hello_ms: hello sent to reply received (the server's import, adopt and rings)
 //   latency (qd only): push to pop on the tenant's clock, closed loop
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
+//   then, with ARB_OOB: oob,ID,mode,refused,served
+//   then, with ARB_VERIFY_ALL: verify_all,ID,reads_checked,failed_reads,bad_words
 //   then, with ARB_VERIFY: verify,ID,reads,bad   (bad: reads that failed or whose bytes in VRAM differ from the drive's)
 #include <cuda.h>
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -29,6 +38,7 @@
 #include "../bench/latency.h"
 #include "cli.h"
 #include "extent.h"
+#include "pattern.h"
 #include "tenant.h"
 #include "xmem/main.h"
 
@@ -66,6 +76,82 @@ static unsigned verify(XRings& r, int sock, unsigned out, int fd, CUdeviceptr va
     return bad;
 }
 
+// Every word of n contiguous slots against the pattern at its partition offset, then zeroed; lba ~0: a failed read, skipped.
+__global__ void check_slots(uint64_t* base, const uint64_t* lba, unsigned n, uint32_t words, uint64_t lba_bytes, uint64_t lo,
+                            unsigned long long* bad)
+{
+    for (uint64_t i = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x; i < uint64_t(n) * words; i += uint64_t(gridDim.x) * blockDim.x) {
+        const uint64_t s = i / words, w = i % words;
+        if (lba[s] == ~0ull) continue;
+        if (base[i] != pattern_word(lo + lba[s] * lba_bytes + w * 8)) atomicAdd(bad, 1ull);
+        base[i] = 0;
+    }
+}
+
+// ARB_VERIFY_ALL: the extent's slots in G groups; tag t goes to slot t % slots. A group is reissued only after its check ran.
+class FullCheck {
+public:
+    static constexpr unsigned G = 4;
+    FullCheck(CUdeviceptr va, uint64_t slots, uint32_t bytes, const Reply& rp)
+        : va_(va), g_(slots / G), bytes_(bytes), lba_bytes_(rp.lba), lo_(rp.lo), lba_(slots)
+    {
+        if (g_ == 0) throw std::runtime_error("ARB_VERIFY_ALL: the extent holds fewer than 4 requests");
+        if (cuStreamCreate(&st_, CU_STREAM_NON_BLOCKING) || cuMemAlloc(&lba_d_, slots * 8) || cuMemAlloc(&bad_d_, 8) || cuMemsetD8(bad_d_, 0, 8) ||
+            cuMemsetD8(va, 0, slots * bytes) || cuCtxSynchronize())
+            throw std::runtime_error("ARB_VERIFY_ALL: stream / memory");
+        for (auto& e : ev_) if (cuEventCreate(&e, CU_EVENT_DISABLE_TIMING)) throw std::runtime_error("ARB_VERIFY_ALL: event");
+    }
+    uint64_t slot(uint64_t tag) const { return tag % (g_ * G); }
+    // May tag be issued? At a group's first slot the group's previous check must be finished.
+    bool may_issue(uint64_t tag)
+    {
+        const unsigned k = unsigned(slot(tag) / g_);
+        if (slot(tag) % g_ || !busy_[k]) return true;
+        const CUresult q = cuEventQuery(ev_[k]);
+        if (q == CUDA_ERROR_NOT_READY) return false;
+        if (q != CUDA_SUCCESS) throw std::runtime_error("ARB_VERIFY_ALL: check kernel failed");
+        busy_[k] = false;
+        return true;
+    }
+    void issued(uint64_t tag, uint64_t lba) { lba_[slot(tag)] = lba; }
+    void completed(uint64_t tag, bool ok)
+    {
+        const unsigned k = unsigned(slot(tag) / g_);
+        if (!ok) lba_[slot(tag)] = ~0ull, failed_++;
+        if (++done_[k] == g_) launch(k, g_);
+    }
+    // After every outstanding read is back: the groups that were only partly issued.
+    void finish()
+    {
+        for (unsigned k = 0; k < G; k++)
+            if (done_[k]) launch(k, unsigned(done_[k]));  // reads fill a group from its first slot, so these are slots 0..done-1
+        unsigned long long bad = 0;
+        if (cuStreamSynchronize(st_) || cuMemcpyDtoH(&bad, bad_d_, 8)) throw std::runtime_error("ARB_VERIFY_ALL: result");
+        bad_ = bad;
+    }
+    unsigned long long checked = 0, failed_ = 0, bad_ = 0;
+
+private:
+    void launch(unsigned k, unsigned n)
+    {
+        const uint64_t first = uint64_t(k) * g_;
+        if (cuMemcpyHtoDAsync(lba_d_ + first * 8, &lba_[first], n * 8ull, st_)) throw std::runtime_error("ARB_VERIFY_ALL: copy");
+        check_slots<<<256, 256, 0, (cudaStream_t)st_>>>((uint64_t*)(va_ + first * bytes_), (const uint64_t*)(lba_d_ + first * 8), n,
+                                                       bytes_ / 8, lba_bytes_, lo_, (unsigned long long*)bad_d_);
+        if (cudaGetLastError() != cudaSuccess || cuEventRecord(ev_[k], st_)) throw std::runtime_error("ARB_VERIFY_ALL: launch");
+        busy_[k] = true, done_[k] = 0, checked += n;
+    }
+    CUdeviceptr va_, lba_d_ = 0, bad_d_ = 0;
+    uint64_t g_;
+    uint32_t bytes_;
+    uint64_t lba_bytes_, lo_;
+    std::vector<uint64_t> lba_;
+    CUstream st_ = nullptr;
+    CUevent ev_[G]{};
+    bool busy_[G]{};
+    uint64_t done_[G]{};
+};
+
 static int run(int argc, char** argv)
 {
     if (argc != 8) throw std::runtime_error("usage: arb_tenant ID greedy|qd r|w BYTES N LBA_SPAN_GiB SECONDS");
@@ -87,6 +173,10 @@ static int run(int argc, char** argv)
     const unsigned nv = xmem::env_u64("ARB_VERIFY", 0, 0, std::min<uint64_t>(XRING - 1, ext / bytes));
     const int dfd = nv ? open(("/dev/" + part).c_str(), O_RDONLY | O_DIRECT) : -1;
     if (nv && (op != 0x02 || dfd < 0)) throw std::runtime_error("ARB_VERIFY: OP r, and read access to /dev/" + part);
+    const bool all = xmem::env_u64("ARB_VERIFY_ALL", 0, 0, 1);
+    const unsigned oob = xmem::env_u64("ARB_OOB", 0, 0, 4);
+    if (oob && (all || nv)) throw std::runtime_error("ARB_OOB: without the checks");
+    if (all && (op != 0x02 || nv)) throw std::runtime_error("ARB_VERIFY_ALL: OP r, without ARB_VERIFY");
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
@@ -94,6 +184,8 @@ static int run(int argc, char** argv)
     XRings* r = tn.r;
     const Reply& rp = tn.rp;
     const int s = tn.sock;
+    if (all && rp.lo + span > (xmem::env_u64("ARB_PATTERN_MiB", 4096, 1) << 20)) throw std::runtime_error("ARB_VERIFY_ALL: span beyond the pattern");
+    std::unique_ptr<FullCheck> fc(all ? new FullCheck(tn.va, ext / bytes, bytes, rp) : nullptr);
 
     if (op == 0x01) {  // never-zero pattern: an odd constant times the word's position
         std::vector<uint64_t> fill(ext / sizeof(uint64_t));
@@ -108,21 +200,29 @@ static int run(int argc, char** argv)
     const double wall_m0 = std::chrono::duration<double, std::nano>(std::chrono::system_clock::now().time_since_epoch()).count() + (m0 - cli::now_ns());
     unsigned out = 0;
     uint64_t tag = 0;
-    unsigned long long done = 0, rejected = 0;
+    unsigned long long done = 0, rejected = 0, served = 0;
     double last = 0, gap = 0;
     while (cli::now_ns() < m1) {
         const uint64_t tag0 = tag;
         while (out < n && (gap_ns == 0 || cli::now_ns() >= t0 + double(tag) * gap_ns)) {
-            Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, tn.extent, bytes, op};
+            if (fc && !fc->may_issue(tag)) break;
+            Req q{tag, rng() % slots * bytes / rp.lba, fc ? fc->slot(tag) * bytes : rng() % offs * bytes, tn.extent, bytes, op};
+            if (oob == 1) q.lba += span / rp.lba;
+            if (oob == 2) q.offset += ext;
+            if (oob == 3) q.extent ^= 1;
+            if (oob == 4) q.lba = ~0ull - 1;
             sent[tag % XRING] = cli::now_ns();
             if (!r->req.push(q)) break;
+            if (fc) fc->issued(tag, q.lba);
             tag++, out++;
         }
         if (tag != tag0) wake(*r, s);  // a system call only if the server announced it sleeps
         for (Cpl c; r->cpl.pop(c);) {
             out--;
             const double t = cli::now_ns();
+            if (fc) fc->completed(c.tag, !c.status);
             if (c.status == REJECTED || c.status) { rejected++; continue; }
+            served++;
             if (t < m0) continue;
             if (last > 0) gap = std::max(gap, t - last);
             last = t, done++;
@@ -131,6 +231,13 @@ static int run(int argc, char** argv)
                 at.add(float((t - m0) / 1e6));
             }
         }
+    }
+    if (fc) {  // the reads still out, then the last partial groups
+        for (const double end = cli::now_ns() + xmem::TIMEOUT_NS; out;) {
+            for (Cpl c; out && r->cpl.pop(c); out--) fc->completed(c.tag, !c.status);
+            if (cli::now_ns() > end) throw std::runtime_error("ARB_VERIFY_ALL: reads not completed in time");
+        }
+        fc->finish();
     }
     const unsigned bad = nv ? verify(*r, s, out, dfd, tn.va, rp, tn.extent, bytes, slots, nv, rng, tag) : 0;
     const std::string dump = xmem::env_str("XMEM_LAT_DUMP");  // one file per tenant: several run at once
@@ -142,7 +249,10 @@ static int run(int argc, char** argv)
     printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes,
            done, rate, rate * bytes / 1e9, pc.p50, pc.p99, pc.p999, gap / 1e6, rejected);
     if (nv) printf("verify,%u,%u,%u\n", id, nv, bad);
-    return bad ? 1 : 0;  // closing the socket tells the server this tenant is gone
+    if (oob) printf("oob,%u,%u,%llu,%llu\n", id, oob, rejected, served);
+    if (oob) return served == 0 && rejected > 0 ? 0 : 1;
+    if (fc) printf("verify_all,%u,%llu,%llu,%llu\n", id, fc->checked, fc->failed_, fc->bad_);
+    return bad || (fc && (fc->failed_ || fc->bad_)) ? 1 : 0;  // closing the socket tells the server this tenant is gone
 }
 
 int main(int argc, char** argv) { return xmem::guarded("arb_tenant", run, argc, argv); }
