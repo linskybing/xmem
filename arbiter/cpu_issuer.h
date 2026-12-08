@@ -129,7 +129,8 @@ public:
     unsigned reap(Done* out, unsigned max, double now_ns) override
     {
         if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));  // no flush to share: none held
-        return hold_.reap(out, max, now_ns, flushes_ ? flush_ns_ / flushes_ : 0, in_flight_,
+        const double hold = hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0;  // default: one mean flush
+        return hold_.reap(out, max, now_ns, hold, in_flight_,
                           [&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });
     }
     // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
@@ -168,6 +169,8 @@ public:
     // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
     // completion before its data have landed.
     void skip_flush_for_timing() { timing_only_ = true; }
+    // How long the oldest held completion may wait for others to share its flush (default: one mean flush time).
+    void hold_for(double ns) { hold_ns_ = ns; }
     bool needs_flush() const { return flush_; }
     unsigned long long flushes() const { return flushes_; }
     double flush_ns() const { return flush_ns_; }
@@ -266,6 +269,7 @@ private:
     unsigned depth_, next_ = 0, errors_ = 0, in_flight_ = 0;
     unsigned long long taken_ = 0;
     FlushHold hold_;
+    double hold_ns_ = -1;
     uint32_t dma_;
     int xm_ = -1;
     uint8_t* db_ = nullptr;

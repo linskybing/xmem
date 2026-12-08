@@ -15,6 +15,8 @@
 //      ARB_LIVENESS_MS (100: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive),
 //      ARB_SPIN_US (0: never sleeps; else the serving thread sleeps after that long without work until a tenant wakes it),
 //      ARB_FLUSH (1; 0, for timing only: completions go back without the GPU write flush, their data may not have landed)
+//      ARB_HOLD_US (unset: a held completion waits at most one mean flush time; X: at most X us, so one GPU write flush
+//        covers more completions; data are never returned before a flush)
 //      ARB_RATIO_MS (0; X: every X ms of the window a ratio line)
 // prints: with ARB_RATIO_MS, during the window: ratio,t_ms,inflight,inflight_cost_us,interference_us,ratio_class0[,...]
 //         (calibration's observed / predicted per class, in config order)  then
@@ -204,6 +206,7 @@ static int run(int argc, char** argv)
     NullIssuer nul;
     Issuer& io = xmem::env_u64("ARB_NULL", 0, 0, 1) ? static_cast<Issuer&>(nul) : is;
     const bool no_flush = !xmem::env_u64("ARB_FLUSH", 1, 0, 1);
+    if (!xmem::env_str("ARB_HOLD_US").empty()) is.hold_for(xmem::env_f64("ARB_HOLD_US", 0, 0) * 1e3);
     const char* timing_only = "arb_server: ARB_FLUSH=0: completions are returned without the GPU write flush; results are "
                               "for timing only, data may not have landed when a tenant sees its completion\n";
     if (no_flush) is.skip_flush_for_timing(), fputs(timing_only, stderr);
