@@ -15,7 +15,10 @@
 //      ARB_LIVENESS_MS (100: how often the tenants' sockets are checked), ARB_NULL (1: a null issuer, no command reaches the drive),
 //      ARB_SPIN_US (0: never sleeps; else the serving thread sleeps after that long without work until a tenant wakes it),
 //      ARB_FLUSH (1; 0, for timing only: completions go back without the GPU write flush, their data may not have landed)
-// prints: tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then
+//      ARB_RATIO_MS (0; X: every X ms of the window a ratio line)
+// prints: with ARB_RATIO_MS, during the window: ratio,t_ms,inflight,inflight_cost_us,interference_us,ratio_class0[,...]
+//         (calibration's observed / predicted per class, in config order)  then
+//         tenant,id,weight,charged_share,served_cost,rejected,lost_completions,dead  then
 //         server,window_s,issuer_errors,requests,busy_s,busy_ns_per_request  (requests and busy time over the whole run)  then
 //         flush,needed,skipped,calls,total_s  (cuFlushGPUDirectRDMAWrites in the issuer's reap, over the whole run)
 #include <cuda.h>
@@ -147,14 +150,21 @@ static void register_tenants(std::vector<T>& ts, int ls, const xmem::namespace_i
 // Serves until every tenant is gone or 30 s past the window [m0, m1); per tenant the device time served in the window.
 static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*>& rings, Wfq& q, const Extents& ex, Issuer& is,
                                          double m0, double m1, double live_ns, double spin_ns, std::vector<TenantStats>& st,
-                                         double& busy)
+                                         double& busy, double ratio_ns, size_t classes)
 {
     std::vector<double> served0(ts.size()), served1(ts.size());
     std::vector<int> socks;
     for (const T& t : ts) socks.push_back(t.sock);
     bool started = false, ended = false;
+    double next_ratio = m0;
     busy = serve_live(rings, socks, ex, q, is, st, live_ns, spin_ns, [&](double now) {
         if (!started && now >= m0) { started = true; for (uint32_t i = 0; i < ts.size(); i++) served0[i] = q.served(i); }
+        if (ratio_ns > 0 && started && !ended && now >= next_ratio) {  // buffered stdout: no system call per line
+            next_ratio += ratio_ns;
+            printf("ratio,%.0f,%u,%.1f,%.1f", (now - m0) / 1e6, q.inflight(), q.inflight_cost() / 1e3, q.interference() / 1e3);
+            for (size_t k = 0; k < classes; k++) printf(",%.3f", q.ratio(k));
+            printf("\n");
+        }
         if (started && !ended && now >= m1) { ended = true; for (uint32_t i = 0; i < ts.size(); i++) served1[i] = q.served(i); }
         return std::any_of(rings.begin(), rings.end(), [](const XRings* r) { return r != nullptr; }) && now <= m1 + 30e9;
     });
@@ -185,6 +195,7 @@ static int run(int argc, char** argv)
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
     const double warm = xmem::env_f64("ARB_WARM", 2, 0), live_ns = xmem::env_u64("ARB_LIVENESS_MS", 100, 1, 3600000) * 1e6;
     const double spin_ns = xmem::env_f64("ARB_SPIN_US", 0, 0) * 1e3;
+    const double ratio_ns = xmem::env_u64("ARB_RATIO_MS", 0, 0, 60000) * 1e6;
 
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
@@ -213,7 +224,7 @@ static int run(int argc, char** argv)
     const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
     std::vector<TenantStats> st(ts.size());
     double busy = 0;
-    const std::vector<double> got = serve_tenants(ts, rings, q, ex, io, m0, m1, live_ns, spin_ns, st, busy);
+    const std::vector<double> got = serve_tenants(ts, rings, q, ex, io, m0, m1, live_ns, spin_ns, st, busy, ratio_ns, cfg.classes.size());
     double sum = 0;
     unsigned long long requests = 0;
     for (double g : got) sum += g;

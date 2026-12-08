@@ -8,6 +8,8 @@
 //        XMEM_LAT_DUMP.ID.t, each sample's completion time in ms since the window start, float32, same order),
 //      ARB_VERIFY (0; K: after the window, K more reads (OP r only), each into its own place of the extent, compared with
 //      pread(O_DIRECT) of the same bytes of ARB_PART, which needs read access to it; the server counts them in its totals)
+//      ARB_RATE_GBPS (0: unpaced; X: request k is not sent before start + k x BYTES / X, so the rate is at most X GB/s,
+//        N still bounding what is outstanding)
 // OP w: the extent is first filled with a pattern that differs every 8 bytes and is never zero, so every block written is
 //   non-zero and tells where in the extent it came from (content checks treat an all-zero block as unwritten).
 // prints: register,ID,pin_ms,hello_ms   then   window,ID,start_epoch_ns (the window start on the wall clock)   then   tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,p999_us,max_gap_ms,rejected
@@ -77,6 +79,7 @@ static int run(int argc, char** argv)
     const unsigned n = xmem::u64_in(argv[5], "N", 1, XRING - 1);
     const uint64_t span = uint64_t(xmem::f64_in(argv[6], "LBA_SPAN_GiB", 0) * (1ull << 30));
     const double secs = xmem::f64_in(argv[7], "SECONDS", 1e-9), warm = xmem::env_f64("ARB_WARM", 2, 0);
+    const double gbps = xmem::env_f64("ARB_RATE_GBPS", 0, 0), gap_ns = gbps > 0 ? bytes / gbps : 0;  // B / (GB/s) = ns
     const std::string sockp = xmem::env_str("ARB_SOCK"), part = xmem::env_str("ARB_PART");
     if (sockp.empty() || part.empty() || bytes % 4096 || ext % bytes || span < bytes) throw std::runtime_error("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
     if (!xmem::env_str("ARB_CORE").empty()) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
@@ -109,7 +112,7 @@ static int run(int argc, char** argv)
     double last = 0, gap = 0;
     while (cli::now_ns() < m1) {
         const uint64_t tag0 = tag;
-        while (out < n) {
+        while (out < n && (gap_ns == 0 || cli::now_ns() >= t0 + double(tag) * gap_ns)) {
             Req q{tag, rng() % slots * bytes / rp.lba, rng() % offs * bytes, tn.extent, bytes, op};
             sent[tag % XRING] = cli::now_ns();
             if (!r->req.push(q)) break;
