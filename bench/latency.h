@@ -40,8 +40,21 @@ struct samples {
 
 struct pct { double p50, p99, p999; };
 
+// s's samples written raw to path, float32 in the order recorded; false, and nothing written, when s overflowed (the kept
+// samples are only the start of the run).
+inline bool write_raw(samples& s, const std::string& path)
+{
+    if (s.full()) return false;
+    s.v.resize(s.n);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    const bool ok = fwrite(s.v.data(), sizeof(float), s.v.size(), f) == s.v.size();
+    if (fclose(f) || !ok) throw std::runtime_error("cannot write " + path);
+    return true;
+}
+
 // The percentiles of s, after its samples are written raw to dump unless it is empty. When s overflowed they are nan and
-// nothing is written (the kept samples are only the start of the run); the rest of a program's line stays valid.
+// nothing is written; the rest of a program's line stays valid.
 inline pct summarize(samples& s, const std::string& dump)
 {
     if (s.full()) {
@@ -50,12 +63,7 @@ inline pct summarize(samples& s, const std::string& dump)
         return {NAN, NAN, NAN};
     }
     s.v.resize(s.n);
-    if (!dump.empty()) {
-        FILE* f = fopen(dump.c_str(), "wb");
-        if (!f) throw std::runtime_error("cannot open " + dump);
-        const bool ok = fwrite(s.v.data(), sizeof(float), s.v.size(), f) == s.v.size();
-        if (fclose(f) || !ok) throw std::runtime_error("cannot write " + dump);
-    }
+    if (!dump.empty()) write_raw(s, dump);
     return {quantile(s.v, 1, 2), quantile(s.v, 99, 100), quantile(s.v, 999, 1000)};
 }
 

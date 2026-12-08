@@ -4,10 +4,13 @@
 //   arb_tenant ID KIND OP BYTES N LBA_SPAN_GiB SECONDS     KIND greedy|qd (same meaning as bench_arbiter), OP r|w
 // env: ARB_PART (the drive, for its controller), ARB_SOCK, ARB_WARM (2 s, not measured), ARB_EXTENT_MB (64), ARB_CORE (pin, optional),
 //      XMEM_DEV (a claim's node to pin through instead of /dev/xmem, charged to that claim),
-//      XMEM_LAT_SAMPLES, XMEM_LAT_DUMP (qd latencies: room, and raw file XMEM_LAT_DUMP.ID; bench/latency.h),
+//      XMEM_LAT_SAMPLES, XMEM_LAT_DUMP (qd latencies: room, and raw file XMEM_LAT_DUMP.ID; bench/latency.h; beside it
+//        XMEM_LAT_DUMP.ID.t, each sample's completion time in ms since the window start, float32, same order),
 //      ARB_VERIFY (0; K: after the window, K more reads (OP r only), each into its own place of the extent, compared with
 //      pread(O_DIRECT) of the same bytes of ARB_PART, which needs read access to it; the server counts them in its totals)
-// prints: register,ID,pin_ms,hello_ms   then   tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,p999_us,max_gap_ms,rejected
+// OP w: the extent is first filled with a pattern that differs every 8 bytes and is never zero, so every block written is
+//   non-zero and tells where in the extent it came from (content checks treat an all-zero block as unwritten).
+// prints: register,ID,pin_ms,hello_ms   then   window,ID,start_epoch_ns (the window start on the wall clock)   then   tenant,ID,kind,op,bytes,completed,iops,gbps,p50_us,p99_us,p999_us,max_gap_ms,rejected
 //   pin_ms: opening the node and XMEM_PIN; hello_ms: hello sent to reply received (the server's import, adopt and rings)
 //   latency (qd only): push to pop on the tenant's clock, closed loop
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
@@ -15,6 +18,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -88,11 +92,17 @@ static int run(int argc, char** argv)
     const Reply& rp = tn.rp;
     const int s = tn.sock;
 
+    if (op == 0x01) {  // never-zero pattern: an odd constant times the word's position
+        std::vector<uint64_t> fill(ext / sizeof(uint64_t));
+        for (size_t i = 0; i < fill.size(); i++) fill[i] = (i + 1) * 0x9e3779b97f4a7c15ull;
+        if (cuMemcpyHtoD(tn.va, fill.data(), ext) || cuCtxSynchronize()) throw std::runtime_error("fill the extent for writes");
+    }
     std::mt19937_64 rng(id + 1);
     std::vector<double> sent(XRING);
-    xmem::bench::samples lat(qd ? xmem::bench::sample_room() : 0);
+    xmem::bench::samples lat(qd ? xmem::bench::sample_room() : 0), at(qd ? xmem::bench::sample_room() : 0);
     const uint64_t slots = span / bytes, offs = ext / bytes;
     const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
+    const double wall_m0 = std::chrono::duration<double, std::nano>(std::chrono::system_clock::now().time_since_epoch()).count() + (m0 - cli::now_ns());
     unsigned out = 0;
     uint64_t tag = 0;
     unsigned long long done = 0, rejected = 0;
@@ -113,14 +123,19 @@ static int run(int argc, char** argv)
             if (t < m0) continue;
             if (last > 0) gap = std::max(gap, t - last);
             last = t, done++;
-            if (qd) lat.add(float((t - sent[c.tag % XRING]) / 1e3));
+            if (qd) {
+                lat.add(float((t - sent[c.tag % XRING]) / 1e3));
+                at.add(float((t - m0) / 1e6));
+            }
         }
     }
     const unsigned bad = nv ? verify(*r, s, out, dfd, tn.va, rp, tn.extent, bytes, slots, nv, rng, tag) : 0;
     const std::string dump = xmem::env_str("XMEM_LAT_DUMP");  // one file per tenant: several run at once
     const xmem::bench::pct pc = xmem::bench::summarize(lat, qd && !dump.empty() ? dump + "." + std::to_string(id) : "");
+    if (qd && !dump.empty()) xmem::bench::write_raw(at, dump + "." + std::to_string(id) + ".t");
     const double rate = static_cast<double>(done) / secs;
     printf("register,%u,%.3f,%.3f\n", id, tn.pin_ns / 1e6, tn.hello_ns / 1e6);
+    printf("window,%u,%.0f\n", id, wall_m0);
     printf("tenant,%u,%s,%s,%u,%llu,%.0f,%.3f,%.1f,%.1f,%.1f,%.2f,%llu\n", id, qd ? "qd" : "greedy", op == 1 ? "w" : "r", bytes,
            done, rate, rate * bytes / 1e9, pc.p50, pc.p99, pc.p999, gap / 1e6, rejected);
     if (nv) printf("verify,%u,%u,%u\n", id, nv, bad);

@@ -45,6 +45,15 @@ static int run()
     fclose(f);
     unlink(path.c_str());
     CK(raw[0] == 5 && raw[1] == 1 && raw[2] == 9);
+    CK(!xmem::bench::write_raw(full, path) && access(path.c_str(), F_OK) != 0);  // overflowed: nothing written
+    xmem::bench::samples t(4);
+    for (float ms : {0.5f, 0.25f}) t.add(ms);
+    CK(xmem::bench::write_raw(t, path));
+    f = fopen(path.c_str(), "rb");
+    CK(f && fread(raw, sizeof(float), 4, f) == 2);
+    fclose(f);
+    unlink(path.c_str());
+    CK(raw[0] == 0.5f && raw[1] == 0.25f);
     printf("latency ok\n");
     return 0;
 }
