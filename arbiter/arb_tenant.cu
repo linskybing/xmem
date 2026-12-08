@@ -14,6 +14,8 @@
 //      ARB_OOB (0; 1: every LBA past the tenant's range, 2: every destination past its extent, 3: another tenant's extent
 //        (id XOR 1), 4: an LBA whose end wraps past 2^64; each must be refused:
 //        exit 0 only if no request was served)
+//      ARB_VERIFY_NOW (0; 1, OP r: the GPU owns the completion ring (verify_now.cuh) and checks every read the moment its
+//        completion appears; a late or wrong word fails; uses one block of SMs; exclusive with the other checks)
 //      ARB_RATE_GBPS (0: unpaced; X: request k is not sent before start + k x BYTES / X, so the rate is at most X GB/s,
 //        N still bounding what is outstanding)
 // OP w: the extent is first filled with a pattern that differs every 8 bytes and is never zero, so every block written is
@@ -22,6 +24,7 @@
 //   pin_ms: opening the node and XMEM_PIN; hello_ms: hello sent to reply received (the server's import, adopt and rings)
 //   latency (qd only): push to pop on the tenant's clock, closed loop
 //   max_gap_ms: longest wait between two completions while measuring (the fault cell's stall test)
+//   with ARB_VERIFY_NOW instead of the tenant line: verify_now,ID,issued,checked,late,bad,failed,iops
 //   then, with ARB_OOB: oob,ID,mode,refused,served
 //   then, with ARB_VERIFY_ALL: verify_all,ID,reads_checked,failed_reads,bad_words
 //   then, with ARB_VERIFY: verify,ID,reads,bad   (bad: reads that failed or whose bytes in VRAM differ from the drive's)
@@ -37,8 +40,10 @@
 
 #include "../bench/latency.h"
 #include "cli.h"
+#include "cuda_raii.h"
 #include "extent.h"
 #include "pattern.h"
+#include "verify_now.cuh"
 #include "tenant.h"
 #include "xmem/main.h"
 
@@ -152,6 +157,55 @@ private:
     uint64_t done_[G]{};
 };
 
+// ARB_VERIFY_NOW: issue only (slot = tag % slots, LBA into the mapped table first); the kernel hands entries back.
+static int run_now(uint32_t id, const Tenant& tn, uint32_t bytes, unsigned n, uint64_t slots_span, uint64_t ext, double warm,
+                   double secs, std::mt19937_64& rng)
+{
+    XRings* r = tn.r;
+    const uint64_t slots = ext / bytes;
+    HostRegGuard reg(r, sizeof(XRings), CU_MEMHOSTREGISTER_DEVICEMAP);
+    PinnedHostGuard<uint64_t> lba(slots, cudaHostAllocMapped);
+    PinnedHostGuard<int> stop(1, cudaHostAllocMapped);
+    stop.ptr[0] = 0;
+    CUdeviceptr rd = 0, lba_d = 0, stop_d = 0;
+    check_cu(cuMemHostGetDevicePointer(&rd, r, 0), "rings"), check_cu(cuMemHostGetDevicePointer(&lba_d, lba.ptr, 0), "lba");
+    check_cu(cuMemHostGetDevicePointer(&stop_d, stop.ptr, 0), "stop");
+    CuDevicePtrGuard cnt(sizeof(NowCounts));
+    check_cu(cuMemsetD8(cnt.ptr, 0, sizeof(NowCounts)), "counts"), check_cu(cuMemsetD8(tn.va, 0, ext), "zero extent");
+    check_cu(cuCtxSynchronize(), "zero");
+    StreamGuard ks(CU_STREAM_NON_BLOCKING);
+    using CR = Ring<Cpl, XRING>;
+    const CUdeviceptr c0 = rd + offsetof(XRings, cpl);
+    verify_now<XRING><<<1, 256, 0, (cudaStream_t)ks.s>>>((const volatile Cpl*)(c0 + offsetof(CR, slot)), (volatile uint64_t*)(c0 + offsetof(CR, head)),
+        (const volatile uint64_t*)(c0 + offsetof(CR, tail)), (uint64_t*)tn.va, (const volatile uint64_t*)lba_d, slots, bytes / 8, tn.rp.lba, tn.rp.lo,
+        (const volatile int*)stop_d, (NowCounts*)cnt.ptr);
+    check_cu(cudaGetLastError() == cudaSuccess ? CUDA_SUCCESS : CUDA_ERROR_LAUNCH_FAILED, "verify_now launch");
+    const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
+    uint64_t tag = 0, h0 = 0;
+    bool in = false;
+    while (cli::now_ns() < m1) {
+        const uint64_t head = r->cpl.head.load(std::memory_order_acquire);
+        if (!in && cli::now_ns() >= m0) in = true, h0 = head;
+        const uint64_t tag0 = tag;
+        for (; tag - head < n && tag - head < slots; tag++) {
+            const uint64_t l = rng() % slots_span * bytes / tn.rp.lba;  // as the main path: request-aligned
+            lba.ptr[tag % slots] = l;  // before the request: the kernel reads it after the completion
+            if (!r->req.push(Req{tag, l, (tag % slots) * bytes, tn.extent, bytes, 0x02})) break;
+        }
+        if (tag != tag0) wake(*r, tn.sock);
+    }
+    const uint64_t h1 = r->cpl.head.load(std::memory_order_acquire);
+    for (const double end = cli::now_ns() + xmem::TIMEOUT_NS; r->cpl.head.load(std::memory_order_acquire) < tag;)
+        if (cli::now_ns() > end) throw std::runtime_error("ARB_VERIFY_NOW: reads not handed back in time");
+    stop.ptr[0] = 1;
+    check_cu(cuStreamSynchronize(ks.s), "verify_now");
+    NowCounts c{};
+    check_cu(cuMemcpyDtoH(&c, cnt.ptr, sizeof c), "counts");
+    printf("verify_now,%u,%llu,%llu,%llu,%llu,%llu,%.0f\n", id, (unsigned long long)tag, c.checked, c.late, c.bad, c.failed,
+           double(h1 - h0) / secs);
+    return c.late || c.bad || c.failed || c.checked + c.failed != tag ? 1 : 0;
+}
+
 static int run(int argc, char** argv)
 {
     if (argc != 8) throw std::runtime_error("usage: arb_tenant ID greedy|qd r|w BYTES N LBA_SPAN_GiB SECONDS");
@@ -176,6 +230,8 @@ static int run(int argc, char** argv)
     const bool all = xmem::env_u64("ARB_VERIFY_ALL", 0, 0, 1);
     const unsigned oob = xmem::env_u64("ARB_OOB", 0, 0, 4);
     if (oob && (all || nv)) throw std::runtime_error("ARB_OOB: without the checks");
+    const bool now = xmem::env_u64("ARB_VERIFY_NOW", 0, 0, 1);
+    if (now && (op != 0x02 || all || nv || oob)) throw std::runtime_error("ARB_VERIFY_NOW: OP r, alone");
     if (all && (op != 0x02 || nv)) throw std::runtime_error("ARB_VERIFY_ALL: OP r, without ARB_VERIFY");
 
     CUdevice cd; CUcontext ctx;
@@ -185,6 +241,8 @@ static int run(int argc, char** argv)
     const Reply& rp = tn.rp;
     const int s = tn.sock;
     if (all && rp.lo + span > (xmem::env_u64("ARB_PATTERN_MiB", 4096, 1) << 20)) throw std::runtime_error("ARB_VERIFY_ALL: span beyond the pattern");
+    if (now && rp.lo + span > (xmem::env_u64("ARB_PATTERN_MiB", 4096, 1) << 20)) throw std::runtime_error("ARB_VERIFY_NOW: span beyond the pattern");
+    if (now) { std::mt19937_64 g(id + 1); return run_now(id, tn, bytes, n, span / bytes, ext, warm, secs, g); }
     std::unique_ptr<FullCheck> fc(all ? new FullCheck(tn.va, ext / bytes, bytes, rp) : nullptr);
 
     if (op == 0x01) {  // never-zero pattern: an odd constant times the word's position
