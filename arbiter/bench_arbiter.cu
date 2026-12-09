@@ -90,7 +90,7 @@ static int run(int argc, char** argv)
     // VRAM extents: one per tenant, pinned for this controller under the issuer's own /dev/xmem file
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
-    Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
+    Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, MAX_TRANSFER));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
     const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     for (uint32_t t = 0; t < sp.size(); t++) {

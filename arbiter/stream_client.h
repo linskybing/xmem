@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "extent.h"
 #include "arch.h"
 #include "cli.h"
 #include "client.h"
@@ -27,7 +28,7 @@
 
 namespace xmem::arbiter {
 
-inline DriveBinding make_binding(const Tenant& t, uint64_t first_byte = 0, uint32_t max_transfer = 131072,
+inline DriveBinding make_binding(const Tenant& t, uint64_t first_byte = 0, uint32_t max_transfer = MAX_TRANSFER,
                                  uint32_t stripe_bytes = 4096)
 {
     if (!t.r || !t.rp.lba) throw std::invalid_argument("make_binding: uninitialized Tenant");

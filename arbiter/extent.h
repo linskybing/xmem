@@ -14,6 +14,8 @@
 namespace xmem::arbiter {
 
 constexpr uint64_t GPU_PAGE = 64 << 10, NVME_PAGE = 4096, STRIPE_4K = 64;
+// Largest command the arbiter issues; a drive with a smaller MDTS lowers it (nvme_p2p_issuer).
+constexpr uint32_t MAX_TRANSFER = 128 << 10;
 
 struct StripeAddr { size_t drive; uint64_t lba; };
 

@@ -1075,7 +1075,7 @@ int run_readers(const Options& opt)
     const bool lba_mode = (use_nvme || is_linux_io);
     const bool gpu_uses_rings = (opt.method != "cpu_sync" && !is_linux_io);
 
-    const uint32_t max_req = is_qos ? std::max<uint32_t>(opt.req_bytes, 131072U) : opt.req_bytes;
+    const uint32_t max_req = is_qos ? std::max<uint32_t>(opt.req_bytes, MAX_TRANSFER) : opt.req_bytes;
     const uint64_t min_bytes = static_cast<uint64_t>(opt.depth) * opt.batch * max_req;
     const uint64_t ext_bytes = std::max<uint64_t>(EXTENT_BYTES, ((min_bytes + GPU_PAGE - 1) / GPU_PAGE) * GPU_PAGE);
     const uint64_t seed_total_lbas = lba_mode
@@ -1173,7 +1173,7 @@ int run_readers(const Options& opt)
         std::unique_ptr<HeldParts> held;  // outlives the issuers below
         std::vector<std::unique_ptr<Issuer>> issuers;  // one per arbiter thread
         std::vector<MultiDriveCpuP2P*> nvme_issuers;    // the same, when they are the drives' issuers
-        uint32_t max_xfer = 131072;
+        uint32_t max_xfer = MAX_TRANSFER;
         uint32_t eff_lba_bytes = LBA_BYTES;
         uint32_t sectors_per_4k = 1;
         uint64_t eff_lba_span = lba_span;
@@ -1414,7 +1414,7 @@ int entry(int argc, char** argv)
         else if (a == "--readers") opt.readers = static_cast<uint32_t>(xmem::u64_in(need("--readers"), "--readers", 1, 16));
         else if (a == "--batch") opt.batch = static_cast<uint32_t>(xmem::u64_in(need("--batch"), "--batch", 1, 128));
         else if (a == "--depth") opt.depth = static_cast<uint32_t>(xmem::u64_in(need("--depth"), "--depth", 1, 16));
-        else if (a == "--req_bytes") opt.req_bytes = static_cast<uint32_t>(xmem::u64_in(need("--req_bytes"), "--req_bytes", 4096, 131072));
+        else if (a == "--req_bytes") opt.req_bytes = static_cast<uint32_t>(xmem::u64_in(need("--req_bytes"), "--req_bytes", 4096, MAX_TRANSFER));
         else if (a == "--delay_us") opt.delay_us = xmem::u64_in(need("--delay_us"), "--delay_us", 0, 10000);
         else if (a == "--dur_ms") opt.dur_ms = xmem::u64_in(need("--dur_ms"), "--dur_ms", 50, 60000);
         else if (a == "--warm_ms") opt.warm_ms = static_cast<uint32_t>(xmem::u64_in(need("--warm_ms"), "--warm_ms", 0, 10000));

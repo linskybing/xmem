@@ -157,7 +157,7 @@ public:
             if (qid0 + nq - 1U > 0xffffU)
                 throw std::runtime_error("nvme_p2p: queue ids exceed 65535 on " + parts[d]);
             min_part_bytes_ = std::min(min_part_bytes_, dr.ns.bytes);
-            max_xfer_ = std::min(max_xfer_, static_cast<uint32_t>(std::min<uint64_t>(dr.ns.max_transfer, 131072ULL)));
+            max_xfer_ = std::min(max_xfer_, static_cast<uint32_t>(std::min<uint64_t>(dr.ns.max_transfer, MAX_TRANSFER)));
             lba_bytes_ = std::max(lba_bytes_, dr.ns.lba_bytes);
             dr.ex = std::make_unique<Extents>(dr.ns.lba_bytes, max_xfer_);
             dr.issuer = std::make_unique<CpuP2P>(dr.ns.bdf, dr.ns.pci, static_cast<uint16_t>(qid0), nq, qd,
@@ -238,7 +238,7 @@ private:
 
     uint64_t stripe_lbas_ = 64;
     uint64_t min_part_bytes_ = 0;
-    uint32_t max_xfer_ = 131072;
+    uint32_t max_xfer_ = MAX_TRANSFER;
     uint32_t lba_bytes_ = 0;
     unsigned total_qd_ = 0;
     unsigned min_drive_qd_ = 0;

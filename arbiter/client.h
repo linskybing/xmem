@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "extent.h"
 #include "arch.h"
 #include "cli.h"
 #include "ring.h"
@@ -41,7 +42,7 @@ struct DriveBinding {
     uint32_t extent = 0;
     uint64_t lba_base = 0;
     uint32_t lba_bytes = 4096;
-    uint32_t max_transfer = 131072;
+    uint32_t max_transfer = MAX_TRANSFER;
     uint32_t stripe_bytes = 4096;
 };
 
@@ -278,7 +279,7 @@ private:
         uint32_t lba_bytes = 4096;
         uint64_t lba_mask = 4095;
         unsigned lba_shift = 12;
-        uint32_t max_transfer = 131072;
+        uint32_t max_transfer = MAX_TRANSFER;
         uint64_t inflight = 0;
     };
 
