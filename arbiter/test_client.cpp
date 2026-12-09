@@ -444,8 +444,17 @@ void bench_overhead()
 
 }  // namespace
 
+void test_order_by_file_offset()
+{
+    IoOp ops[] = {IoOp::read(0, 8192, 4096), IoOp::read(1, 0, 4096), IoOp::read(2, 8192, 4096), IoOp::read(3, 4096, 4096)};
+    order_by_file_offset(ops, 4);
+    const uint64_t dev[] = {1, 3, 0, 2};  // by file offset; the two ops at 8192 keep their order
+    for (int i = 0; i < 4; ++i) assert(ops[i].dev_off == dev[i]);
+}
+
 int main()
 {
+    test_order_by_file_offset();
     std::printf("test_client\n");
     test_blocking_read_write();
     test_batch_and_striped_4_drives();

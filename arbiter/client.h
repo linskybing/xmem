@@ -36,6 +36,13 @@ struct IoOp {
     }
 };
 
+// Call before submit_batch when the batch's order is free: drives serve small reads faster in address order.
+// Stable, so ops at one offset keep the caller's order.
+inline void order_by_file_offset(IoOp* ops, uint32_t n)
+{
+    std::stable_sort(ops, ops + n, [](const IoOp& a, const IoOp& b) { return a.file_off < b.file_off; });
+}
+
 struct DriveBinding {
     XRings* rings = nullptr;
     int sock = -1;
