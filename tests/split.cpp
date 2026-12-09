@@ -26,6 +26,21 @@ static int run() {
         p.observe(one(1, {first, H - first}, first < 3000 ? 1.0 : 0.0, 0.01));
     }
     CK(std::abs(first - 3000) <= 2 * G);
+    int steps = 0;  // the balance moves to 6000 (a neighbour slowed reader 1): followed in a few steps, not one grain a step
+    for (; steps < 40 && std::abs(first - 6000) > 2 * G; steps++) {
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 6000 ? 1.0 : 0.0, 0.01));
+    }
+    CK(steps <= 12);
+    for (int i = 0; i < 30; i++) {  // and it settles there again
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 6000 ? 1.0 : 0.0, 0.01));
+    }
+    CK(std::abs(first - 6000) <= 2 * G);
+    for (int i = 0; i < 30; i++) {  // back to 3000 for the key test below
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 3000 ? 1.0 : 0.0, 0.01));
+    }
     p.choose(8, H);  // a new key starts from the tuned one
     CK(std::abs(p.at().at(8) - p.at().at(1)) <= G);
     CK(finish_order(4096, true, G).choose(8, H)[0] == 4096);
