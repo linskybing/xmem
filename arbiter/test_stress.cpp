@@ -28,12 +28,14 @@
 #include "issuer.h"
 #include "ring.h"
 #include "wfq.h"
+#include "test_mem.h"
 #include "xproc.h"
 #include "xmem/main.h"
 
 namespace {
 
 using namespace xmem::arbiter;
+using namespace xmem::arbiter::test;
 
 static std::atomic<int> g_fails{0};
 static uint64_t g_seed = 0;  // --seed: XORed into every fixed seed so soak runs explore new schedules
@@ -44,11 +46,6 @@ void check_cond(bool ok, const char* msg)
         std::fprintf(stderr, "  FAIL %s\n", msg);
         g_fails.fetch_add(1, std::memory_order_relaxed);
     }
-}
-
-uint8_t pattern_byte(uint64_t off, uint64_t seed)
-{
-    return static_cast<uint8_t>(((off * 1315423911ULL) ^ (off >> 7) ^ (seed * 2654435761ULL)) & 0xffu);
 }
 
 // Naive reference WFQ / SFQ oracle (no LUT, no Winner Tree, no bitmasks, no fast_pick).
@@ -678,52 +675,6 @@ void test_stager_and_commit_ooo_torture(bool torture)
     std::printf("  PASS CplStager & CommitRing OOO torture\n");
 }
 
-class VerifiedMemIssuer : public Issuer {
-public:
-    VerifiedMemIssuer(std::vector<uint8_t>& ssd, std::vector<uint8_t>& vram, const Extents& ex, bool ooo = false)
-        : ssd_(ssd), vram_(vram), ex_(ex), ooo_(ooo), rng_(0x7777ULL ^ g_seed) {}
-
-    bool submit(const Cmd& c, double) override
-    {
-        uint64_t addrs[32]{};
-        const unsigned n = ex_.pieces(c, addrs, 32);
-        const uint64_t lba_byte0 = c.lba * 4096ULL;
-        for (unsigned i = 0; i < n; ++i) {
-            const uint64_t v_off = addrs[i];
-            const uint64_t s_off = lba_byte0 + uint64_t(i) * 4096ULL;
-            if (v_off + 4096ULL > vram_.size() || s_off + 4096ULL > ssd_.size()) {
-                done_.push_back(Done{c, 100.0, 0x0002});
-                return true;
-            }
-            if (c.op == 0x02) std::memcpy(vram_.data() + v_off, ssd_.data() + s_off, 4096ULL);
-            else std::memcpy(ssd_.data() + s_off, vram_.data() + v_off, 4096ULL);
-        }
-        done_.push_back(Done{c, 100.0, 0});
-        return true;
-    }
-
-    unsigned reap(Done* out, unsigned max, double) override
-    {
-        if (ooo_ && done_.size() > 1) std::shuffle(done_.begin(), done_.end(), rng_);
-        unsigned n = 0;
-        while (n < max && !done_.empty()) {
-            out[n++] = done_.back();
-            done_.pop_back();
-        }
-        return n;
-    }
-
-    unsigned errors() const override { return 0; }
-
-private:
-    std::vector<uint8_t>& ssd_;
-    std::vector<uint8_t>& vram_;
-    const Extents& ex_;
-    bool ooo_ = false;
-    std::mt19937_64 rng_;
-    std::vector<Done> done_;
-};
-
 void run_byzantine_mode(bool ordered, unsigned rounds_per_honest)
 {
     constexpr unsigned HONEST = 8;
@@ -750,7 +701,7 @@ void run_byzantine_mode(bool ordered, unsigned rounds_per_honest)
     cfg.depth = 64;
     cfg.classes = {{0x02, 65536, 100.0, 0.01}, {0x01, 65536, 200.0, 0.02}};
     Wfq q(cfg, std::vector<double>(TOTAL_T, 1.0));
-    VerifiedMemIssuer is(ssd, vram, ex, ordered);
+    MemIssuer<> is(ssd, vram, ex, ordered ? Order::shuffled : Order::lifo, 0x7777ULL ^ g_seed);
     std::vector<TenantStats> st(TOTAL_T);
     std::vector<CommitRing<RING_N>> cr(ordered ? TOTAL_T : 0);
 
@@ -947,54 +898,6 @@ void test_flush_hold_invariants(bool torture)
                 (unsigned long long)total_reaped, (unsigned long long)flushes);
 }
 
-class ThreadSafeMemIssuer : public Issuer {
-public:
-    ThreadSafeMemIssuer(std::vector<uint8_t>& ssd, std::vector<uint8_t>& vram, const Extents& ex)
-        : ssd_(ssd), vram_(vram), ex_(ex) {}
-
-    bool submit(const Cmd& c, double) override
-    {
-        uint64_t addrs[32]{};
-        const unsigned n = ex_.pieces(c, addrs, 32);
-        const uint64_t lba_byte0 = c.lba * 4096ULL;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (unsigned i = 0; i < n; ++i) {
-            const uint64_t v_off = addrs[i];
-            const uint64_t s_off = lba_byte0 + uint64_t(i) * 4096ULL;
-            if (v_off + 4096ULL > vram_.size() || s_off + 4096ULL > ssd_.size()) {
-                done_.push_back(Done{c, 100.0, 0x0002});
-                return true;
-            }
-            if (c.op == 0x02) std::memcpy(vram_.data() + v_off, ssd_.data() + s_off, 4096ULL);
-            else std::memcpy(ssd_.data() + s_off, vram_.data() + v_off, 4096ULL);
-        }
-        done_.push_back(Done{c, 100.0, 0});
-        return true;
-    }
-
-    unsigned reap(Done* out, unsigned max, double) override
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        unsigned n = 0;
-        while (n < max && head_ < done_.size()) out[n++] = done_[head_++];
-        if (head_ == done_.size()) {
-            done_.clear();
-            head_ = 0;
-        }
-        return n;
-    }
-
-    unsigned errors() const override { return 0; }
-
-private:
-    std::mutex mu_;
-    std::vector<uint8_t>& ssd_;
-    std::vector<uint8_t>& vram_;
-    const Extents& ex_;
-    std::vector<Done> done_;
-    size_t head_ = 0;
-};
-
 void test_multithread_live_wake_and_client_stress(bool torture)
 {
     std::puts("6. Multi-thread serve_live (doze/wake) + ArbClient/ArbPath concurrent stress");
@@ -1011,7 +914,7 @@ void test_multithread_live_wake_and_client_stress(bool torture)
         std::vector<int> srv_socks, cli_socks;
         std::vector<uint32_t> ext_ids;
         std::unique_ptr<Wfq> wfq;
-        std::unique_ptr<ThreadSafeMemIssuer> issuer;
+        std::unique_ptr<MemIssuer<std::mutex>> issuer;
         std::atomic<bool> stop{false};
         std::thread th;
     };
@@ -1038,7 +941,7 @@ void test_multithread_live_wake_and_client_stress(bool torture)
         cfg.depth = 64;
         cfg.classes = {{0x02, 65536, 100.0, 0.01}, {0x01, 65536, 200.0, 0.02}};
         ds->wfq = std::make_unique<Wfq>(cfg, std::vector<double>(CLIENTS, 1.0));
-        ds->issuer = std::make_unique<ThreadSafeMemIssuer>(ds->ssd, ds->vram, ds->ex);
+        ds->issuer = std::make_unique<MemIssuer<std::mutex>>(ds->ssd, ds->vram, ds->ex);
         DriveSrv* raw = ds.get();
         ds->th = std::thread([raw]() {
             std::vector<TenantStats> st(CLIENTS);

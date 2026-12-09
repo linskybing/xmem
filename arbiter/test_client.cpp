@@ -11,10 +11,13 @@
 #include "cli.h"
 #include "client.h"
 #include "issuer.h"
+#include "test_mem.h"
 
 namespace {
 
 using namespace xmem::arbiter;
+using namespace xmem::arbiter::test;
+using MemIssuer = test::MemIssuer<>;
 
 constexpr uint32_t TEST_LBA = 4096;
 constexpr uint32_t TEST_MAX_XFER = 65536;
@@ -27,52 +30,6 @@ Config make_cfg(bool allow_write = true, uint32_t max_bytes = TEST_MAX_XFER)
     if (allow_write) cfg.classes.push_back({0x01, max_bytes, 200.0, 0.02});
     return cfg;
 }
-
-class MemIssuer : public Issuer {
-public:
-    MemIssuer(std::vector<uint8_t>& ssd, std::vector<uint8_t>& vram, const Extents& ex)
-        : ssd_(ssd), vram_(vram), ex_(ex)
-    {}
-
-    bool submit(const Cmd& c, double) override
-    {
-        uint64_t addrs[32]{};
-        const unsigned n = ex_.pieces(c, addrs, 32);
-        const uint64_t lba_byte0 = c.lba * TEST_LBA;
-        for (unsigned i = 0; i < n; ++i) {
-            const uint64_t v_off = addrs[i];
-            const uint64_t s_off = lba_byte0 + uint64_t(i) * TEST_LBA;
-            if (v_off + TEST_LBA > vram_.size() || s_off + TEST_LBA > ssd_.size()) {
-                done_.push_back(Done{c, 100.0, 0x0002});
-                return true;
-            }
-            if (c.op == 0x02) std::memcpy(vram_.data() + v_off, ssd_.data() + s_off, TEST_LBA);
-            else std::memcpy(ssd_.data() + s_off, vram_.data() + v_off, TEST_LBA);
-        }
-        done_.push_back(Done{c, 100.0, 0});
-        return true;
-    }
-
-    unsigned reap(Done* out, unsigned max, double) override
-    {
-        unsigned n = 0;
-        while (n < max && head_ < done_.size()) out[n++] = done_[head_++];
-        if (head_ == done_.size()) {
-            done_.clear();
-            head_ = 0;
-        }
-        return n;
-    }
-
-    unsigned errors() const override { return 0; }
-
-private:
-    std::vector<uint8_t>& ssd_;
-    std::vector<uint8_t>& vram_;
-    const Extents& ex_;
-    std::vector<Done> done_;
-    size_t head_ = 0;
-};
 
 struct TestDriveEnv {
     std::unique_ptr<XRings> rings;
@@ -119,11 +76,6 @@ struct TestDriveEnv {
         if (srv.joinable()) srv.join();
     }
 };
-
-uint8_t pattern_byte(uint64_t off, uint64_t seed)
-{
-    return uint8_t(((off * 1315423911ULL) ^ (off >> 7) ^ (seed * 2654435761ULL)) & 0xffu);
-}
 
 void test_blocking_read_write()
 {
