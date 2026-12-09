@@ -63,6 +63,14 @@ check-gpu: all
 	CUDA_MODULE_LOADING=EAGER build/tests/array
 	CUDA_MODULE_LOADING=EAGER XMEM_EMU=1 build/tests/array
 	CUDA_MODULE_LOADING=EAGER build/tests/stream
+	$(MAKE) check-gpu-arbiter
+
+# The arbiter's GPU-side tests: completion-time check, stream client ordering, scatter by drive (no SSD needed).
+GPU_ARB := arbiter/test_verify_now arbiter/test_stream_client apps/vsearch/test_scatter
+check-gpu-arbiter: $(GPU_ARB:%=build/%)
+	build/arbiter/test_verify_now
+	build/arbiter/test_stream_client
+	build/apps/vsearch/test_scatter
 
 # The NVMe queue and Level A ring TLA+ models with TLC: TLA2TOOLS=path/to/tla2tools.jar.
 check-model:
@@ -74,11 +82,19 @@ check-tsan: clean
 	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=thread" check-host
 	$(MAKE) clean
 
+check-asan: clean
+	$(MAKE) CXXFLAGS="$(CXXFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer" check-host
+	$(MAKE) clean
+
 build/%: %.cu $(wildcard include/xmem/* tests/*.h bench/*.h bench/*.cuh) | cccl
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude $< -lcuda -o $@
 
 build/tests/cache_plain: tests/cache_soft.cu
+
+# .cu binaries next to their own headers rebuild when those headers change.
+$(patsubst %.cu,build/%,$(wildcard arbiter/*.cu)): $(wildcard arbiter/*.h arbiter/*.cuh)
+$(patsubst %.cu,build/%,$(wildcard apps/vsearch/*.cu)): $(wildcard apps/vsearch/*.h apps/vsearch/*.cuh)
 
 build/tests/claim: kernel/claim.h
 
@@ -135,4 +151,4 @@ build/tests/conformance-rdma: tests/conformance.cpp $(wildcard include/xmem/*.h 
 	@mkdir -p $(@D)
 	$(NVCC) -O2 -std=c++17 $(CCCL_INC) -x cu -DXMEM_KIT_CUDA=1 -Xcompiler -pthread -Iinclude -include xmem/paths/rdma.h $< --library ibverbs -lcuda -o $@
 
-.PHONY: all host arbiter vsearch check check-host check-compile check-gpu check-model cccl print-cccl rdma clean
+.PHONY: all host arbiter vsearch check check-host check-compile check-gpu check-gpu-arbiter check-tsan check-asan check-model cccl print-cccl rdma clean
