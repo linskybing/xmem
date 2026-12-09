@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -107,6 +108,63 @@ private:
 // still found; a probe replaces its old time. A candidate not measured at this key takes its time relative to the others
 // from the nearest key that measured more candidates (neighbouring keys behave alike). Only
 // the candidate that chose a step observes it.
+// Two readers. The share at which both finish together follows from their measured rates (units / own time); it is
+// estimated as the mean log rate ratio of every step since the last change, not a moving average, and replaced at once
+// when two steps in a row lie more than SIGMAS standard deviations (at least FLOOR) from it: a lone outlier moves nothing,
+// a real change is followed after two steps.
+class rate_shift : public policy {
+public:
+    static constexpr double SIGMAS = 4, FLOOR = 0.03;  // FLOOR: the least deviation of the log ratio taken as a change
+
+    explicit rate_shift(long start, long grain = 1) : start_(start), grain_(grain) {}
+
+    std::vector<long> choose(int key, long total) override {
+        total_ = total;
+        const auto it = st_.find(key);
+        if (it == st_.end() || !it->second.n) return two(grains(start_, total, grain_), total);
+        const double r = std::exp(it->second.mean);  // reader 0's rate over reader 1's
+        return two(grains(std::lround(double(total) * r / (1 + r)), total, grain_), total);
+    }
+
+    void observe(const step& s) override {
+        if (s.counts.size() != 2 || s.done.size() != 2 || s.counts[0] <= 0 || s.counts[1] <= 0) return;
+        const double t0 = s.done[0], t1 = s.done[1];
+        if (!(t0 > 0) || !(t1 > 0)) return;  // NaN or zero: not timed
+        const double x = std::log((double(s.counts[0]) / t0) / (double(s.counts[1]) / t1));
+        stats& k = st_[s.key];
+        const double sd = k.n > 1 ? std::sqrt(k.m2 / double(k.n - 1)) : 0;
+        const bool off = k.n >= 3 && std::abs(x - k.mean) > std::max(SIGMAS * sd, FLOOR);
+        if (off && k.pending) {  // second outlier in a row: a new regime, from these two steps
+            const double first = k.held;
+            const long changes = k.changes + 1;
+            k = stats{};
+            k.changes = changes;
+            add(k, first), add(k, x);
+            return;
+        }
+        if (off) { k.pending = true, k.held = x; return; }
+        k.pending = false;
+        add(k, x);
+    }
+
+    bool timed() const override { return true; }
+    long changes(int key) const { const auto it = st_.find(key); return it == st_.end() ? 0 : it->second.changes; }
+
+private:
+    struct stats {
+        long n = 0, changes = 0;
+        double mean = 0, m2 = 0, held = 0;
+        bool pending = false;
+    };
+    static void add(stats& k, double x) {  // Welford
+        k.n++;
+        const double d = x - k.mean;
+        k.mean += d / double(k.n), k.m2 += d * (x - k.mean);
+    }
+    long start_, grain_, total_ = 0;
+    std::map<int, stats> st_;
+};
+
 class fastest_of : public policy {
 public:
     static constexpr long FIRST = 16, EVERY = 64, LATEST = 256;

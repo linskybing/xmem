@@ -3,12 +3,14 @@
 //   W warm-up, Q quiet, D DIMM (threads streaming memcpy), P PCIe (another GPU copying host->device), C CPU (ALU spin).
 // One line per step: phase,step,gpu_share,seconds. Every step's sum is checked (the data are all 1.0).
 // usage: split_ram POLICY [--mb D] [--steps S] [--phases WQDPCQ] [--threads T] [--nb B] [--gpu G] [--nbgpu H]
-//   POLICY: fixed:F (GPU share F in [0, 1]) | dyn (finish_order from 0.5)
+//   POLICY: fixed:F (GPU share F in [0, 1]) | dyn (finish_order from 0.5) | rate (rate_shift from 0.5) | adam:LR (Adam on the finish gap, from 0.5)
 // Run under numactl --cpunodebind=N --membind=N with N the GPU's node.
 #include <cuda_runtime.h>
 #include <omp.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +84,32 @@ struct neighbours {
     }
 };
 
+// Baseline for the comparison only: the GPU share as one parameter trained by Adam on the finish-time gap
+// g = (t_gpu - t_cpu) / (t_gpu + t_cpu) (> 0: the GPU is late, its share should fall).
+class adam_share : public xmem::split::policy {
+public:
+    adam_share(double start, long grain, double lr) : s_(start), grain_(grain), lr_(lr) {}
+    std::vector<long> choose(int, long total) override {
+        total_ = total;
+        return xmem::split::two(xmem::split::grains(std::lround(s_ * double(total)), total, grain_), total);
+    }
+    void observe(const xmem::split::step& st) override {
+        if (st.done.size() != 2 || !(st.done[0] > 0) || !(st.done[1] > 0)) return;
+        const double g = (st.done[0] - st.done[1]) / (st.done[0] + st.done[1]);
+        t_++, m_ = B1 * m_ + (1 - B1) * g, v_ = B2 * v_ + (1 - B2) * g * g;
+        const double mh = m_ / (1 - std::pow(B1, t_)), vh = v_ / (1 - std::pow(B2, t_));
+        s_ = std::clamp(s_ - lr_ * mh / (std::sqrt(vh) + 1e-8), 0.0, 1.0);
+    }
+    bool timed() const override { return true; }
+
+private:
+    static constexpr double B1 = 0.9, B2 = 0.999;
+    double s_;
+    long grain_, total_ = 0;
+    double lr_, m_ = 0, v_ = 0;
+    int t_ = 0;
+};
+
 long arg(int argc, char** argv, const char* name, long dflt)
 {
     for (int i = 2; i + 1 < argc; i++)
@@ -103,11 +131,13 @@ int run(int argc, char** argv)
 
     std::shared_ptr<xmem::split::policy> p;
     if (pol == "dyn") p = std::make_shared<xmem::split::finish_order>(n4 / 2 / grain * grain, false, grain);
+    else if (pol.rfind("adam:", 0) == 0) p = std::make_shared<adam_share>(0.5, grain, std::stod(pol.substr(5)));
+    else if (pol == "rate") p = std::make_shared<xmem::split::rate_shift>(n4 / 2 / grain * grain, grain);
     else if (pol.rfind("fixed:", 0) == 0) {
         const double f = std::stod(pol.substr(6));
         if (!(f >= 0 && f <= 1)) throw std::invalid_argument("fixed share outside [0, 1]");
         p = std::make_shared<xmem::split::fixed>(long(f * n4) / grain * grain, grain);
-    } else throw std::invalid_argument("policy: fixed:F or dyn");
+    } else throw std::invalid_argument("policy: fixed:F, dyn or rate");
 
     ck(cudaSetDevice(gpu), "gpu");
     float4* x = nullptr;
