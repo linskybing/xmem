@@ -37,7 +37,7 @@ struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci,
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; uint64_t adopt_id; };
 struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
 struct xmem_claims { uint32_t n, pad; uint64_t out; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)

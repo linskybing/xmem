@@ -220,6 +220,7 @@ static int run(int argc, char** argv)
     const uint64_t span = uint64_t(xmem::f64_in(argv[6], "LBA_SPAN_GiB", 0) * (1ull << 30));
     const double secs = xmem::f64_in(argv[7], "SECONDS", 1e-9), warm = xmem::env_f64("ARB_WARM", 2, 0);
     const double gbps = xmem::env_f64("ARB_RATE_GBPS", 0, 0), gap_ns = gbps > 0 ? bytes / gbps : 0;  // B / (GB/s) = ns
+    const unsigned sleep_us = unsigned(xmem::env_u64("ARB_TENANT_SLEEP_US", 0, 0, 100000));
     const std::string sockp = xmem::env_str("ARB_SOCK"), part = xmem::env_str("ARB_PART");
     if (sockp.empty() || part.empty() || bytes % 4096 || ext % bytes || span < bytes) throw std::runtime_error("BYTES a multiple of 4096 dividing the extent, LBA span >= BYTES, ARB_SOCK and ARB_PART set");
     if (!xmem::env_str("ARB_CORE").empty()) cli::pin_to(xmem::env_u64("ARB_CORE", 0, 0, CPU_SETSIZE - 1));
@@ -275,7 +276,9 @@ static int run(int argc, char** argv)
             tag++, out++;
         }
         if (tag != tag0) wake(*r, s);  // a system call only if the server announced it sleeps
+        unsigned got = 0;
         for (Cpl c; r->cpl.pop(c);) {
+            got++;
             out--;
             const double t = cli::now_ns();
             if (fc) fc->completed(c.tag, !c.status);
@@ -289,6 +292,7 @@ static int run(int argc, char** argv)
                 at.add(float((t - m0) / 1e6));
             }
         }
+        if (sleep_us && tag == tag0 && got == 0) usleep(sleep_us);
     }
     if (fc) {  // the reads still out, then the last partial groups
         for (const double end = cli::now_ns() + xmem::TIMEOUT_NS; out;) {

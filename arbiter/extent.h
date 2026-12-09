@@ -67,6 +67,12 @@ public:
         if (drives_.size() <= tenant) drives_.resize(tenant + 1, {0, 0});
         drives_[tenant] = d;
     }
+    void revoke(uint32_t tenant)
+    {
+        if (tenant < drives_.size()) drives_[tenant] = {0, 0};
+        for (size_t i = 0; i < meta_.size(); i++)
+            if (meta_[i].tenant == tenant) meta_[i].len = 0, bus_[i].clear();
+    }
     // A request becomes a command only if the tenant owns the extent, the range fits it and the drive extent, and the
     // sizes are whole NVMe pages; otherwise nothing is sent (the caller answers REJECTED).
     bool command(uint32_t tenant, const Req& r, Cmd& out) const

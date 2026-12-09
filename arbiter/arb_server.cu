@@ -4,8 +4,9 @@
 // tenant dies), moves the pin into the issuer's own /dev/xmem file (XMEM_ADOPT: the bus addresses come from the kernel,
 // never from the tenant, and closing that file, also on a crash, deletes the queues before anything is unpinned),
 // registers the extent and the tenant's LBA range, and answers with the name of the tenant's shared-memory ring. Once all
-// N tenants are in, it sends each a start byte and serves. A tenant whose socket closes is dead: its queued requests are
-// dropped, its completions discarded, its extent stays pinned until exit (its in-flight commands may still land there).
+// N startup-cohort tenants are in, it sends each a start byte and serves. A tenant whose socket closes is dead: its
+// queued requests are dropped, its completions discarded, and once its in-flight commands drain its extent is revoked,
+// unpinned (XMEM_UNPIN_VRAM) and unmapped/released without restarting the server (unless the peer drive is stuck).
 // Data SSD <-> VRAM by P2P only. Run as root, outside MPS.
 //   arb_server CONFIG SECONDS weight:lba_lo_GiB:lba_hi_GiB[:uid] [...]   one per tenant id 0..N-1; LBAs relative to ARB_PART;
 //     uid: the user that may register as that tenant (default: the server's). With a uid given the socket is open to every
@@ -41,8 +42,20 @@
 using namespace xmem::arbiter;
 constexpr time_t HELLO_SECONDS = 2;  // a client's hello must arrive within this
 
-// A tenant: its weight, LBA range (bytes into ARB_PART), the user that may register as it, and its connection.
-struct T { double w = 0; uint64_t lo = 0, hi = 0; uid_t uid = 0; int sock = -1; XRings* r = nullptr; bool dead = false; };
+// A tenant: its weight, LBA range (bytes into ARB_PART), the user that may register as it, its connection, and its adopted VRAM extent.
+struct T {
+    double w = 0;
+    uint64_t lo = 0, hi = 0;
+    uid_t uid = 0;
+    int sock = -1;
+    XRings* r = nullptr;
+    bool dead = false;
+    CUmemGenericAllocationHandle mh = 0;
+    CUdeviceptr va = 0;
+    uint64_t vram_bytes = 0;
+    uint64_t adopt_id = 0;
+    bool reclaimed = false;
+};
 
 // weight:lo_GiB:hi_GiB[:uid] per argument; any_uid: some tenant names its user
 static std::vector<T> parse_tenants(int argc, char** argv, int first, bool& any_uid)
@@ -114,11 +127,16 @@ static bool register_one(int s, std::vector<T>& ts, const xmem::namespace_info& 
     if (cuMemSetAccess(va, h.bytes, &acc, 1)) return refuse("access");
     std::vector<uint64_t> vb;
     std::string claim;
-    try { vb = is.adopt(fds[1], h.bytes, claim); } catch (const std::exception& e) { return refuse(e.what()); }
+    uint64_t adopt_id = 0;
+    try { vb = is.adopt(fds[1], h.bytes, claim, &adopt_id); } catch (const std::exception& e) { return refuse(e.what()); }
     close(fds[0]), close(fds[1]);  // the mapping keeps the memory, the issuer's file the pin
     T& t = ts[h.tenant];
     const uint32_t id = ex.add({h.tenant, h.bytes, vb});
     ex.drive(h.tenant, {ns.lba0 + t.lo / ns.lba_bytes, (t.hi - t.lo) / ns.lba_bytes});
+    t.mh = mh;
+    t.va = va;
+    t.vram_bytes = h.bytes;
+    t.adopt_id = adopt_id;
     t.r = map_rings(shm_name(h.tenant), true, t.uid);
     rp.ok = int32_t(id) + 1;  // the tenant's extent id + 1
     rp.lo = t.lo / ns.lba_bytes * ns.lba_bytes;
@@ -150,9 +168,9 @@ static void register_tenants(std::vector<T>& ts, int ls, const xmem::namespace_i
 }
 
 // Serves until every tenant is gone or 30 s past the window [m0, m1); per tenant the device time served in the window.
-static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*>& rings, Wfq& q, const Extents& ex, Issuer& is,
-                                         double m0, double m1, double live_ns, double spin_ns, std::vector<TenantStats>& st,
-                                         double& busy, double ratio_ns, size_t classes)
+static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*>& rings, Wfq& q, Extents& ex, Issuer& is,
+                                         CpuP2P& p2p, double m0, double m1, double live_ns, double spin_ns,
+                                         std::vector<TenantStats>& st, double& busy, double ratio_ns, size_t classes)
 {
     std::vector<double> served0(ts.size()), served1(ts.size());
     std::vector<int> socks;
@@ -161,6 +179,29 @@ static std::vector<double> serve_tenants(std::vector<T>& ts, std::vector<XRings*
     double next_ratio = m0;
     busy = serve_live(rings, socks, ex, q, is, st, live_ns, spin_ns, [&](double now) {
         if (!started && now >= m0) { started = true; for (uint32_t i = 0; i < ts.size(); i++) served0[i] = q.served(i); }
+        for (uint32_t i = 0; i < ts.size(); i++) {
+            if (!rings[i] && !ts[i].reclaimed && q.inflight(i) == 0) {
+                ex.revoke(i);
+                const bool unpinned = !ts[i].adopt_id || p2p.unpin_vram(ts[i].adopt_id);
+                if (unpinned) {
+                    ts[i].adopt_id = 0;
+                    if (ts[i].va) {
+                        cuMemUnmap(ts[i].va, ts[i].vram_bytes);
+                        cuMemAddressFree(ts[i].va, ts[i].vram_bytes);
+                        ts[i].va = 0;
+                    }
+                    if (ts[i].mh) {
+                        cuMemRelease(ts[i].mh);
+                        ts[i].mh = 0;
+                    }
+                    printf("reclaim,%u,%.1f,%llu\n", i, (now - m0) / 1e6, (unsigned long long) ts[i].vram_bytes);
+                    fflush(stdout);
+                } else {
+                    fprintf(stderr, "arb_server: tenant %u VRAM kept pinned (peer drive stuck)\n", i);
+                }
+                ts[i].reclaimed = true;
+            }
+        }
         if (ratio_ns > 0 && started && !ended && now >= next_ratio) {  // buffered stdout: no system call per line
             next_ratio += ratio_ns;
             printf("ratio,%.0f,%u,%.1f,%.1f", (now - m0) / 1e6, q.inflight(), q.inflight_cost() / 1e3, q.interference() / 1e3);
@@ -204,9 +245,11 @@ static int run(int argc, char** argv)
     Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);  // with ARB_NULL only for the pins
     NullIssuer nul;
-    Issuer& io = xmem::env_u64("ARB_NULL", 0, 0, 1) ? static_cast<Issuer&>(nul) : is;
+    const bool use_null = xmem::env_u64("ARB_NULL", 0, 0, 1);
+    Issuer& io = use_null ? static_cast<Issuer&>(nul) : is;
     const bool no_flush = !xmem::env_u64("ARB_FLUSH", 1, 0, 1);
     if (!xmem::env_str("ARB_HOLD_US").empty()) is.hold_for(xmem::env_f64("ARB_HOLD_US", 0, 0) * 1e3);
+    if (!xmem::env_str("ARB_HOLD_MIN_QD").empty()) is.hold_min_qd(unsigned(xmem::env_u64("ARB_HOLD_MIN_QD", 0, 0, 1024)));
     const char* timing_only = "arb_server: ARB_FLUSH=0: completions are returned without the GPU write flush; results are "
                               "for timing only, data may not have landed when a tenant sees its completion\n";
     if (no_flush) is.skip_flush_for_timing(), fputs(timing_only, stderr);
@@ -227,7 +270,7 @@ static int run(int argc, char** argv)
     const double t0 = cli::now_ns(), m0 = t0 + warm * 1e9, m1 = m0 + secs * 1e9;
     std::vector<TenantStats> st(ts.size());
     double busy = 0;
-    const std::vector<double> got = serve_tenants(ts, rings, q, ex, io, m0, m1, live_ns, spin_ns, st, busy, ratio_ns, cfg.classes.size());
+    const std::vector<double> got = serve_tenants(ts, rings, q, ex, io, is, m0, m1, live_ns, spin_ns, st, busy, ratio_ns, cfg.classes.size());
     double sum = 0;
     unsigned long long requests = 0;
     for (double g : got) sum += g;

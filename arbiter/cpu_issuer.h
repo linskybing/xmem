@@ -61,14 +61,26 @@ public:
             throw std::runtime_error("cpu issuer: pin VRAM: " + std::string(strerror(errno)));
         return bus;
     }
-    std::vector<uint64_t> adopt(int xfd, uint64_t len, std::string& claim) const
+    std::vector<uint64_t> adopt(int xfd, uint64_t len, std::string& claim, uint64_t* adopt_id = nullptr) const
     {
         std::vector<uint64_t> bus(len / GPU_PAGE);
-        xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}};
+        xmem_adopt a{xfd, dma_, len, reinterpret_cast<uint64_t>(bus.data()), {}, 0};
         if (!ex_.vram() || len % GPU_PAGE || ioctl(xm_, XMEM_ADOPT, &a))
             throw std::runtime_error("cpu issuer: adopt a tenant's pin: " + std::string(strerror(errno)));
         claim.assign(a.uid, strnlen(a.uid, sizeof a.uid));
+        if (adopt_id) *adopt_id = a.adopt_id;
         return bus;
+    }
+    // Unpins all VRAM extents moved by adopt_id. Returns false (leaving pins held) if the peer drive is stuck (-EIO).
+    bool unpin_vram(uint64_t adopt_id) const
+    {
+        if (!ex_.vram() || xm_ < 0 || !adopt_id) return true;
+        if (ioctl(xm_, XMEM_UNPIN_VRAM, &adopt_id)) {
+            if (errno == EIO)
+                return false;
+            throw std::runtime_error("cpu issuer: unpin VRAM: " + std::string(strerror(errno)));
+        }
+        return true;
     }
     // Bus addresses (per 4 KiB) of len bytes of host RAM at p, pinned under the issuer's file, for Memory::host extents.
     std::vector<uint64_t> pin_host(void* p, uint64_t len) const
@@ -170,7 +182,8 @@ public:
     void skip_flush_for_timing() { timing_only_ = true; }
     // How long the oldest held completion may wait for others to share its flush (default: one mean flush time).
     void hold_for(double ns) { hold_ns_ = ns; }
-    double hold_ns() const { return hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0; }
+    void hold_min_qd(unsigned qd) { hold_min_qd_ = qd; }
+    double hold_ns() const { return in_flight_ < hold_min_qd_ ? 0.0 : hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0; }
     bool needs_flush() const { return flush_; }
     unsigned long long flushes() const { return flushes_; }
     double flush_ns() const { return flush_ns_; }
@@ -270,6 +283,7 @@ private:
     unsigned long long taken_ = 0;
     FlushHold hold_;
     double hold_ns_ = -1;
+    unsigned hold_min_qd_ = 0;
     uint32_t dma_;
     int xm_ = -1;
     uint8_t* db_ = nullptr;

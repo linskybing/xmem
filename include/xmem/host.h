@@ -56,7 +56,7 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };  // another /dev/xmem file's VRAM pins move to this one; uid: its claim
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; uint64_t adopt_id; };  // another /dev/xmem file's VRAM pins move to this one; uid: its claim; adopt_id: for XMEM_UNPIN_VRAM
 // A claim: pins for drive pci only, queues on ids [qid0, qid0 + nq) only, doorbells stride bytes apart; its node lists
 // only itself (XMEM_CLAIM_LIST, room for n at out).
 struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
@@ -81,6 +81,7 @@ inline CUmemAllocationProp p2p_vram(CUdevice d)
 #define XMEM_QUEUE _IOW('x', 4, xmem::xmem_queue)
 #define XMEM_ADOPT _IOWR('x', 5, xmem::xmem_adopt)
 #define XMEM_CLAIM_LIST _IOWR('x', 8, xmem::xmem_claims)
+#define XMEM_UNPIN_VRAM _IOW('x', 9, uint64_t)
 
 namespace detail {
 
