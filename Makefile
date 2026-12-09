@@ -12,7 +12,7 @@ PROGS := tests/pins tests/claim_node tests/nvme_soft tests/cache_soft tests/cach
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the claim limits of xmem.ko, the split policies, the path registry, the conformance kit,
 # topology, the resource model and the benchmarks' latency summary; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/test_client arbiter/test_stress arbiter/pattern_fill arbiter/bench_serve arbiter/bench_scenario arbiter/bench_parallel apps/vsearch/vsearch_host
+HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/test_client arbiter/test_stress arbiter/pattern_fill arbiter/bench_serve apps/vsearch/vsearch_host
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
