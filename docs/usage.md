@@ -59,6 +59,8 @@ xmem::error(c);          // the first failed I/O's status, 0 if none; xmem::misu
 ```
 
 Driving a queue directly (`nvme_claim`, `nvme_submit`, then `nvme_take` in a later kernel, as `tests/nvme_soft.cu`):
+- The lanes of one warp use one queue per SSD: lanes writing two queues' doorbells at once have made a drive run stale
+  commands of a Linux queue (design, NVMe queues).
 - A command submitted without `result` holds its id until it is taken, across kernel boundaries. Keep fewer than `IDS`
   such commands on one queue, and send nothing else on that queue meanwhile: a claim that needs one of those ids
   waits for a take that cannot run yet, and if it holds the SMs the take kernel needs, it times out and kills the queue.

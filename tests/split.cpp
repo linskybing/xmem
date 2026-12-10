@@ -1,5 +1,6 @@
 // xmem::split policies on synthetic steps (no GPU work): fixed counts, finish-order balancing, the fastest of several.
 #include <cstdio>
+#include <random>
 
 #include "check.h"
 #include "xmem/split.h"
@@ -26,6 +27,21 @@ static int run() {
         p.observe(one(1, {first, H - first}, first < 3000 ? 1.0 : 0.0, 0.01));
     }
     CK(std::abs(first - 3000) <= 2 * G);
+    int steps = 0;  // the balance moves to 6000 (a neighbour slowed reader 1): followed in a few steps, not one grain a step
+    for (; steps < 40 && std::abs(first - 6000) > 2 * G; steps++) {
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 6000 ? 1.0 : 0.0, 0.01));
+    }
+    CK(steps <= 12);
+    for (int i = 0; i < 30; i++) {  // and it settles there again
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 6000 ? 1.0 : 0.0, 0.01));
+    }
+    CK(std::abs(first - 6000) <= 2 * G);
+    for (int i = 0; i < 30; i++) {  // back to 3000 for the key test below
+        first = p.choose(1, H)[0];
+        p.observe(one(1, {first, H - first}, first < 3000 ? 1.0 : 0.0, 0.01));
+    }
     p.choose(8, H);  // a new key starts from the tuned one
     CK(std::abs(p.at().at(8) - p.at().at(1)) <= G);
     CK(finish_order(4096, true, G).choose(8, H)[0] == 4096);
@@ -35,6 +51,30 @@ static int run() {
         t.observe(one(1, {first, H - first}, 1.0, 0.01));
     }
     CK(t.choose(1, H)[0] > H / 2 && (t.choose(1, H / 2) == std::vector<long>{H / 2, 0}));
+
+    {  // rate_shift: one jump to the balance, a lone outlier and 2 % noise move nothing, a real change in two steps
+        rate_shift q(H / 2, G);
+        std::mt19937_64 g(5);
+        std::uniform_real_distribution<double> u(0.98, 1.02);
+        double r0 = 1.0, r1 = 3.0;  // units per second: the balance is H / 4
+        const auto step_at = [&](double noise0) {
+            const std::vector<long> c = q.choose(1, H);
+            const double t0 = double(c[0]) / (r0 * noise0), t1 = double(c[1]) / (r1 * u(g));
+            step st = one(1, c, t0 < t1 ? 1.0 : 0.0, std::max(t0, t1));
+            st.done = {t0, t1};
+            q.observe(st);
+            return c[0];
+        };
+        for (int i = 0; i < 200; i++) first = step_at(u(g));
+        CK(std::abs(first - H / 4) <= 2 * G && q.changes(1) == 0);
+        step_at(3.0);  // one outlier (a hiccup): no change
+        first = step_at(u(g));
+        CK(std::abs(first - H / 4) <= 2 * G && q.changes(1) == 0);
+        r0 = 3.0;  // reader 1 slowed relative to reader 0: the balance is H / 2
+        int k = 0;
+        for (; k < 10 && std::abs(first - H / 2) > 2 * G; k++) first = step_at(u(g));
+        CK(k <= 3 && q.changes(1) == 1);
+    }
 
     // fastest of several: the fastest wins, losers are measured ever more rarely, a change is still found
     std::vector<long> firsts = {1024, -1, 0, 2048};

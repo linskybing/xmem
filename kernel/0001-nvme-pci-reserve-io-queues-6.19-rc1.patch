@@ -6,15 +6,18 @@ reserved_queues=N asks the controller (Set Features, Number of Queues) for N mor
 I/O queues than Linux uses. nvme_pci_peer_queue() creates or deletes a queue pair
 on one of those IDs, above Linux's own, with interrupts off and caller-supplied
 DMA addresses, so a GPU can own the queue while Linux keeps the controller.
+nvme_pci_linux_queues() tells the peer's driver how many I/O queue IDs Linux
+may use, so it can keep the peer's doorbells clear of Linux's.
 
 --- a/drivers/nvme/host/nvme.h
 +++ b/drivers/nvme/host/nvme.h
-@@ -914,6 +914,8 @@
+@@ -914,6 +914,9 @@
  		      unsigned int dword11, void *buffer, size_t buflen,
  		      void *result);
  int nvme_set_queue_count(struct nvme_ctrl *ctrl, int *count);
 +struct pci_dev;
 +int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
++int nvme_pci_linux_queues(struct pci_dev *pdev);
  void nvme_stop_keep_alive(struct nvme_ctrl *ctrl);
  int nvme_reset_ctrl(struct nvme_ctrl *ctrl);
  int nvme_reset_ctrl_sync(struct nvme_ctrl *ctrl);
@@ -65,7 +68,7 @@ DMA addresses, so a GPU can own the queue while Linux keeps the controller.
  
  	if (nr_io_queues == 0)
  		return 0;
-@@ -4063,6 +4074,46 @@
+@@ -4063,6 +4074,63 @@
  	.err_handler	= &nvme_err_handler,
  };
  
@@ -108,6 +111,23 @@ DMA addresses, so a GPU can own the queue while Linux keeps the controller.
 +	return ret > 0 ? -EIO : ret;
 +}
 +EXPORT_SYMBOL_GPL(nvme_pci_peer_queue);
++
++/**
++ * nvme_pci_linux_queues - how many I/O queues Linux may use on a controller
++ * @pdev: the controller
++ *
++ * Return: N, for queue IDs 1..N (a peer takes IDs above them), or -ENODEV if
++ * this driver does not drive @pdev.
++ */
++int nvme_pci_linux_queues(struct pci_dev *pdev)
++{
++	struct nvme_dev *dev = pci_get_drvdata(pdev);
++
++	if (pdev->driver != &nvme_driver || !dev)
++		return -ENODEV;
++	return dev->nr_allocated_queues - 1;
++}
++EXPORT_SYMBOL_GPL(nvme_pci_linux_queues);
 +
  static int __init nvme_init(void)
  {

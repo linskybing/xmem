@@ -4,7 +4,9 @@
 # nvme_backend.cuh includes nvme.cuh; backends include no container; array.cuh builds on the core and default_cache.cuh
 # only; the library includes only its own headers and system ones (so no plugin's header). Configuration: the
 # environment is read only in options.h; setenv / putenv / unsetenv nowhere; no XMEM_POLICY. Logs: the library prints
-# only on error or warning paths (the allow-list below, each with its reason).
+# only on error or warning paths (the allow-list below, each with its reason). Ordering: completions leave the CPU
+# issuers only through flushed(), skipped only through skip_flush_for_timing(), which only arb_server calls (ARB_FLUSH=0,
+# for timing). Doorbells: GPU code picks a queue only in the places below, each with one queue per warp (a tripwire).
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 fail() { echo "rules: $*"; bad=1; }
@@ -17,7 +19,7 @@ inc() { sed -nE 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]([^>"]+)[>"]
 code_of() { awk '{sub(/\/\/.*/, ""); print FILENAME ":" FNR ": " $0}' "$@"; }  # file:line: code, comments dropped
 lib=() code=()
 while IFS= read -r f; do lib+=("$f"); done < <(files 'include/*' | grep -E '\.(h|cuh|hpp)$')
-while IFS= read -r f; do code+=("$f"); done < <(files 'include/*' 'tests/*' 'bench/*' 'arbiter/*' 'tools/*' 'kernel/*' | grep -E '\.(h|cuh|hpp|cu|cpp|cc|cxx|c)$')
+while IFS= read -r f; do code+=("$f"); done < <(files 'include/*' 'tests/*' 'bench/*' 'arbiter/*' 'apps/*' 'tools/*' 'kernel/*' | grep -E '\.(h|cuh|hpp|cu|cpp|cc|cxx|c)$')
 [ ${#lib[@]} -gt 0 ] || { echo "rules: no library files found under include/"; exit 2; }
 
 core=(include/xmem/cache.cuh include/xmem/policy.cuh include/xmem/backend.h include/xmem/cuda_compat.h include/xmem/ptx.cuh)
@@ -56,5 +58,33 @@ code_of "${lib[@]}" | grep -E '\benv_(str|u64|f64|list)\b' | grep -v '^include/x
 allowed='^include/xmem/main\.h:.*fprintf\(stderr|^include/xmem/registry\.h:.*fprintf\(stderr, "xmem: path type|^include/xmem/process\.h:.*fprintf\(stderr, "xmem: (GPU %d has no GPUDirect|freeing %s failed)|^include/xmem/host\.h:.*(perror\("xmem: munmap|fprintf\(stderr, "xmem: (unmapping|releasing) pinned VRAM failed)'
 code_of "${lib[@]}" | grep -E '\b(printf|puts|fprintf|fputs|perror|vprintf|vfprintf|putchar)\b|std::(cout|cerr|clog)' | grep -vE "$allowed" &&
   fail "library prints above (only errors and warnings may, see allowed)"
+
+# Ordering: the CPU issuers flush peer writes before they return completions (GPUs without write ordering): CpuP2P's reap
+# returns through flushed() or through FlushHold with flushed() as its flush, MultiDriveCpuP2P's through flushed(); the
+# only other caller of take_unflushed() is MultiDriveCpuP2P
+flushed=$(code_of arbiter/cpu_issuer.h | awk '/unsigned flushed\(unsigned n\)/, /return n;/')
+grep -q 'cuFlushGPUDirectRDMAWrites(' <<< "$flushed" && grep -q 'if (n && flush_ && !timing_only_)' <<< "$flushed" ||
+  fail "arbiter/cpu_issuer.h: flushed() returns completions without cuFlushGPUDirectRDMAWrites, or skips it on another condition"
+reap=$(code_of arbiter/cpu_issuer.h | awk '/unsigned reap\(Done\* out, unsigned max, double now_ns\) override/, /: +}$/')
+reap=$(sed -E 's/^[^:]*:[0-9]+: *//; s/ *$//' <<< "$reap")  # whole lines, so an allowed piece cannot carry another return
+ok=('if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));'
+  'return hold_.reap(out, max, now_ns, hold_ns(), in_flight_,'
+  '[&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });')
+grep -qxF "${ok[0]}" <<< "$reap" && grep -qxF "${ok[2]}" <<< "$reap" &&
+  ! grep 'return' <<< "$reap" | grep -qvxF -e "${ok[0]}" -e "${ok[1]}" -e "${ok[2]}" ||
+  fail "arbiter/cpu_issuer.h: CpuP2P::reap does not return through flushed(take_unflushed(...)) or FlushHold with flushed()"
+code_of arbiter/nvme_p2p_issuer.h | grep -qF 'return drives_[0].issuer->flushed(total);' ||
+  fail "arbiter/nvme_p2p_issuer.h: MultiDriveCpuP2P::reap does not return through flushed()"
+code_of "${code[@]}" | grep -E '\btake_unflushed\(' | grep -vE '^arbiter/(cpu_issuer|nvme_p2p_issuer)\.h:' &&
+  fail "take_unflushed() called above (only the CPU issuers' reap may)"
+code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|arb_server\.cu):' &&
+  fail "skip_flush_for_timing() called above (only arb_server may, for ARB_FLUSH=0)"
+# Doorbells: the lanes of one warp write the doorbells of one queue per SSD (docs/design.md, NVMe queues). Reviewed:
+# nvme_backend.cuh (queue() per warp; warp_queue() whole warps per queue, for ssd io and apps/vsearch; flush() one
+# thread), the soft-controller tests.
+# A tripwire for new places that index the queue array, not a proof: a change inside these files needs its own review.
+code_of "${code[@]}" | grep -E '\b(dev|s)(\.|->)q *[[+]|nvme_queue *[&*] *[A-Za-z_]+ *= *[^;]*\[' |
+  grep -vE '^(include/xmem/nvme_backend\.cuh|tests/(nvme_soft|cache_soft)\.cu):' &&
+  fail "a GPU queue is picked above outside the reviewed places (one queue per warp)"
 [ $bad = 0 ] && echo "rules ok"
 exit $bad

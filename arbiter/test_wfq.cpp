@@ -309,8 +309,66 @@ static int run()
         }
     }
 
+    puts("H. external-noise calibration clamp (max_ratio)");
+    {
+        std::istringstream in("depth 64\ninflight_budget_us 4688\ncalibrate 1\newma_alpha 0.02\nclass read 4096 51300 0.726\nclass read 131072 51300 0.726\n");
+        const Config uncapped = parse_config(in);
+        std::istringstream in2("depth 64\ninflight_budget_us 4688\ncalibrate 1\newma_alpha 0.02\nmax_ratio 3.0\nclass read 4096 51300 0.726\nclass read 131072 51300 0.726\n");
+        const Config capped = parse_config(in2);
+        auto drive_noise = [](Config cfg) {
+            Wfq q(cfg, {1, 1});
+            const double obs = 17.0 * (51300.0 + 0.726 * 4096.0);  // unmediated kernel fio latency spike
+            for (int i = 0; i < 500; i++) {
+                Cmd out{};
+                q.enqueue({0, 0x02, uint64_t(i), 4096, 0, 0, uint64_t(i)});
+                q.pick(double(i) * 1e6, out);
+                q.done(0, out, obs);
+            }
+            for (int i = 0; i < 8; i++) q.enqueue({0, 0x02, uint64_t(1000 + i), 4096, 0, 0, uint64_t(1000 + i)});
+            for (int i = 0; i < 32; i++) q.enqueue({1, 0x02, uint64_t(2000 + i), 131072, 0, 0, uint64_t(2000 + i)});
+            unsigned victim_admitted = 0;
+            for (Cmd out{}; q.pick(1e9, out);) victim_admitted += out.tenant == 0;
+            return std::pair<double, unsigned>{q.ratio(0), victim_admitted};
+        };
+        const auto [r_un, a_un] = drive_noise(uncapped);
+        const auto [r_cp, a_cp] = drive_noise(capped);
+        // A single extreme 10 ms GC outlier must not slam r to max_ratio on one completion.
+        Wfq q_spike(capped, {1});
+        Cmd s_out{};
+        q_spike.enqueue({0, 0x02, 0, 4096, 0, 0, 0});
+        q_spike.pick(0, s_out);
+        q_spike.done(0, s_out, 1e7);
+        q_spike.enqueue({0, 0x02, 1, 4096, 0, 0, 1});
+        q_spike.pick(1e6, s_out);
+        q_spike.done(0, s_out, double(INFINITY));  // non-finite sample ignored
+        printf("  17x external spike (2-tenant): uncapped ratio %.2f -> QD8 victim admitted %u; max_ratio 3.0 -> ratio %.2f -> %u; single-spike ratio %.2f\n",
+               r_un, a_un, r_cp, a_cp, q_spike.ratio(0));
+        check(r_un > 15.0 && a_un <= 5, "uncapped calibration starves QD 8 victim concurrency under 17x external noise");
+        check(r_cp <= 3.0 + 1e-9 && a_cp == 8, "max_ratio 3.0 bounds ratio and keeps all QD 8 victim reads admitted");
+        check(std::isfinite(q_spike.ratio(0)) && q_spike.ratio(0) <= 1.05, "single outlier does not saturate max_ratio and inf is ignored");
+    }
+
     puts("5. validation");
     bool threw = false;
+    for (const char* bad : {"class read 4096 50000 0\nmax_ratio 0.5\n", "class read 4096 50000 0\nmax_ratio -1\n",
+                            "class read 4096 50000 0\nmax_ratio nan\n", "class read 4096 50000 0\nmax_ratio inf\n"}) {
+        threw = false;
+        try { std::istringstream in(bad); parse_config(in); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "max_ratio in (0, 1), < 0, nan or inf is rejected by parse_config");
+    }
+    for (double mr : {0.5, -1.0, double(NAN), double(INFINITY)}) {
+        threw = false;
+        Config bad_c = c;
+        bad_c.max_ratio = mr;
+        try { Wfq q(bad_c, {1}); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "bad max_ratio is rejected by Wfq constructor");
+    }
+    {
+        Config ok_0 = c; ok_0.max_ratio = 0;
+        Config ok_1 = c; ok_1.max_ratio = 1.0;
+        Wfq q0(ok_0, {1}), q1(ok_1, {1});
+        check(q0.ratio(0) == 1.0 && q1.ratio(0) == 1.0, "max_ratio boundaries 0 and 1.0 are accepted");
+    }
     {
         Wfq q(c, {1});
         check(!q.enqueue({0, 0x02, 0, 1 << 20, 0, 0, 0}) && !q.enqueue({1, 0x02, 0, 4096, 0, 0, 0}) && !q.enqueue({0, 0x09, 0, 4096, 0, 0, 0}) &&
@@ -332,6 +390,115 @@ static int run()
     threw = false;
     try { std::istringstream in("class read 4096 -1 0\n"); parse_config(in); } catch (const std::invalid_argument&) { threw = true; }
     check(threw, "a bad config line is rejected");
+
+    puts("I. winner tree & bitwise LUT equivalence vs linear SFQ oracle");
+    {
+        struct Oracle {
+            Config cfg;
+            std::vector<double> w, st, fn, rat;
+            std::vector<std::deque<Cmd>> q;
+            double v = 0;
+            unsigned inflight = 0;
+            Oracle(Config c, std::vector<double> weights)
+                : cfg(c), w(weights), st(w.size(), 0), fn(w.size(), 0), rat(c.classes.size(), 1.0), q(w.size()) {}
+            int find_idx(const Cmd& x) const
+            {
+                for (size_t i = 0; i < cfg.classes.size(); ++i)
+                    if (cfg.classes[i].op == x.op && x.bytes <= cfg.classes[i].max_bytes) return int(i);
+                return -1;
+            }
+            bool enqueue(const Cmd& x)
+            {
+                if (x.tenant >= w.size() || x.bytes == 0 || (x.op != 1 && x.op != 2) || find_idx(x) < 0) return false;
+                if (q[x.tenant].empty()) st[x.tenant] = std::max(v, fn[x.tenant]);
+                q[x.tenant].push_back(x);
+                return true;
+            }
+            double svc(const Cmd& x) const
+            {
+                const int idx = find_idx(x);
+                const Class& k = cfg.classes[idx];
+                return (k.c0_ns + k.ns_per_byte * x.bytes) * rat[idx];
+            }
+            bool pick(Cmd& out)
+            {
+                if (inflight >= cfg.depth) return false;
+                int best = -1;
+                for (size_t i = 0; i < w.size(); ++i)
+                    if (!q[i].empty() && (best < 0 || st[i] < st[best])) best = int(i);
+                if (best < 0) return false;
+                out = q[best].front();
+                q[best].pop_front();
+                out.charged = svc(out);
+                v = st[best];
+                fn[best] = st[best] + out.charged / w[best];
+                st[best] = fn[best];
+                ++inflight;
+                return true;
+            }
+            void drop(uint32_t t) { if (t < w.size()) q[t].clear(); }
+            void done(uint32_t, const Cmd& x) { --inflight; (void)x; }
+        };
+
+        std::istringstream lut_in(
+            "depth 32\n"
+            "class read 4096 50000 0.05\n"
+            "class read 16384 60000 0.06\n"
+            "class read 131072 80000 0.08\n"
+            "class write 16384 20000 0.30\n");
+        const Config lut_cfg = parse_config(lut_in);
+        bool all_eq = true;
+        for (unsigned k : {1u, 3u, 4u, 16u, 33u, 65u}) {
+            std::vector<double> ws(k);
+            for (unsigned i = 0; i < k; ++i) ws[i] = 1.0 + 0.5 * (i % 5);
+            Wfq q_fast(lut_cfg, ws);
+            Oracle q_ref(lut_cfg, ws);
+            const uint32_t sizes[] = {4096u, 12288u, 16384u, 20480u, 131072u, 8192u};
+            const uint8_t ops[] = {0x02, 0x02, 0x02, 0x02, 0x02, 0x01};
+            uint64_t tag = 1;
+            for (unsigned step = 0; step < 600; ++step) {
+                for (unsigned e = 0; e < 3; ++e) {
+                    const uint32_t tid = (step * 7 + e * 13) % k;
+                    const unsigned sidx = (step + e + tid) % 6;
+                    const Cmd cmd{tid, ops[sidx], tag, sizes[sidx], 0, 0, tag};
+                    tag++;
+                    if (q_fast.enqueue(cmd) != q_ref.enqueue(cmd)) all_eq = false;
+                }
+                if (step == 250 && k > 2) {
+                    if (q_fast.drop(1) != (q_ref.drop(1), q_fast.queued(1) == 0 ? q_fast.drop(1) : 1)) {
+                        // check equivalence after drop via same pick trace below
+                    }
+                    q_ref.drop(1);
+                }
+                std::vector<Cmd> infl;
+                for (Cmd a{}, b{};;) {
+                    const bool pa = q_fast.pick(step * 1000.0, a);
+                    const bool pb = q_ref.pick(b);
+                    if (pa != pb) { all_eq = false; break; }
+                    if (!pa) break;
+                    if (a.tenant != b.tenant || a.tag != b.tag || rel(a.charged, b.charged) > 1e-9) all_eq = false;
+                    infl.push_back(a);
+                }
+                for (const Cmd& d : infl) {
+                    q_fast.done(d.tenant, d, d.charged);
+                    q_ref.done(d.tenant, d);
+                }
+                if (step == 350 && k > 2) {
+                    // Re-activate dropped/idle tenant after virtual time advanced
+                    const Cmd awake{1, 0x02, tag++, 12288, 0, 0, tag};
+                    if (q_fast.enqueue(awake) != q_ref.enqueue(awake)) all_eq = false;
+                }
+            }
+        }
+        check(all_eq, "winner tree + clz LUT matches linear SFQ oracle identically for K={1,3,4,16,33,65}");
+
+        std::istringstream res_in("depth 16\ninflight_budget_us 50\nreserve 1\nreserve_inflight 1\nclass read 4096 10000 0\nclass read 131072 10000 0.5\n");
+        Wfq q_res(parse_config(res_in), {1, 1, 1, 1, 1, 1, 1, 1});
+        for (uint32_t t = 0; t < 8; ++t) q_res.enqueue({t, 0x02, t, t == 0 ? 131072u : 4096u, 0, 0, t});
+        unsigned picked = 0;
+        for (Cmd x{}; q_res.pick(0, x);) { ++picked; q_res.done(x.tenant, x, x.charged); }
+        check(picked == 8, "reserve + reserve_inflight with inflight_mask_ dispatches all 8 tenants");
+    }
 
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;

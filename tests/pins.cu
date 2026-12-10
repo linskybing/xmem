@@ -4,13 +4,20 @@
 // fds that are not exported VRAM, ranges past the allocation, queue rings outside pinned memory,
 // queues on a device that is not an NVMe controller. Adopting moves one file's pins to another (addresses from the
 // kernel); refused: a file that is not /dev/xmem, the wrong size or device. With an NVMe controller's PCI address, also
-// a claim's pin adopted from its node. Run as root. Usage: pins [MiB [dddd:bb:dd.f]]
+// a claim's pin adopted from its node, and (run through sudo) one pinned by that user without privileges. Run as root.
+// Usage: pins [MiB [dddd:bb:dd.f]]
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,8 +25,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
+#include "../arbiter/xproc.h"  // send_fds, recv_fds: the mediated hand-over's fd passing
 #include "check.h"
 #include "xmem/main.h"
 
@@ -27,7 +37,7 @@ struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci,
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
 struct xmem_rw { uint64_t pa, val; uint32_t write; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; uint64_t adopt_id; };
 struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
 struct xmem_claims { uint32_t n, pad; uint64_t out; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
@@ -55,14 +65,20 @@ __global__ void fill(uint64_t* d, uint64_t pages)
         d[i * WORDS + (i + 1) % WORDS] = 0xF00D000000000000ULL | i;
 }
 
-static int run(int argc, char** argv)
+// GPU 0's primary context, current on this thread
+static CUresult context(CUdevice& dev)
 {
-    const size_t size = static_cast<size_t>(xmem::arg_u64(argc, argv, 1, 64, 1)) << 20, pages = size / PAGE;
-
-    CUdevice dev;
     CUcontext ctx;
-    CK(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&dev, 0) == CUDA_SUCCESS && cuDevicePrimaryCtxRetain(&ctx, dev) == CUDA_SUCCESS &&
-       cuCtxSetCurrent(ctx) == CUDA_SUCCESS);
+    CUresult r = cuInit(0);
+    if (r == CUDA_SUCCESS) r = cuDeviceGet(&dev, 0);
+    if (r == CUDA_SUCCESS) r = cuDevicePrimaryCtxRetain(&ctx, dev);
+    if (r == CUDA_SUCCESS) r = cuCtxSetCurrent(ctx);
+    return r;
+}
+
+// size bytes of VRAM a peer can DMA into, mapped at va and exported as the POSIX fd fd
+static CUresult vram(CUdevice dev, size_t size, CUdeviceptr& va, int& fd)
+{
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -72,13 +88,163 @@ static int run(int argc, char** argv)
     if (cuDeviceGetAttribute(&rdma_vmm, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, dev) == CUDA_SUCCESS && rdma_vmm)
         prop.allocFlags.gpuDirectRDMACapable = 1;
     CUmemGenericAllocationHandle h;
+    CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+    CUresult r = cuMemCreate(&h, size, &prop, 0);
+    if (r == CUDA_SUCCESS) r = cuMemAddressReserve(&va, size, 0, 0, 0);
+    if (r == CUDA_SUCCESS) r = cuMemMap(va, size, 0, h, 0);
+    if (r == CUDA_SUCCESS) r = cuMemSetAccess(va, size, &access, 1);
+    if (r == CUDA_SUCCESS) r = cuMemExportToShareableHandle(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    return r;
+}
+
+// Bytes charged to claim uid; UINT64_MAX when it is not listed
+static uint64_t charged(int x, const char* uid)
+{
+    xmem_claim all[16]{};
+    xmem_claims list{16, 0, (uint64_t) all};
+    if (ioctl(x, XMEM_CLAIM_LIST, &list))
+        return UINT64_MAX;
+    for (uint32_t i = 0; i < list.n && i < 16; i++)
+        if (!strcmp(all[i].uid, uid))
+            return all[i].vram_used + all[i].host_used;
+    return UINT64_MAX;
+}
+
+// 8. a tenant without privileges (argument 2, run through sudo): root makes a claim without queues (the mediated kind)
+//    and gives its node to the user who ran sudo; a child that keeps nothing of root's but stdio, with that user's ids and
+//    no capabilities, opens the node, pins VRAM of its own for the drive and sends the node's file over a socket; a
+//    /dev/xmem file adopts the pin and gets the claim's uid and the child's addresses. Destroy runs on every path.
+static constexpr size_t TENANT_BYTES = 2 << 20;
+struct Answer { char why[160]; uint64_t bus[TENANT_BYTES / PAGE]; };  // why: the tenant's failure, "" when pinned
+
+static bool no_caps()  // permitted, effective and ambient capability sets all empty
+{
+    std::ifstream f("/proc/self/status");
+    int empty = 0;
+    for (std::string l; std::getline(f, l);)
+        for (const char* k : {"CapPrm:", "CapEff:", "CapAmb:"})
+            empty += !l.rfind(k, 0) && std::strtoull(l.c_str() + strlen(k), nullptr, 16) == 0;
+    return empty == 3;
+}
+
+[[noreturn]] static void tenant(int sock, int parent_end, uid_t uid, gid_t gid, const char* node, uint32_t nvme)
+{
+    Answer m{};
+    int n = -1, fd = -1;
+    CUdevice dev = 0;
+    CUdeviceptr va = 0;
+    CUresult r = CUDA_SUCCESS;
+    close(parent_end);  // else, as a stdio number, it would survive and the child never see the parent's end close
+    const bool moved = sock == 3 || dup2(sock, 3) == 3;  // the socket becomes fd 3, every other inherited fd above closes
+    if (moved)
+        sock = 3;
+    if (!moved || close_range(4, ~0U, 0))
+        snprintf(m.why, sizeof m.why, "closing inherited files: %s", strerror(errno));
+    else if (setgroups(0, nullptr) || setresgid(gid, gid, gid) || setresuid(uid, uid, uid) ||
+             prctl(PR_SET_DUMPABLE, 1))  // as a user's own process: changing ids made it undumpable, /proc root's
+        snprintf(m.why, sizeof m.why, "dropping privileges: %s", strerror(errno));
+    else if (!setresuid(0, 0, 0) || !setresgid(0, 0, 0) || getgroups(0, nullptr) != 0 || !no_caps())
+        snprintf(m.why, sizeof m.why, "privileges left after dropping them");
+    else if ((n = open(node, O_RDWR)) < 0)
+        snprintf(m.why, sizeof m.why, "open %s: %s (errno %d)", node, strerror(errno), errno);
+    else if ((r = context(dev)) != CUDA_SUCCESS || (r = vram(dev, TENANT_BYTES, va, fd)) != CUDA_SUCCESS) {
+        const char* name = "?";
+        cuGetErrorName(r, &name);
+        snprintf(m.why, sizeof m.why, "CUDA: %s", name);
+    } else {
+        xmem_pin p{fd, 0, TENANT_BYTES, (uint64_t) m.bus, nvme, 0, (uint64_t) va};
+        if (ioctl(n, XMEM_PIN, &p))
+            snprintf(m.why, sizeof m.why, "XMEM_PIN through %s refused: %s (errno %d)", node, strerror(errno), errno);
+    }
+    try {
+        if (m.why[0])
+            send(sock, &m, sizeof m, MSG_NOSIGNAL);
+        else
+            xmem::arbiter::send_fds(sock, &m, sizeof m, &n, 1);
+        char end;
+        (void) recv(sock, &end, 1, 0);  // until the parent closes its end: the VRAM stays allocated while it adopts
+    } catch (...) {
+    }
+    close(n);  // a pin left in the node goes before the VRAM it holds
+    _exit(m.why[0] ? 1 : 0);  // never the parent's exit path
+}
+
+// Before this process starts CUDA: a child forked after that could not use it.
+static bool unprivileged(const char* bdf)
+{
+    const uid_t uid = uid_t(xmem::env_u64("SUDO_UID", 0, 0, uid_t(-2)));
+    const gid_t gid = gid_t(xmem::env_u64("SUDO_GID", 0, 0, gid_t(-2)));
+    if (!uid || !gid) {
+        puts("unprivileged tenant: not run (needs sudo from a user other than root)");
+        return true;
+    }
+    uint32_t nvme = 0;
+    CK(xmem::pci_id(bdf, nvme));
+    const int x = open("/dev/xmem", O_RDWR);
+    CK(x >= 0);
+    xmem_claim c{};
+    snprintf(c.uid, sizeof(c.uid), "pins-user");
+    c.pci = nvme, c.vram = TENANT_BYTES;  // nq 0: no queues, no doorbells
+    (void) ioctl(x, XMEM_CLAIM_DESTROY, c.uid);  // left by a run that failed
+    CK(ioctl(x, XMEM_CLAIM_CREATE, &c) == 0);  // from here no CK: destroy runs on every path
+    const std::string node = std::string("/dev/xmem-") + c.uid;
+    Answer m{};
+    char why[224] = "";
+    int sv[2] = {-1, -1}, fds[xmem::arbiter::MAX_FDS] = {-1, -1, -1, -1};
+    const timeval tv{60, 0};  // a tenant that hangs must not keep the claim
+    pid_t child = -1;
+    fflush(stdout), fflush(stderr);  // nothing buffered for the child to print again
+    if (chown(node.c_str(), uid, gid) || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) ||
+        setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) || (child = fork()) < 0)
+        snprintf(why, sizeof why, "setup: %s", strerror(errno));
+    if (child == 0)
+        tenant(sv[1], sv[0], uid, gid, node.c_str(), nvme);
+    close(sv[1]);
+    const bool got = child > 0 && xmem::arbiter::recv_fds(sv[0], &m, sizeof m, fds) == 1;
+    m.why[sizeof m.why - 1] = 0;
+    if (child > 0 && !got)
+        snprintf(why, sizeof why, "%s", m.why[0] ? m.why : "the tenant ended or hung without an answer");
+    std::vector<uint64_t> apa(TENANT_BYTES / PAGE);
+    xmem_adopt take{fds[0], nvme, TENANT_BYTES, (uint64_t) apa.data(), {}};
+    const int adopter = got ? open("/dev/xmem", O_RDWR) : -1;
+    if (got && (adopter < 0 || ioctl(adopter, XMEM_ADOPT, &take)))
+        snprintf(why, sizeof why, "XMEM_ADOPT: %s (errno %d)", strerror(errno), errno);
+    else if (got && (strcmp(take.uid, c.uid) || !std::equal(apa.begin(), apa.end(), m.bus)))
+        snprintf(why, sizeof why, "adopted with claim uid \"%.63s\", addresses %s", take.uid,
+                 std::equal(apa.begin(), apa.end(), m.bus) ? "equal" : "differ");
+    if (adopter >= 0)
+        close(adopter);  // unpins while the tenant still holds its VRAM
+    for (int f : fds)
+        if (f >= 0)
+            close(f);
+    close(sv[0]);
+    if (child > 0) {  // also a tenant that hangs: nothing of it is needed past here
+        kill(child, SIGKILL);
+        waitpid(child, nullptr, 0);
+    }
+    const uint64_t left = charged(x, c.uid);
+    const bool destroyed = ioctl(x, XMEM_CLAIM_DESTROY, c.uid) == 0;
+    if (!why[0] && (left || !destroyed))
+        snprintf(why, sizeof why, "%llu bytes charged after, destroy %s", (unsigned long long) left,
+                 destroyed ? "ok" : strerror(errno));
+    close(x);
+    const bool ok = !why[0];
+    printf("unprivileged tenant: uid %u gid %u without capabilities pins %zu KiB through %s (claim without queues); "
+           "/dev/xmem adopts it with the claim's uid and the same addresses; nothing charged and destroyed after: %s%s\n",
+           uid, gid, TENANT_BYTES >> 10, node.c_str(), ok ? "yes" : "NO: ", why);
+    return ok;
+}
+
+static int run(int argc, char** argv)
+{
+    const size_t size = static_cast<size_t>(xmem::arg_u64(argc, argv, 1, 64, 1)) << 20, pages = size / PAGE;
+    const bool unprivileged_ok = argc <= 2 || unprivileged(argv[2]);  // first: before CUDA starts in this process
+
+    CUdevice dev;
+    CK(context(dev) == CUDA_SUCCESS);
     CUdeviceptr va;
-    CK(cuMemCreate(&h, size, &prop, 0) == CUDA_SUCCESS);
-    CK(cuMemAddressReserve(&va, size, 0, 0, 0) == CUDA_SUCCESS && cuMemMap(va, size, 0, h, 0) == CUDA_SUCCESS);
-    CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, 0}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-    CK(cuMemSetAccess(va, size, &access, 1) == CUDA_SUCCESS);
     int fd;
-    CK(cuMemExportToShareableHandle(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) == CUDA_SUCCESS);
+    CK(vram(dev, size, va, fd) == CUDA_SUCCESS);
 
     int x = open("/dev/xmem", O_RDWR);
     CK(x >= 0);
@@ -210,16 +376,6 @@ static int run(int argc, char** argv)
         snprintf(c.uid, sizeof(c.uid), "pins-test");
         c.pci = nvme, c.vram = part;
         (void) ioctl(x, XMEM_CLAIM_DESTROY, c.uid);  // left by a run that failed
-        const auto charged = [&]() -> uint64_t {
-            xmem_claim all[16]{};
-            xmem_claims list{16, 0, (uint64_t) all};
-            if (ioctl(x, XMEM_CLAIM_LIST, &list))
-                return UINT64_MAX;
-            for (uint32_t i = 0; i < list.n && i < 16; i++)
-                if (!strcmp(all[i].uid, c.uid))
-                    return all[i].vram_used + all[i].host_used;
-            return UINT64_MAX;
-        };
         CK(ioctl(x, XMEM_CLAIM_CREATE, &c) == 0);  // from here no CK: both files close and destroy runs on every path
         const int tenant = open("/dev/xmem-pins-test", O_RDWR), adopter = open("/dev/xmem", O_RDWR);
         std::vector<uint64_t> tpa(parts + 16), cpa(parts + 16);
@@ -229,15 +385,15 @@ static int run(int argc, char** argv)
                   !strcmp(take.uid, c.uid) && std::equal(tpa.data(), tpa.data() + parts, cpa.data()) &&
                   ioctl(x, XMEM_CLAIM_DESTROY, c.uid) != 0 && errno == EBUSY;
         close(tenant);
-        claimed = claimed && charged() == part && ioctl(x, XMEM_CLAIM_DESTROY, c.uid) != 0 && errno == EBUSY;
+        claimed = claimed && charged(x, c.uid) == part && ioctl(x, XMEM_CLAIM_DESTROY, c.uid) != 0 && errno == EBUSY;
         close(adopter);
-        claimed = claimed && charged() == 0;
+        claimed = claimed && charged(x, c.uid) == 0;
         claimed = ioctl(x, XMEM_CLAIM_DESTROY, c.uid) == 0 && claimed;
         printf("claim: adopter got its uid, destroy refused while the adopter holds the pin (also with the tenant closed), "
                "nothing charged and destroyed after: %s\n", claimed ? "yes" : "NO");
     }
     bool ok = h_bad == 0 && wrong == 0 && hwrong == 0 && refused && mapped && !mwrong && absent_refused && adopt_refused && !awrong &&
-              claimed;
+              claimed && unprivileged_ok;
     printf("%s\n", ok ? "PINS OK" : "PINS FAILED");
     return ok ? 0 : 1;
 }

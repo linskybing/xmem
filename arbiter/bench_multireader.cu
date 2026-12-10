@@ -1,27 +1,35 @@
 // Multi-reader zero-SM arbiter benchmark with payload checksum verification.
 // Supports EmuP2PIssuer (--issuer emu) and real kernel-bypass MultiDriveCpuP2P (--issuer nvme),
 // traditional Linux O_DIRECT CPU I/O (--method linux_cpu_io), and co-scheduled FP16 GEMM (--co_gemm 1).
+// --check 1 (zero-SM, nvme): after the run, every destination slot against the kernel's read of its block.
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda_fp16.h>
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "cli.h"
+#include "content_check.h"
 #include "cuda_raii.h"
 #include "emu_issuer.h"
 #include "extent.h"
@@ -44,6 +52,7 @@ constexpr uint64_t EXTENT_BYTES = 16ULL << 20;  // 16 MiB floor per reader
 constexpr uint64_t LBA_BYTES = 4096;
 constexpr uint64_t EMU_LBA_SPAN_PER_READER = 1ULL << 20;  // 4 GiB emulated span per reader
 constexpr uint64_t NVME_SEED_BYTES = 64ULL << 20;         // 64 MiB deterministic pattern region on raw partition
+constexpr double TIMELINE_NS = 100e6;                     // each arbiter thread's counters are sampled this often
 
 inline void check_cublas(cublasStatus_t st, const char* what)
 {
@@ -85,25 +94,45 @@ inline uint64_t mono_ns()
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+inline uint32_t ctz_pow2_u32(uint32_t v, const char* what)
+{
+    if (v == 0U || (v & (v - 1U)) != 0U)
+        throw std::invalid_argument(std::string(what) + " must be a positive power of two");
+    uint32_t s = 0;
+    while ((v & 1U) == 0U) {
+        v >>= 1U;
+        ++s;
+    }
+    return s;
+}
+
 // Consumer kernel verifying DMA'd checksum stamps (emu_magic or physical SSD lba_magic) and updating tags/LBAs in-place.
 __global__ void consumer_verify_kernel(
-    uint32_t tenant, uint64_t lba_base, uint64_t max_lbas, uint64_t tag_stride,
-    uint32_t lba_mode, uint32_t req_lba_bytes, uint32_t sectors_per_4k,
+    uint32_t tenant, uint64_t lba_base, uint64_t max_lbas, uint64_t tag_stride, uint64_t lba_stride,
+    uint32_t lba_mode, uint32_t sectors_per_4k_shift,
     volatile uint64_t* ext_words, Req* reqs, uint32_t batch, uint64_t* err_cnt, uint64_t* verified_cnt)
 {
-    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t block_start = blockIdx.x * blockDim.x;
+    if (threadIdx.x == 0 && block_start < batch) {
+        const uint32_t rem = batch - block_start;
+        const uint32_t block_cnt = rem < blockDim.x ? rem : blockDim.x;
+        atomicAdd(reinterpret_cast<unsigned long long*>(verified_cnt), static_cast<unsigned long long>(block_cnt));
+    }
+    const uint32_t b = block_start + threadIdx.x;
     if (b >= batch) return;
-    Req r = reqs[b];
+    const uint64_t tag = reqs[b].tag;
+    const uint64_t lba = reqs[b].lba;
+    const uint64_t offset = reqs[b].offset;
     const uint64_t exp = lba_mode
-        ? lba_magic((lba_base + r.lba) / sectors_per_4k)
-        : emu_magic(tenant, lba_base + r.lba, r.tag);
-    const uint64_t got = ext_words[r.offset >> 3];
+        ? lba_magic((lba_base + lba) >> sectors_per_4k_shift)
+        : emu_magic(tenant, lba_base + lba, tag);
+    const uint64_t got = ext_words[offset >> 3];
     if (got != exp) atomicAdd(reinterpret_cast<unsigned long long*>(err_cnt), 1ULL);
-    ext_words[r.offset >> 3] = 0;
-    atomicAdd(reinterpret_cast<unsigned long long*>(verified_cnt), 1ULL);
-    r.tag += tag_stride;
-    r.lba = (r.tag * (r.bytes / req_lba_bytes)) % max_lbas;
-    reqs[b] = r;
+    ext_words[offset >> 3] = 0;
+    uint64_t nlba = lba + lba_stride;
+    if (nlba >= max_lbas) nlba -= max_lbas;
+    reqs[b].tag = tag + tag_stride;
+    reqs[b].lba = nlba;
 }
 
 // Non-persistent 1-block submission kernel baseline: writes B requests and sets req.tail.
@@ -141,6 +170,8 @@ struct DevRingPtrs {
     uint32_t lba_mode;
     uint32_t req_lba_bytes;
     uint32_t sectors_per_4k;
+    uint64_t lba_block_step;
+    uint64_t lba_block_off;
     uint32_t slot_rem[16];
 };
 
@@ -183,7 +214,9 @@ __global__ void persistent_2sm_multireader_kernel(
 
                 for (uint32_t i = lane; i < b_cnt; i += 32) {
                     const uint64_t tag = cur + i;
-                    const uint64_t lba = (tag * (rp.req_bytes / rp.req_lba_bytes)) % rp.max_lbas;
+                    const uint64_t spr = rp.req_bytes / rp.req_lba_bytes;
+                    const uint64_t nblks = rp.max_lbas / spr;
+                    const uint64_t lba = ((tag * rp.lba_block_step + rp.lba_block_off) % nblks) * spr;
                     const uint64_t off = (static_cast<uint64_t>(slot) * b_cnt + i) * rp.req_bytes;
                     const uint64_t pos = (cur + i) & (RING_CAP - 1);
                     rp.h_req_slot[pos] = Req{tag, lba, off, r, rp.req_bytes, 0x02};
@@ -213,7 +246,9 @@ __global__ void persistent_2sm_multireader_kernel(
                     my_slot = static_cast<uint32_t>((tag / b_cnt) % d_cnt);
                     if (rp.verify) {
                         const uint32_t bi = static_cast<uint32_t>(tag % b_cnt);
-                        const uint64_t lba = (tag * (rp.req_bytes / rp.req_lba_bytes)) % rp.max_lbas;
+                        const uint64_t spr = rp.req_bytes / rp.req_lba_bytes;
+                        const uint64_t nblks = rp.max_lbas / spr;
+                        const uint64_t lba = ((tag * rp.lba_block_step + rp.lba_block_off) % nblks) * spr;
                         const uint64_t off = (static_cast<uint64_t>(my_slot) * b_cnt + bi) * rp.req_bytes;
                         const uint64_t exp = rp.lba_mode
                             ? lba_magic((rp.lba_base + lba) / rp.sectors_per_4k)
@@ -275,20 +310,23 @@ struct VramExtent {
 
 struct GemmState {
     int n;
-    StreamGuard stream;
-    CublasGuard cublas;
+    __half alpha;
+    __half beta;
     RtDeviceMem<__half> a;
     RtDeviceMem<__half> b;
     RtDeviceMem<__half> c;
-    __half alpha;
-    __half beta;
+    StreamGuard stream;
+    EventGuard ev[2];
+    CublasGuard cublas;
 
     explicit GemmState(int gemm_n)
-        : n(gemm_n), stream(CU_STREAM_NON_BLOCKING),
+        : n(gemm_n), alpha(__float2half(1.0f)), beta(__float2half(0.0f)),
           a(static_cast<size_t>(gemm_n) * gemm_n),
           b(static_cast<size_t>(gemm_n) * gemm_n),
           c(static_cast<size_t>(gemm_n) * gemm_n),
-          alpha(__float2half(1.0f)), beta(__float2half(0.0f))
+          stream(CU_STREAM_NON_BLOCKING),
+          ev{EventGuard(CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING),
+             EventGuard(CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING)}
     {
         check_cublas(cublasSetStream(cublas.h, reinterpret_cast<cudaStream_t>(stream.s)), "cublasSetStream");
         check_cublas(cublasSetMathMode(cublas.h, CUBLAS_TENSOR_OP_MATH), "cublasSetMathMode");
@@ -297,6 +335,9 @@ struct GemmState {
         check_rt(cudaMemset(b.ptr, 0x3c, bytes), "memset gemm B");
         check_rt(cudaMemset(c.ptr, 0, bytes), "memset gemm C");
     }
+    ~GemmState() { drain_stream_nothrow(stream.s); }
+    GemmState(const GemmState&) = delete;
+    GemmState& operator=(const GemmState&) = delete;
 
     void step(int iters)
     {
@@ -309,7 +350,13 @@ struct GemmState {
         }
     }
 
-    void sync() { drain_stream_nonblocking(stream.s); }
+    void record(int slot) { check_cu(cuEventRecord(ev[slot & 1].e, stream.s), "gemm event record"); }
+    void wait(int slot) { check_cu(cuEventSynchronize(ev[slot & 1].e), "gemm event sync"); }
+    void sync()
+    {
+        record(0);
+        wait(0);
+    }
 };
 
 double measure_solo_gemm(int n, uint64_t dur_ms)
@@ -318,14 +365,21 @@ double measure_solo_gemm(int n, uint64_t dur_ms)
     gs.step(20);
     gs.sync();
 
-    const int batch = 8;
+    const int batch = 4;
     int total = 0;
+    int slot = 0;
     const uint64_t t0 = mono_ns();
+    gs.step(batch);
+    gs.record(slot);
     while ((mono_ns() - t0) < dur_ms * 1000000ULL) {
         gs.step(batch);
-        gs.sync();
+        gs.record(slot + 1);
+        gs.wait(slot);
         total += batch;
+        ++slot;
     }
+    gs.wait(slot);
+    total += batch;
     const double wall_s = (mono_ns() - t0) / 1e9;
     return (2.0 * n * n * n * total / wall_s) / 1e12;
 }
@@ -367,28 +421,46 @@ struct CoGemmRunner {
                 uint64_t m0 = 0;
                 uint64_t iters = 0;
                 const int batch = 4;
+                int slot = 0;
+                gs.step(batch);
+                gs.record(slot);
                 while (!stop.load(std::memory_order_acquire)) {
-                    gs.step(batch);
-                    gs.sync();
                     const bool m = measure.load(std::memory_order_acquire);
                     if (m && !was_meas) {
+                        gs.wait(slot);
                         m0 = mono_ns();
                         was_meas = true;
                         iters = 0;
-                    } else if (m) {
+                        gs.step(batch);
+                        gs.record(slot);
+                    } else if (!m && was_meas) {
+                        gs.wait(slot);
                         iters += batch;
-                    } else if (was_meas) {
                         const double wall_s = (mono_ns() - m0) / 1e9;
                         if (wall_s > 0.0) tflops = (2.0 * n * n * n * iters / wall_s) / 1e12;
                         was_meas = false;
+                        gs.step(batch);
+                        gs.record(slot);
+                    } else {
+                        gs.step(batch);
+                        gs.record(slot + 1);
+                        gs.wait(slot);
+                        ++slot;
+                        if (was_meas) iters += batch;
                     }
                 }
+                gs.wait(slot);
                 if (was_meas) {
+                    iters += batch;
                     const double wall_s = (mono_ns() - m0) / 1e9;
                     if (wall_s > 0.0) tflops = (2.0 * n * n * n * iters / wall_s) / 1e12;
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "xmem::arbiter: co_gemm failed: %s\n", e.what());
+                error.store(true, std::memory_order_release);
+                ready.store(true, std::memory_order_release);
+            } catch (...) {
+                std::fprintf(stderr, "xmem::arbiter: co_gemm failed: unknown exception\n");
                 error.store(true, std::memory_order_release);
                 ready.store(true, std::memory_order_release);
             }
@@ -415,6 +487,7 @@ struct Options {
     std::string issuer = "emu";
     std::string parts_arg;
     std::string workload = "scale";
+    std::string pattern = "seq";
     std::string consumer = "none";
     std::string out_path;
     int gemm_n = 4096;
@@ -427,8 +500,12 @@ struct Options {
     uint32_t warm_ms = 300;
     bool dma_payload = false;
     bool seed_ssd = false;
+    bool check = false;
+    unsigned check_nonzero_pct = 100;   // PASS needs at least this share of pages on non-zero blocks
+    unsigned check_ambiguous_pct = 0;   // and at most this share on blocks another drive holds too
+    double rate_gbps = 0;               // ARB_RATE_GBPS: zero-SM waves paced to this total rate (0: unpaced)
     bool co_gemm = false;
-    unsigned arb_cpu = 0;
+    std::vector<unsigned> arb_cpus;  // one per arbiter thread
     std::vector<std::string> parts;
     std::string nvme_bdf;
     std::string max_conn;
@@ -445,6 +522,7 @@ struct BenchCtx {
     bool lba_mode = false;
     uint32_t lba_bytes = LBA_BYTES;
     uint32_t sectors_per_4k = 1;
+    uint32_t sectors_per_4k_shift = 0;
     uint64_t lba_span = 0;
     std::vector<TRings*> ring_ptrs;
     std::vector<CUdeviceptr> ring_dptrs;
@@ -452,6 +530,10 @@ struct BenchCtx {
     std::vector<uint32_t> r_bytes;
     std::vector<uint32_t> r_batch;
     std::vector<uint32_t> r_depth;
+    std::vector<uint64_t> r_lba_span;
+    std::vector<uint64_t> r_block_step;
+    std::vector<uint64_t> r_block_off;
+    std::vector<uint64_t> r_lba_stride;
     uint64_t* d_err = nullptr;
     uint64_t* d_ver = nullptr;
     std::atomic<bool>* arb_error = nullptr;
@@ -483,18 +565,71 @@ double run_deadline(uint32_t warm_ms, uint64_t duration_ms, std::atomic<bool>* g
 
 inline dim3 grid_threads(uint32_t n) { return dim3(std::max<uint32_t>(32U, ((n + 31U) / 32U) * 32U)); }
 
-std::vector<Req> build_init_reqs(uint32_t r, uint32_t s, uint32_t batch, uint32_t bytes, uint64_t lba_span, uint32_t lba_bytes)
+std::vector<Req> build_init_reqs(uint32_t r, uint32_t s, uint32_t batch, uint32_t bytes, uint64_t lba_span,
+                                 uint32_t lba_bytes, uint64_t block_step, uint64_t block_off)
 {
     const uint64_t sectors_per_req = bytes / lba_bytes;
+    const uint64_t num_blocks = std::max<uint64_t>(1ULL, lba_span / sectors_per_req);
     std::vector<Req> batch_reqs(batch);
     for (uint32_t b = 0; b < batch; ++b) {
         const uint64_t tag = static_cast<uint64_t>(s) * batch + b;
-        const uint64_t lba = (tag * sectors_per_req) % lba_span;
+        const uint64_t lba = ((tag * block_step + block_off) % num_blocks) * sectors_per_req;
         const uint64_t off = (static_cast<uint64_t>(s) * batch + b) * bytes;
         batch_reqs[b] = Req{tag, lba, off, r, bytes, 0x02};
     }
     return batch_reqs;
 }
+
+void init_reader_lba_schedule(uint32_t K, bool is_rand, uint64_t eff_lba_span, uint32_t eff_lba_bytes,
+                              const std::vector<uint32_t>& r_bytes, const std::vector<uint32_t>& r_batch,
+                              const std::vector<uint32_t>& r_depth, std::vector<uint64_t>& r_lba_span,
+                              std::vector<uint64_t>& r_block_step, std::vector<uint64_t>& r_block_off,
+                              std::vector<uint64_t>& r_lba_stride)
+{
+    auto gcd_u64 = [](uint64_t a, uint64_t b) {
+        while (b) {
+            const uint64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    };
+    r_lba_span.resize(K);
+    r_block_step.resize(K);
+    r_block_off.resize(K);
+    r_lba_stride.resize(K);
+    for (uint32_t r = 0; r < K; ++r) {
+        const uint64_t spr = r_bytes[r] / eff_lba_bytes;
+        if (eff_lba_span < spr) throw std::invalid_argument("a reader's LBA span is smaller than one request");
+        const uint64_t num_blocks = eff_lba_span / spr;
+        uint64_t bstep = 1ULL;
+        uint64_t boff = 0ULL;
+        if (is_rand && num_blocks > 1ULL) {
+            bstep = 131ULL;
+            while (gcd_u64(bstep, num_blocks) > 1ULL) bstep += 2ULL;
+            bstep %= num_blocks;
+            if (bstep == 0ULL) bstep = 1ULL;
+            boff = (static_cast<uint64_t>(r) * 257ULL) % num_blocks;
+        }
+        r_lba_span[r] = num_blocks * spr;
+        r_block_step[r] = bstep;
+        r_block_off[r] = boff;
+        const uint64_t wave_stride = static_cast<uint64_t>(r_depth[r]) * r_batch[r];
+        r_lba_stride[r] = ((wave_stride * bstep) % num_blocks) * spr;
+    }
+}
+
+// nsys --capture-range=cudaProfilerApi records only while this lives (the proof that the window launches no kernel);
+// stopped on every exit, a throw included. Same thread and context as the run: cudaFree(0) in entry() made it current.
+struct ProfilerRange {
+    ProfilerRange() { check_rt(cudaProfilerStart(), "cudaProfilerStart"); }
+    ~ProfilerRange()
+    {
+        if (cudaProfilerStop() != cudaSuccess) std::fprintf(stderr, "bench_multireader: cudaProfilerStop failed\n");
+    }
+    ProfilerRange(const ProfilerRange&) = delete;
+    ProfilerRange& operator=(const ProfilerRange&) = delete;
+};
 
 double run_zerosm(BenchCtx& b)
 {
@@ -503,7 +638,8 @@ double run_zerosm(BenchCtx& b)
     for (uint32_t r = 0; r < b.K; ++r) {
         chans.push_back(std::make_unique<ZeroSmChannel<RING_CAP>>(b.ring_ptrs[r], b.r_batch[r], b.r_depth[r], false, !b.verify_k));
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
-            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.lba_span, b.lba_bytes);
+            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes,
+                                                    b.r_block_step[r], b.r_block_off[r]);
             chans.back()->stage_host_reqs(s, init_batch.data());
         }
         chans.back()->sync_all();
@@ -513,8 +649,13 @@ double run_zerosm(BenchCtx& b)
     std::vector<std::vector<SlotState>> slots(b.K);
     std::vector<uint32_t> next_slot(b.K, 0);
     for (uint32_t r = 0; r < b.K; ++r) slots[r].resize(b.r_depth[r]);
+    std::vector<double> wave_ns(b.K, 0);  // ARB_RATE_GBPS split evenly: reader r's wave k not before t0 + k x wave_ns[r]
+    std::vector<uint64_t> waves(b.K, 0);
+    if (b.opt.rate_gbps > 0)
+        for (uint32_t r = 0; r < b.K; ++r) wave_ns[r] = double(b.K) * b.r_batch[r] * b.r_bytes[r] / b.opt.rate_gbps;
 
-    return run_deadline(b.opt.warm_ms, b.opt.dur_ms, b.gemm_measure, [&](uint64_t, uint64_t warm_end, uint64_t end_ns) {
+    // Paced (ARB_RATE_GBPS) or not is decided once: the unpaced instantiation has no pacing code.
+    const auto loop = [&](auto paced, uint64_t t0, uint64_t warm_end, uint64_t end_ns) {
         bool started_meas = false;
         while (mono_ns() < end_ns) {
             if (b.arb_error->load(std::memory_order_acquire)) throw std::runtime_error("arbiter failed");
@@ -538,6 +679,10 @@ double run_zerosm(BenchCtx& b)
                         st.active = false;
                     }
                     if (now >= end_ns) break;
+                    if constexpr (decltype(paced)::value) {
+                        if (cli::not_yet(double(now), double(t0), waves[r], wave_ns[r])) break;
+                        ++waves[r];
+                    }
                     ch.enqueue_io_wave(s);
                     if (b.verify_k) {
                         ch.begin_compute(s);
@@ -545,7 +690,7 @@ double run_zerosm(BenchCtx& b)
                         const uint64_t stride = static_cast<uint64_t>(b.r_depth[r]) * b.r_batch[r];
                         Req* sptr = reinterpret_cast<Req*>(ch.slot_dev_ptr(s));
                         consumer_verify_kernel<<<dim3(1), grid_threads(b.r_batch[r]), 0, reinterpret_cast<cudaStream_t>(ch.comp_stream())>>>(
-                            r, lba_base, b.lba_span, stride, b.lba_mode ? 1U : 0U, b.lba_bytes, b.sectors_per_4k,
+                            r, lba_base, b.r_lba_span[r], stride, b.r_lba_stride[r], b.lba_mode ? 1U : 0U, b.sectors_per_4k_shift,
                             reinterpret_cast<volatile uint64_t*>(b.ext_bases[r]), sptr, b.r_batch[r], b.d_err, b.d_ver);
                         check_rt(cudaGetLastError(), "consumer_verify_kernel launch");
                         ch.end_compute(s);
@@ -566,7 +711,35 @@ double run_zerosm(BenchCtx& b)
                 }
             }
         }
+    };
+    ProfilerRange window;
+    return run_deadline(b.opt.warm_ms, b.opt.dur_ms, b.gemm_measure, [&](uint64_t t0, uint64_t warm_end, uint64_t end_ns) {
+        if (b.opt.rate_gbps > 0) loop(std::true_type{}, t0, warm_end, end_ns);
+        else loop(std::false_type{}, t0, warm_end, end_ns);
     });
+}
+
+// --check 1: after the window, every slot of every reader against the kernel's read of its block (content_check.h). With
+// --consumer none a slot's request never changes (built once, re-sent every wave), so the slot holds that block.
+ContentCount check_slots(const BenchCtx& b, const MultiDriveCpuP2P& md)
+{
+    const std::vector<std::string>& parts = b.opt.parts;
+    std::vector<FdGuard> held;
+    std::vector<int> fds;  // -1 where open failed: that drive's pages count as unreadable
+    for (const std::string& p : parts) fds.push_back(held.emplace_back(open(("/dev/" + p).c_str(), O_RDONLY | O_DIRECT)).get());
+    ContentCount c;
+    for (uint32_t r = 0; r < b.K; ++r) {
+        std::vector<Req> reqs;
+        for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
+            const auto w = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes, b.r_block_step[r], b.r_block_off[r]);
+            reqs.insert(reqs.end(), w.begin(), w.end());
+        }
+        std::vector<uint8_t> got(static_cast<size_t>(b.r_depth[r]) * b.r_batch[r] * b.r_bytes[r]);
+        const bool copied = cuMemcpyDtoH(got.data(), b.ext_bases[r], got.size()) == CUDA_SUCCESS;
+        check_reader(r, reqs, copied ? got.data() : nullptr, r * b.lba_span, md, fds, parts, c, stderr);
+    }
+    if (c.lines > MAX_LINES) std::fprintf(stderr, "content,lines,%llu more not printed\n", static_cast<unsigned long long>(c.lines - MAX_LINES));
+    return c;
 }
 
 double run_stream_submit(BenchCtx& b)
@@ -583,7 +756,8 @@ double run_stream_submit(BenchCtx& b)
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
             io_ev[r].emplace_back(CU_EVENT_DISABLE_TIMING);
             slot_ev[r].emplace_back(CU_EVENT_DISABLE_TIMING);
-            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.lba_span, b.lba_bytes);
+            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes,
+                                                    b.r_block_step[r], b.r_block_off[r]);
             std::memcpy(h_stage.ptr, init_batch.data(), b.r_batch[r] * sizeof(Req));
             check_cu(cuMemcpyHtoDAsync(d_reqs[r].ptr + static_cast<size_t>(s) * b.r_batch[r] * sizeof(Req),
                                        h_stage.ptr, b.r_batch[r] * sizeof(Req), ios[r].s),
@@ -658,7 +832,7 @@ double run_stream_submit(BenchCtx& b)
                         const uint64_t lba_base = r * b.lba_span;
                         const uint64_t stride = static_cast<uint64_t>(b.r_depth[r]) * b.r_batch[r];
                         consumer_verify_kernel<<<dim3(1), grid_threads(b.r_batch[r]), 0, reinterpret_cast<cudaStream_t>(comps[r].s)>>>(
-                            r, lba_base, b.lba_span, stride, b.lba_mode ? 1U : 0U, b.lba_bytes, b.sectors_per_4k,
+                            r, lba_base, b.r_lba_span[r], stride, b.r_lba_stride[r], b.lba_mode ? 1U : 0U, b.sectors_per_4k_shift,
                             reinterpret_cast<volatile uint64_t*>(b.ext_bases[r]), sptr, b.r_batch[r], b.d_err, b.d_ver);
                         check_rt(cudaGetLastError(), "consumer_verify_kernel launch");
                         check_cu(cuEventRecord(slot_ev[r][s].e, comps[r].s), "slot_ev");
@@ -699,7 +873,8 @@ double run_cpu_sync(BenchCtx& b)
         h_stages[r] = PinnedHostGuard<Req>(b.r_batch[r]);
         PinnedHostGuard<Req> h_init(n_reqs);
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
-            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.lba_span, b.lba_bytes);
+            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes,
+                                                    b.r_block_step[r], b.r_block_off[r]);
             std::memcpy(h_init.ptr + static_cast<size_t>(s) * b.r_batch[r], init_batch.data(), b.r_batch[r] * sizeof(Req));
         }
         check_cu(cuMemcpyHtoDAsync(d_reqs[r].ptr, h_init.ptr, n_reqs * sizeof(Req), comps[r].s), "init cpu reqs");
@@ -740,7 +915,7 @@ double run_cpu_sync(BenchCtx& b)
                             const uint64_t stride = static_cast<uint64_t>(b.r_depth[r]) * b.r_batch[r];
                             Req* sptr = reinterpret_cast<Req*>(d_reqs[r].ptr + static_cast<size_t>(slot) * b.r_batch[r] * sizeof(Req));
                             consumer_verify_kernel<<<dim3(1), grid_threads(b.r_batch[r]), 0, reinterpret_cast<cudaStream_t>(comps[r].s)>>>(
-                                r, lba_base, b.lba_span, stride, b.lba_mode ? 1U : 0U, b.lba_bytes, b.sectors_per_4k,
+                                r, lba_base, b.r_lba_span[r], stride, b.r_lba_stride[r], b.lba_mode ? 1U : 0U, b.sectors_per_4k_shift,
                                 reinterpret_cast<volatile uint64_t*>(b.ext_bases[r]), sptr, b.r_batch[r], b.d_err, b.d_ver);
                             check_rt(cudaGetLastError(), "cpu_sync consumer launch");
                             drain_stream_nonblocking(comps[r].s);
@@ -782,7 +957,7 @@ double run_persistent_2sm(BenchCtx& b)
         h_rp.ptr[r].d_ext_words = reinterpret_cast<volatile uint64_t*>(b.ext_bases[r]);
         h_rp.ptr[r].d_barrier = d_barriers.ptr + r;
         h_rp.ptr[r].lba_base = r * b.lba_span;
-        h_rp.ptr[r].max_lbas = b.lba_span;
+        h_rp.ptr[r].max_lbas = b.r_lba_span[r];
         h_rp.ptr[r].batch = b.r_batch[r];
         h_rp.ptr[r].depth = b.r_depth[r];
         h_rp.ptr[r].req_bytes = b.r_bytes[r];
@@ -790,6 +965,8 @@ double run_persistent_2sm(BenchCtx& b)
         h_rp.ptr[r].lba_mode = b.lba_mode ? 1U : 0U;
         h_rp.ptr[r].req_lba_bytes = b.lba_bytes;
         h_rp.ptr[r].sectors_per_4k = b.sectors_per_4k;
+        h_rp.ptr[r].lba_block_step = b.r_block_step[r];
+        h_rp.ptr[r].lba_block_off = b.r_block_off[r];
         std::memset(h_rp.ptr[r].slot_rem, 0, sizeof(h_rp.ptr[r].slot_rem));
     }
     check_cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_rp.ptr), h_rp.ptr, b.K * sizeof(DevRingPtrs), persist_stream.s), "copy d_rp");
@@ -916,8 +1093,13 @@ int run_readers(const Options& opt)
         throw std::invalid_argument("unknown issuer: " + opt.issuer);
     if (opt.workload != "scale" && opt.workload != "qos")
         throw std::invalid_argument("unknown workload: " + opt.workload);
+    if (opt.pattern != "seq" && opt.pattern != "rand")
+        throw std::invalid_argument("unknown pattern: " + opt.pattern);
     if (opt.consumer != "none" && opt.consumer != "kernel")
         throw std::invalid_argument("unknown consumer: " + opt.consumer);
+    if (opt.check && !check_refusal(opt.issuer, opt.method, opt.consumer, opt.workload).empty())
+        throw std::invalid_argument(check_refusal(opt.issuer, opt.method, opt.consumer, opt.workload));
+    if (opt.rate_gbps > 0 && opt.method != "zerosm") throw std::invalid_argument("ARB_RATE_GBPS paces --method zerosm only");
 
     const uint32_t K = opt.readers;
     const bool use_nvme = (opt.issuer == "nvme");
@@ -955,7 +1137,7 @@ int run_readers(const Options& opt)
     const bool lba_mode = (use_nvme || is_linux_io);
     const bool gpu_uses_rings = (opt.method != "cpu_sync" && !is_linux_io);
 
-    const uint32_t max_req = is_qos ? std::max<uint32_t>(opt.req_bytes, 131072U) : opt.req_bytes;
+    const uint32_t max_req = is_qos ? std::max<uint32_t>(opt.req_bytes, MAX_TRANSFER) : opt.req_bytes;
     const uint64_t min_bytes = static_cast<uint64_t>(opt.depth) * opt.batch * max_req;
     const uint64_t ext_bytes = std::max<uint64_t>(EXTENT_BYTES, ((min_bytes + GPU_PAGE - 1) / GPU_PAGE) * GPU_PAGE);
     const uint64_t seed_total_lbas = lba_mode
@@ -976,6 +1158,7 @@ int run_readers(const Options& opt)
         ring_dptrs[r] = mrings.back()->dptr;
         if (use_nvme) {
             p2p_vrams.push_back(std::make_unique<P2pVramExtent>(cu_dev, ext_bytes));
+            if (opt.check) check_cu(cuMemsetD8(p2p_vrams.back()->ptr, CANARY, p2p_vrams.back()->len), "canary fill");
             ext_bases[r] = p2p_vrams.back()->ptr;
         } else {
             vrams.push_back(std::make_unique<VramExtent>(ext_bytes));
@@ -991,7 +1174,7 @@ int run_readers(const Options& opt)
 
     // Materialize CUDA kernels eagerly so lazy module loading cannot serialize behind WaitValue64.
     stream_submit_kernel<<<dim3(1), dim3(1)>>>(nullptr, 0, nullptr, nullptr, 0);
-    consumer_verify_kernel<<<dim3(1), dim3(1)>>>(0, 0, 1, 1, 0, LBA_BYTES, 1, nullptr, nullptr, 0, d_err.ptr, d_ver.ptr);
+    consumer_verify_kernel<<<dim3(1), dim3(1)>>>(0, 0, 1, 1, 0, 0, 0, nullptr, nullptr, 0, d_err.ptr, d_ver.ptr);
     persistent_2sm_multireader_kernel<<<dim3(1), dim3(32)>>>(nullptr, 0, 0, nullptr, 0, nullptr, d_err.ptr, d_ver.ptr);
     check_rt(cudaDeviceSynchronize(), "warmup kernels");
 
@@ -1014,21 +1197,33 @@ int run_readers(const Options& opt)
     for (uint32_t r = 0; r < K; ++r) lats_us[r].reserve(16384);
     double meas_s = 0.0;
     uint64_t rej = 0, lost = 0;
+    ContentCount content;
+    uint64_t content_expected = 0;
     unsigned issuer_errs = 0;
     double busy_ratio = 0.0;
+    std::vector<double> busy_time;
+    std::vector<std::vector<std::vector<double>>> timeline;  // per arbiter thread, every TIMELINE_NS: busy ns, completions per drive
+    unsigned workers = 0;
     bool arb_failed = false;
 
     CoGemmRunner co_runner(ctx, opt.gemm_n, opt.co_gemm);
+    const bool is_rand = (opt.pattern == "rand");
 
     if (is_linux_io) {
+        std::vector<uint64_t> r_lba_span, r_block_step, r_block_off, r_lba_stride;
+        init_reader_lba_schedule(K, is_rand, lba_span, LBA_BYTES, r_bytes, r_batch, r_depth,
+                                 r_lba_span, r_block_step, r_block_off, r_lba_stride);
         LinuxCpuIoResult lres = run_linux_cpu_io(
-            ctx, opt.parts, K, r_batch, r_depth, r_bytes, ext_bases, lba_span,
+            ctx, opt.parts, K, r_batch, r_depth, r_bytes, ext_bases, lba_span, r_block_step, r_block_off,
             opt.warm_ms, opt.dur_ms, is_qos, verify_k,
             [&](uint32_t r, Req* d_req_slot, uint32_t batch, CUstream s) {
                 const uint64_t lba_base = r * lba_span;
-                const uint64_t stride = static_cast<uint64_t>(r_depth[r]) * r_batch[r];
+                const uint64_t stride = r_batch[r];
+                const uint64_t spr = r_bytes[r] / LBA_BYTES;
+                const uint64_t nblks = std::max<uint64_t>(1ULL, r_lba_span[r] / spr);
+                const uint64_t lba_stride = ((stride * r_block_step[r]) % nblks) * spr;
                 consumer_verify_kernel<<<dim3(1), grid_threads(batch), 0, reinterpret_cast<cudaStream_t>(s)>>>(
-                    r, lba_base, lba_span, stride, 1U, LBA_BYTES, 1U,
+                    r, lba_base, r_lba_span[r], stride, lba_stride, 1U, 0U,
                     reinterpret_cast<volatile uint64_t*>(ext_bases[r]), d_req_slot, batch, d_err.ptr, d_ver.ptr);
                 check_rt(cudaGetLastError(), "linux_cpu_io consumer launch");
             },
@@ -1039,24 +1234,33 @@ int run_readers(const Options& opt)
         comp_reqs = std::move(lres.comp_reqs);
         lats_us = std::move(lres.lats_us);
     } else {
-        std::unique_ptr<MultiDriveCpuP2P> nvme_issuer;
-        std::unique_ptr<EmuP2PIssuer> emu_issuer;
-        Issuer* issuer_ptr = nullptr;
-        uint32_t max_xfer = 131072;
+        const unsigned W = static_cast<unsigned>(opt.arb_cpus.size());
+        std::unique_ptr<HeldParts> held;  // outlives the issuers below
+        std::vector<std::unique_ptr<Issuer>> issuers;  // one per arbiter thread
+        std::vector<MultiDriveCpuP2P*> nvme_issuers;    // the same, when they are the drives' issuers
+        uint32_t max_xfer = MAX_TRANSFER;
         uint32_t eff_lba_bytes = LBA_BYTES;
         uint32_t sectors_per_4k = 1;
         uint64_t eff_lba_span = lba_span;
 
         if (use_nvme) {
-            nvme_issuer = std::make_unique<MultiDriveCpuP2P>(cu_dev, opt.parts, opt.nvme_bdf, opt.arb_queues, opt.arb_qdepth);
-            max_xfer = nvme_issuer->max_transfer();
-            eff_lba_bytes = nvme_issuer->lba_bytes();
+            held = std::make_unique<HeldParts>(opt.parts);
+            for (unsigned w = 0; w < W; ++w) {
+                auto is = std::make_unique<MultiDriveCpuP2P>(*held, opt.nvme_bdf, opt.arb_queues, opt.arb_qdepth, w * opt.arb_queues);
+                nvme_issuers.push_back(is.get());
+                issuers.push_back(std::move(is));
+            }
+            max_xfer = nvme_issuers[0]->max_transfer();
+            eff_lba_bytes = nvme_issuers[0]->lba_bytes();
             sectors_per_4k = LBA_BYTES / eff_lba_bytes;
             eff_lba_span = lba_span * sectors_per_4k;
-            for (uint32_t r = 0; r < K; ++r)
-                nvme_issuer->add_tenant_extent(r, *p2p_vrams[r], nvme_issuer->min_part_lbas());
-            issuer_ptr = nvme_issuer.get();
+            for (MultiDriveCpuP2P* is : nvme_issuers)  // every issuer: a command's extent id indexes the issuer's extents too
+                for (uint32_t r = 0; r < K; ++r) is->add_tenant_extent(r, *p2p_vrams[r], is->min_part_lbas());
         }
+        const uint32_t sectors_per_4k_shift = ctz_pow2_u32(sectors_per_4k, "sectors_per_4k");
+        std::vector<uint64_t> r_lba_span, r_block_step, r_block_off, r_lba_stride;
+        init_reader_lba_schedule(K, is_rand, eff_lba_span, eff_lba_bytes, r_bytes, r_batch, r_depth,
+                                 r_lba_span, r_block_step, r_block_off, r_lba_stride);
 
         Extents ex(eff_lba_bytes, max_xfer);
         for (uint32_t r = 0; r < K; ++r) {
@@ -1075,7 +1279,7 @@ int run_readers(const Options& opt)
         wcfg.classes = {{0x02, 131072, c0, sl}};
 
         if (use_nvme) {
-            wcfg.depth = nvme_issuer->min_drive_qd();
+            wcfg.depth = nvme_issuers[0]->min_drive_qd();
         } else {
             EmuP2PIssuer::Config icfg;
             icfg.channels = 32;
@@ -1085,68 +1289,90 @@ int run_readers(const Options& opt)
             icfg.dma_stamp = verify_k || opt.dma_payload;
             icfg.dma_payload = opt.dma_payload;
             icfg.ctx = ctx;
-            emu_issuer = std::make_unique<EmuP2PIssuer>(icfg, ext_bases);
-            issuer_ptr = emu_issuer.get();
+            for (unsigned w = 0; w < W; ++w) issuers.push_back(std::make_unique<EmuP2PIssuer>(icfg, ext_bases));
             wcfg.depth = (is_qos || opt.delay_us > 0) ? icfg.channels : std::max<unsigned>(2048U, K * opt.depth * opt.batch);
         }
 
         std::vector<double> weights(K, 1.0);
-        Wfq wfq(wcfg, weights);
+        std::vector<std::unique_ptr<Wfq>> wfqs;  // one per arbiter thread; a thread's readers are its only tenants
+        for (unsigned w = 0; w < W; ++w) wfqs.push_back(std::make_unique<Wfq>(wcfg, weights));
 
         std::atomic<bool> stop_arb{false};
         std::atomic<bool> arb_error{false};
-        std::vector<TenantStats> arb_stats(K);
+        std::vector<std::vector<TenantStats>> arb_stats(W, std::vector<TenantStats>(K));  // per thread: no shared line
         const bool use_ordered = spec.needs_ordered_cpl;
         std::vector<CommitRing<RING_CAP>> commit_rings(use_ordered ? K : 0U);
-        std::atomic<double> arb_busy_ratio{0.0};
-        std::thread arb_thread([&]() {
+        // Per thread: polls that moved a ring index (busy_polls / polls), time in polls that moved anything (as serve_live
+        // counts it; these issuers hold no completion), and every TIMELINE_NS its busy ns and completions per drive so far.
+        struct alignas(64) WorkerLog { uint64_t polls = 0, busy_polls = 0; double busy_ns = 0, run_ns = 0; std::vector<std::vector<double>> tl; };
+        std::vector<WorkerLog> logs(W);
+        const size_t tl_cols = use_nvme ? opt.parts.size() : 0;  // the emulated issuer counts no completions per drive
+        const double t_start = cli::now_ns();
+        const auto worker = [&](unsigned w) {
             try {
-                cli::pin_to(opt.arb_cpu);
+                cli::pin_to(opt.arb_cpus[w]);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "xmem::arbiter: arb pin warning: %s\n", e.what());
             }
-            uint64_t polls = 0, busy = 0;
+            std::vector<TRings*> mine(K, nullptr);
+            for (uint32_t r = w; r < K; r += W) mine[r] = ring_ptrs[r];
+            const auto ring_sum = [&] {
+                return std::accumulate(mine.begin(), mine.end(), uint64_t{0}, [](uint64_t sum, const TRings* t) {
+                    return t ? sum + t->req.head.load(std::memory_order_relaxed) + t->cpl.tail.load(std::memory_order_relaxed) : sum;
+                });
+            };
+            WorkerLog& lg = logs[w];
+            lg.tl.reserve(static_cast<size_t>((opt.warm_ms + opt.dur_ms) * 1e6 / TIMELINE_NS) + 16);
+            const auto sample = [&] {
+                std::vector<double> row{lg.busy_ns};
+                for (size_t d = 0; d < tl_cols; ++d)
+                    row.push_back(static_cast<double>(nvme_issuers[w]->drive_taken(d)));
+                lg.tl.push_back(std::move(row));
+            };
             try {
+                Issuer& is = *issuers[w];
+                Wfq& q = *wfqs[w];
                 check_cu(cuCtxSetCurrent(ctx), "arb set ctx");
+                double now = cli::now_ns(), next_tl = t_start + TIMELINE_NS;
+                const double t0 = now;
                 while (!stop_arb.load(std::memory_order_acquire)) {
-                    uint64_t sum0 = 0;
-                    for (uint32_t r = 0; r < K; ++r) {
-                        sum0 += ring_ptrs[r]->req.head.load(std::memory_order_relaxed) +
-                                ring_ptrs[r]->cpl.tail.load(std::memory_order_relaxed);
-                    }
-                    if (use_ordered) serve_ordered(ring_ptrs, ex, wfq, *issuer_ptr, cli::now_ns(), arb_stats, commit_rings);
-                    else serve(ring_ptrs, ex, wfq, *issuer_ptr, cli::now_ns(), arb_stats);
-                    uint64_t sum1 = 0;
-                    for (uint32_t r = 0; r < K; ++r) {
-                        sum1 += ring_ptrs[r]->req.head.load(std::memory_order_relaxed) +
-                                ring_ptrs[r]->cpl.tail.load(std::memory_order_relaxed);
-                    }
-                    ++polls;
-                    if (sum1 != sum0) ++busy;
+                    const uint64_t sum0 = ring_sum();
+                    const unsigned moved = use_ordered ? serve_ordered(mine, ex, q, is, now, arb_stats[w], commit_rings)
+                                                       : serve(mine, ex, q, is, now, arb_stats[w]);
+                    const double t = cli::now_ns();
+                    ++lg.polls;
+                    if (ring_sum() != sum0) ++lg.busy_polls;
+                    if (moved) lg.busy_ns += t - now;
+                    for (; t >= next_tl; next_tl += TIMELINE_NS) sample();
+                    now = t;
                 }
+                lg.run_ns = now - t0;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "xmem::arbiter: arb_thread failed: %s\n", e.what());
                 arb_error.store(true, std::memory_order_release);
             }
-            if (polls > 0) arb_busy_ratio.store(static_cast<double>(busy) / static_cast<double>(polls), std::memory_order_release);
-        });
+        };
+        std::vector<std::thread> arb_threads;
         struct ArbJoiner {
             std::atomic<bool>& stop;
-            std::thread& t;
-            ArbJoiner(std::atomic<bool>& s, std::thread& th) : stop(s), t(th) {}
+            std::vector<std::thread>& ts;
+            ArbJoiner(std::atomic<bool>& s, std::vector<std::thread>& th) : stop(s), ts(th) {}
             void stop_now()
             {
                 stop.store(true, std::memory_order_release);
-                if (t.joinable()) t.join();
+                for (std::thread& t : ts)
+                    if (t.joinable()) t.join();
             }
             ~ArbJoiner() { stop_now(); }
             ArbJoiner(const ArbJoiner&) = delete;
             ArbJoiner& operator=(const ArbJoiner&) = delete;
-        } arb_joiner(stop_arb, arb_thread);
+        } arb_joiner(stop_arb, arb_threads);
+        for (unsigned w = 0; w < W; ++w) arb_threads.emplace_back(worker, w);
 
-        BenchCtx b{opt, ctx, K, is_qos, verify_k, lba_mode, eff_lba_bytes, sectors_per_4k, eff_lba_span, ring_ptrs, ring_dptrs, ext_bases,
-                   r_bytes, r_batch, r_depth, d_err.ptr, d_ver.ptr, &arb_error,
-                   opt.co_gemm ? &co_runner.measure : nullptr,
+        BenchCtx b{opt, ctx, K, is_qos, verify_k, lba_mode, eff_lba_bytes, sectors_per_4k, sectors_per_4k_shift,
+                   eff_lba_span, ring_ptrs, ring_dptrs, ext_bases, r_bytes, r_batch, r_depth,
+                   r_lba_span, r_block_step, r_block_off, r_lba_stride,
+                   d_err.ptr, d_ver.ptr, &arb_error, opt.co_gemm ? &co_runner.measure : nullptr,
                    std::vector<uint64_t>(K, 0), std::vector<uint64_t>(K, 0),
                    std::vector<std::vector<double>>(K),
                    [&]() { arb_joiner.stop_now(); }};
@@ -1159,16 +1385,23 @@ int run_readers(const Options& opt)
 
         arb_joiner.stop_now();
         co_runner.finish();
+        if (opt.check) {
+            content = check_slots(b, *nvme_issuers[0]);
+            for (uint32_t r = 0; r < K; ++r) content_expected += static_cast<uint64_t>(r_depth[r]) * r_batch[r] * r_bytes[r] / NVME_PAGE;
+        }
 
         comp_waves = std::move(b.comp_waves);
         comp_reqs = std::move(b.comp_reqs);
         lats_us = std::move(b.lats_us);
-        for (uint32_t r = 0; r < K; ++r) {
-            rej += arb_stats[r].rejected;
-            lost += arb_stats[r].lost;
+        for (const std::vector<TenantStats>& st : arb_stats)
+            for (const TenantStats& t : st) rej += t.rejected, lost += t.lost;
+        for (unsigned w = 0; w < W; ++w) {
+            issuer_errs += issuers[w]->errors();
+            busy_ratio += logs[w].polls ? static_cast<double>(logs[w].busy_polls) / logs[w].polls / W : 0.0;
+            busy_time.push_back(logs[w].run_ns > 0 ? logs[w].busy_ns / logs[w].run_ns : 0.0);
         }
-        issuer_errs = issuer_ptr->errors();
-        busy_ratio = arb_busy_ratio.load(std::memory_order_acquire);
+        std::transform(logs.begin(), logs.end(), std::back_inserter(timeline), [](WorkerLog& lg) { return std::move(lg.tl); });
+        workers = W;
         arb_failed = arb_error.load(std::memory_order_acquire);
     }
 
@@ -1189,31 +1422,52 @@ int run_readers(const Options& opt)
         light_p99 = lats_us[0][(lats_us[0].size() - 1) * 99 / 100];
     }
 
+    const char* result = opt.check ? content_result(content, content_expected, opt.check_nonzero_pct, opt.check_ambiguous_pct) : "off";
     FILE* raw = opt.out_path.empty() ? stdout : fopen(opt.out_path.c_str(), "w");
     if (!raw) throw std::runtime_error("open out_path failed");
     FileCloser fc{raw, !opt.out_path.empty()};
-    fprintf(fc.f, "{\"mode\":\"readers\",\"method\":\"%s\",\"issuer\":\"%s\",\"workload\":\"%s\",\"consumer\":\"%s\","
+    fprintf(fc.f, "{\"mode\":\"readers\",\"method\":\"%s\",\"issuer\":\"%s\",\"workload\":\"%s\",\"pattern\":\"%s\",\"consumer\":\"%s\","
                   "\"readers\":%u,\"batch\":%u,\"depth\":%u,\"req_bytes\":%u,\"delay_us\":%llu,\"dma_payload\":%d,"
                   "\"meas_s\":%.4f,\"total_reqs\":%llu,\"total_iops\":%.1f,\"total_gbps\":%.3f,"
                   "\"light_p50_us\":%.2f,\"light_p99_us\":%.2f,"
-                  "\"checksum_errors\":%llu,\"verified_reqs\":%llu,\"issuer_errors\":%u,\"rejected\":%llu,\"lost\":%llu,\"arb_busy_ratio\":%.4f",
-            opt.method.c_str(), opt.issuer.c_str(), opt.workload.c_str(), opt.consumer.c_str(),
+                  "\"checksum_errors\":%llu,\"verified_reqs\":%llu,\"issuer_errors\":%u,\"rejected\":%llu,\"lost\":%llu,\"arb_busy_ratio\":%.4f,"
+                  "\"content_pages\":%llu,\"content_expected\":%llu,\"content_differs\":%llu,\"content_unlanded\":%llu,"
+                  "\"content_unproven\":%llu,\"content_unreadable\":%llu,\"content_zero\":%llu,\"content_ambiguous\":%llu,"
+                  "\"content_result\":\"%s\",\"rate_gbps\":%.3f",
+            opt.method.c_str(), opt.issuer.c_str(), opt.workload.c_str(), opt.pattern.c_str(), opt.consumer.c_str(),
             K, opt.batch, opt.depth, opt.req_bytes, static_cast<unsigned long long>(opt.delay_us),
             opt.dma_payload ? 1 : 0, meas_s, static_cast<unsigned long long>(tot_reqs),
             tot_reqs / meas_s, (tot_bytes / meas_s) / 1e9, light_p50, light_p99,
             static_cast<unsigned long long>(h_err), static_cast<unsigned long long>(h_ver),
             issuer_errs, static_cast<unsigned long long>(rej), static_cast<unsigned long long>(lost),
-            busy_ratio);
+            busy_ratio, static_cast<unsigned long long>(content.pages), static_cast<unsigned long long>(content_expected),
+            static_cast<unsigned long long>(content.differs), static_cast<unsigned long long>(content.unlanded),
+            static_cast<unsigned long long>(content.unproven), static_cast<unsigned long long>(content.unreadable),
+            static_cast<unsigned long long>(content.zero), static_cast<unsigned long long>(content.ambiguous), result, opt.rate_gbps);
     if (opt.co_gemm) {
         const double pct = (solo_gemm_tflops > 0.0) ? (100.0 * co_runner.tflops / solo_gemm_tflops) : 0.0;
         fprintf(fc.f, ",\"solo_gemm_tflops\":%.3f,\"co_gemm_tflops\":%.3f,\"gemm_retain_pct\":%.2f",
                 solo_gemm_tflops, co_runner.tflops, pct);
     }
+    fprintf(fc.f, ",\"arb_workers\":%u,\"arb_queues\":%u,\"arb_busy_time\":[", workers, opt.arb_queues);
+    for (size_t w = 0; w < busy_time.size(); ++w) fprintf(fc.f, "%s%.4f", w ? "," : "", busy_time[w]);
+    fprintf(fc.f, "],\"timeline_ms\":%.0f,\"timeline\":[", TIMELINE_NS / 1e6);
+    for (size_t w = 0; w < timeline.size(); ++w) {
+        fprintf(fc.f, "%s[", w ? "," : "");
+        for (size_t i = 0; i < timeline[w].size(); ++i) {
+            fprintf(fc.f, "%s[", i ? "," : "");
+            for (size_t c = 0; c < timeline[w][i].size(); ++c) fprintf(fc.f, "%s%.0f", c ? "," : "", timeline[w][i][c]);
+            fprintf(fc.f, "]");
+        }
+        fprintf(fc.f, "]");
+    }
+    fprintf(fc.f, "]");
     fprintf(fc.f, ",\"per_reader_reqs\":[");
     for (uint32_t r = 0; r < K; ++r)
         fprintf(fc.f, "%s%llu", r ? "," : "", static_cast<unsigned long long>(comp_reqs[r]));
     fprintf(fc.f, "]}\n");
-    return (h_err == 0 && issuer_errs == 0 && rej == 0 && lost == 0 && !arb_failed && !co_runner.error.load(std::memory_order_acquire)) ? 0 : 2;
+    if (opt.check) std::fprintf(stderr, "content,result,%s\n", result);
+    return (h_err == 0 && (!opt.check || std::strcmp(result, "PASS") == 0) && issuer_errs == 0 && rej == 0 && lost == 0 && !arb_failed && !co_runner.error.load(std::memory_order_acquire)) ? 0 : 2;
 }
 
 int entry(int argc, char** argv)
@@ -1230,24 +1484,27 @@ int entry(int argc, char** argv)
         else if (a == "--issuer") opt.issuer = need("--issuer");
         else if (a == "--parts") opt.parts_arg = need("--parts");
         else if (a == "--workload") opt.workload = need("--workload");
+        else if (a == "--pattern") opt.pattern = need("--pattern");
         else if (a == "--consumer") opt.consumer = need("--consumer");
         else if (a == "--out") opt.out_path = need("--out");
         else if (a == "--n") opt.gemm_n = static_cast<int>(xmem::u64_in(need("--n"), "--n", 128, 16384));
         else if (a == "--readers") opt.readers = static_cast<uint32_t>(xmem::u64_in(need("--readers"), "--readers", 1, 16));
         else if (a == "--batch") opt.batch = static_cast<uint32_t>(xmem::u64_in(need("--batch"), "--batch", 1, 128));
         else if (a == "--depth") opt.depth = static_cast<uint32_t>(xmem::u64_in(need("--depth"), "--depth", 1, 16));
-        else if (a == "--req_bytes") opt.req_bytes = static_cast<uint32_t>(xmem::u64_in(need("--req_bytes"), "--req_bytes", 4096, 131072));
+        else if (a == "--req_bytes") opt.req_bytes = static_cast<uint32_t>(xmem::u64_in(need("--req_bytes"), "--req_bytes", 4096, MAX_TRANSFER));
         else if (a == "--delay_us") opt.delay_us = xmem::u64_in(need("--delay_us"), "--delay_us", 0, 10000);
         else if (a == "--dur_ms") opt.dur_ms = xmem::u64_in(need("--dur_ms"), "--dur_ms", 50, 60000);
         else if (a == "--warm_ms") opt.warm_ms = static_cast<uint32_t>(xmem::u64_in(need("--warm_ms"), "--warm_ms", 0, 10000));
         else if (a == "--dma_payload") opt.dma_payload = (xmem::u64_in(need("--dma_payload"), "--dma_payload", 0, 1) != 0);
         else if (a == "--seed_ssd") opt.seed_ssd = (xmem::u64_in(need("--seed_ssd"), "--seed_ssd", 0, 1) != 0);
+        else if (a == "--check") opt.check = (xmem::u64_in(need("--check"), "--check", 0, 1) != 0);
+        else if (a == "--check_nonzero_pct") opt.check_nonzero_pct = static_cast<unsigned>(xmem::u64_in(need(a.c_str()), "--check_nonzero_pct", 0, 100));
+        else if (a == "--check_ambiguous_pct") opt.check_ambiguous_pct = static_cast<unsigned>(xmem::u64_in(need(a.c_str()), "--check_ambiguous_pct", 0, 100));
         else if (a == "--co_gemm") opt.co_gemm = (xmem::u64_in(need("--co_gemm"), "--co_gemm", 0, 1) != 0);
         else throw std::invalid_argument("unknown arg: " + a);
     }
     if (opt.mode == "mps_gemm") return run_mps_gemm(opt.gemm_n, opt.dur_ms, opt.out_path);
     if (opt.mode == "readers") {
-        opt.arb_cpu = cli::cpus("ARB_CORES", 1)[0];
         if (!opt.parts_arg.empty()) {
             std::vector<std::string> raw_parts;
             size_t pos = 0;
@@ -1265,9 +1522,15 @@ int entry(int argc, char** argv)
             opt.parts = xmem::checked_parts(xmem::env_list("ARB_PART"));
         }
         opt.nvme_bdf = xmem::env_str("XMEM_NVME");
+        opt.rate_gbps = xmem::env_f64("ARB_RATE_GBPS", 0, 0);
         opt.max_conn = xmem::env_str("CUDA_DEVICE_MAX_CONNECTIONS");
         opt.arb_queues = static_cast<unsigned>(xmem::env_u64("ARB_QUEUES", 6, 1, 64));
         opt.arb_qdepth = static_cast<unsigned>(xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS));
+        // one arbiter thread per drive unless set; each serves readers r = w, w + W, ... on its own queues of every drive
+        const size_t per_drive = opt.issuer == "nvme" ? std::min<size_t>(opt.parts.size(), opt.readers) : 1;
+        const unsigned workers = static_cast<unsigned>(xmem::env_u64("ARB_WORKERS", std::max<size_t>(per_drive, 1), 1, opt.readers));
+        opt.arb_cpus = cli::cpus("ARB_CORES", workers);
+        opt.arb_cpus.resize(workers);
         return run_readers(opt);
     }
     throw std::invalid_argument("unknown mode: " + opt.mode);

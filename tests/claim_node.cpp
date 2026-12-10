@@ -1,7 +1,9 @@
 // Claims of xmem.ko: create, list and destroy on /dev/xmem and their refusals; a claim's node pins host pages for its
 // drive only and within its budget, refuses VRAM over its budget, queues outside its ids and calls of /dev/xmem, maps
-// only its doorbell pages, and the claim holds a module reference. Asks no controller for a queue and moves no data.
-// Run as root with xmem.ko loaded. Usage: claim_node dddd:bb:dd.f (an NVMe controller, doorbell stride 4 bytes)
+// only its doorbell pages, and the claim holds a module reference. Claims and queues on ids whose doorbells share a
+// block with Linux's are refused. Asks no controller for a queue and moves no data.
+// Run as root with xmem.ko loaded. Usage: claim_node dddd:bb:dd.f (an NVMe controller the patched nvme drives, with
+// fewer than 96 I/O queues for Linux, doorbell stride 4 bytes)
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -20,7 +22,7 @@
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };
 struct xmem_host { uint64_t va, len, out; uint32_t pci, pad; };
 struct xmem_queue { uint32_t pci; uint16_t qid, depth; uint64_t sq, cq; };
-struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; };
+struct xmem_adopt { int32_t fd; uint32_t pci; uint64_t len, out; char uid[64]; uint64_t adopt_id; };
 struct xmem_claim { char uid[64]; uint32_t pci, stride; uint16_t qid0, nq; uint32_t stuck; uint64_t vram, host, vram_used, host_used; };
 struct xmem_claims { uint32_t n, pad; uint64_t out; };
 #define XMEM_PIN _IOWR('x', 1, xmem_pin)
@@ -75,9 +77,10 @@ static int run(int argc, char** argv)
 
     // create: refused for a bad uid or queue range, a device that is not there, a uid in use, another claim's queue ids
     xmem_claim bad_uid = claim("a/b", pci, 200, 1, 0, 0), admin = claim("claim-node-test-c", pci, 0, 1, 0, 0),
-               absent = claim("claim-node-test-c", 0xffff0000u, 200, 1, 0, 0), overlap = claim("claim-node-test-c", pci, 103, 2, 0, 0);
+               absent = claim("claim-node-test-c", 0xffff0000u, 200, 1, 0, 0), overlap = claim("claim-node-test-c", pci, 103, 2, 0, 0),
+               beside_linux = claim("claim-node-test-c", pci, 1, 1, 0, 0);
     CK(err(x, XMEM_CLAIM_CREATE, &bad_uid) == EINVAL && err(x, XMEM_CLAIM_CREATE, &admin) == EINVAL &&
-       err(x, XMEM_CLAIM_CREATE, &absent) == ENODEV);
+       err(x, XMEM_CLAIM_CREATE, &absent) == ENODEV && err(x, XMEM_CLAIM_CREATE, &beside_linux) == ERANGE);
     CK(err(x, XMEM_CLAIM_CREATE, &a) == 0 && err(x, XMEM_CLAIM_CREATE, &a) == EEXIST && refcnt() == ref0 + 1);
     CK(err(x, XMEM_CLAIM_CREATE, &overlap) == EBUSY && err(x, XMEM_CLAIM_CREATE, &b) == 0);
     CK(err(x, XMEM_CLAIM_DESTROY, b.uid) == 0 && err(x, XMEM_CLAIM_DESTROY, b.uid) == ENOENT);
@@ -103,6 +106,12 @@ static int run(int argc, char** argv)
     // queues on its ids only, refused before a controller is asked (id 100 passes and fails on its unpinned rings)
     xmem_queue below{pci, 99, 2, 0, 0}, above{pci, 104, 2, 0, 0}, unpinned{pci, 100, 2, 0, 0};
     CK(err(n, XMEM_QUEUE, &below) == EACCES && err(n, XMEM_QUEUE, &above) == EACCES && err(n, XMEM_QUEUE, &unpinned) == EINVAL);
+    // /dev/xmem: a queue on id 1 (in the block of the admin queue's doorbells) is refused with its rings pinned
+    uint64_t rbus[1];
+    xmem_host ring{(uint64_t) mem + 3 * PAGE, PAGE, (uint64_t) rbus, pci, 0};
+    CK(err(x, XMEM_HOST, &ring) == 0);
+    xmem_queue linux_block{pci, 1, 2, rbus[0], rbus[0]};
+    CK(err(x, XMEM_QUEUE, &linux_block) == ERANGE);
     xmem_adopt adopt{x, pci, 64 << 10, (uint64_t) vbus, {}};
     CK(err(n, XMEM_ADOPT, &adopt) == ENOTTY && err(n, XMEM_CLAIM_CREATE, &b) == ENOTTY && err(n, XMEM_CLAIM_DESTROY, a.uid) == ENOTTY);
 

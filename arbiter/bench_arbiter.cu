@@ -39,6 +39,7 @@ struct Recording : Issuer {
     std::map<std::pair<uint8_t, uint32_t>, std::pair<double, unsigned long long>> obs;
     Recording(Issuer& i, std::atomic<bool>& m) : in(i), on(m) {}
     bool submit(const Cmd& c, double t) override { return in.submit(c, t); }
+    void kick() override { in.kick(); }
     unsigned reap(Done* out, unsigned max, double t) override
     {
         const unsigned n = in.reap(out, max, t);
@@ -82,14 +83,14 @@ static int run(int argc, char** argv)
         throw std::runtime_error("open /dev/" + part + " (O_EXCL): " + strerror(errno));
     if (ns.linux_queues < 0) throw std::runtime_error("cannot count Linux's queues of " + part);
     for (const Spec& x : sp) if (x.hi > ns.bytes) throw std::runtime_error("an LBA range is past the end of " + part);
-    const unsigned qid0 = ns.linux_queues + 1;
+    const unsigned qid0 = xmem_first_qid(ns.linux_queues);  // clear of Linux's doorbells
     const unsigned nq = xmem::env_u64("ARB_QUEUES", 6, 1, 0xffff - qid0 + 1), qd = xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS);
     const std::vector<unsigned> cores = cli::cpus("ARB_CORES", 2);  // the arbiter's, then at least one for the tenants
 
     // VRAM extents: one per tenant, pinned for this controller under the issuer's own /dev/xmem file
     CUdevice cd; CUcontext ctx;
     if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
-    Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, 131072));
+    Extents ex(ns.lba_bytes, std::min<uint64_t>(ns.max_transfer, MAX_TRANSFER));
     CpuP2P is(ns.bdf, ns.pci, uint16_t(qid0), nq, qd, ns.nsid, ns.lba_bytes, ex);
     const CUmemAllocationProp prop = xmem::p2p_vram(cd);
     for (uint32_t t = 0; t < sp.size(); t++) {
@@ -140,6 +141,7 @@ static int run(int argc, char** argv)
     std::thread arb([&]() {
         cli::pin_to(cores[0]);
         try {
+            if (cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");  // the issuer's reap may flush
             while (!stop) serve(rp, ex, q, rec, now_ns(), st);
         } catch (const std::exception& e) {  // no way back to main from this thread: report and end the process
             fprintf(stderr, "bench_arbiter: %s\n", e.what());

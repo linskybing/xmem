@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "extent.h"
 #include "cuda_raii.h"
 #include "issuer.h"
 
@@ -41,7 +42,7 @@ public:
     EmuP2PIssuer(Config cfg, const std::vector<CUdeviceptr>& tenant_extents)
         : cfg_(cfg), ext_base_(tenant_extents),
           use_dma_(cfg.dma_stamp || cfg.dma_payload),
-          stage_stride_(cfg.dma_payload ? 131072U : 64U)
+          stage_stride_(cfg.dma_payload ? MAX_TRANSFER : 64U)
     {
         if (!cfg_.channels || !cfg_.max_inflight)
             throw std::invalid_argument("emu_issuer: channels and max_inflight must be > 0");
@@ -109,6 +110,11 @@ public:
         staged_.push_back(Staged{ready_ns, now_ns, c});
         if (staged_.size() >= 128) flush_staged();
         return true;
+    }
+
+    void kick() override
+    {
+        if (use_dma_) flush_staged();
     }
 
     unsigned reap(Done* out, unsigned max, double now_ns) override

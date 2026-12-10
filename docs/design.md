@@ -37,20 +37,20 @@ flowchart LR
 
 Kernel side:
 
-- `kernel/0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3 `nvme`): `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them.
-- `kernel/0002-nvidia-p2p-get-pages-fd.patch` (open-gpu-kernel-modules 595.112.07): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
-- `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned, and deletes them when the file closes. A queue that cannot be deleted marks its drive stuck: pins for that drive (and pins of physical addresses) stay until reboot, and so does the module.
+- `kernel/0001-nvme-pci-reserve-io-queues.patch` (Linux 7.3 `nvme`): `reserved_queues=N` asks the controller for I/O queues Linux never uses; `nvme_pci_peer_queue()` creates a polled queue pair on one of them; `nvme_pci_linux_queues()` says how many queue ids Linux may use.
+- `kernel/0002-nvidia-p2p-get-pages-fd.patch` (made against open-gpu-kernel-modules 595.112.07, tested with 615.71.09): `nvidia_p2p_get_pages_fd()` pins VRAM exported as an fd, which works on GeForce where `nvidia_p2p_get_pages_persistent()` returns `-EINVAL`.
+- `kernel/xmem.c`: `/dev/xmem` pins VRAM and host pages for the SSD, creates queues only in memory the same file pinned and only on ids whose doorbells keep clear of Linux's (see NVMe queues), and deletes them when the file closes. A queue that cannot be deleted marks its drive stuck: pins for that drive (and pins of physical addresses) stay until reboot, and so does the module.
 
 Claims give a container one drive's queues and pins without `/dev/xmem` (limits in `kernel/claim.h`). Root makes them
 on `/dev/xmem`; each holds a module reference, so `rmmod` is refused while one exists.
 
 | ioctl | on | does | errors |
 |---|---|---|---|
-| `XMEM_CLAIM_CREATE` `{uid, pci, qid0, nq, vram, host}` | `/dev/xmem` | makes node `/dev/xmem-<uid>` (mode 0600) | `EINVAL` uid not 1-63 of `[0-9A-Za-z-]`, ids outside 1..65535; `ENODEV` pci not an NVMe controller; `EEXIST` uid taken; `EBUSY` ids overlap another claim on the drive; `EIO` drive stuck |
+| `XMEM_CLAIM_CREATE` `{uid, pci, qid0, nq, vram, host}` | `/dev/xmem` | makes node `/dev/xmem-<uid>` (mode 0600) | `EINVAL` uid not 1-63 of `[0-9A-Za-z-]`, ids outside 1..65535; `ENODEV` pci not an NVMe controller (with `nq` > 0: not one the patched `nvme` drives); `ERANGE` ids below the first clear of Linux's doorbells; `EEXIST` uid taken; `EBUSY` ids overlap another claim on the drive; `EIO` drive stuck |
 | `XMEM_CLAIM_DESTROY` uid | `/dev/xmem` | removes the node | `ENOENT`; `EBUSY` while a file of the node is open or a pin it pays for remains, adopted or frozen by a stuck drive |
 | `XMEM_CLAIM_LIST` `{n, out}` | both | up to n claims (a node: its own) with doorbell stride, stuck and bytes used; n returns the count | `EFAULT`; `ENOMEM` |
 | `XMEM_PIN`, `XMEM_HOST` | node | as on `/dev/xmem`, charged to the claim's `vram` / `host` bytes | `EACCES` pci not the claim's drive; `EDQUOT` over budget |
-| `XMEM_QUEUE` | node | as on `/dev/xmem` | `EACCES` pci not the claim's drive, qid outside `[qid0, qid0 + nq)` (`nq` 0: none) |
+| `XMEM_QUEUE` | node | as on `/dev/xmem` | `EACCES` pci not the claim's drive, qid outside `[qid0, qid0 + nq)` (`nq` 0: none); `ERANGE` (also on `/dev/xmem`) qid below the first clear of Linux's doorbells |
 | `mmap` | node | the BAR0 pages holding the claim's doorbells, at BAR0 offsets (as sysfs `resource0`); with a stride below 2 KiB such a page also holds other queues' doorbells, the admin queue's included, so a claim with queues is trusted with its drive | `EACCES` other pages or `nq` 0; `EINVAL` not `MAP_SHARED`, past BAR0; `ENODEV` on `/dev/xmem` |
 | `XMEM_ADOPT` | `/dev/xmem` | also returns the uid of the source file's claim (`""`: none); the pins stay charged to it | `ENOTTY` on a node, as `XMEM_RW` and the claim calls |
 
@@ -90,6 +90,9 @@ queues serves a privileged process only; unprivileged tenants take the mediated 
 - Claiming the position is a step of its own so the wait holds fewer registers; the cache's kernels sit near a register limit.
 - After a timeout the queue is dead: the command may still touch its buffer, its id and ring slot are never freed, and nothing else is sent on it. Only a controller reset would revive it.
 - The doorbell publisher's system fence is cumulative and covers every entry written before it; a fence in each command would cost more than it protects against.
+- The lanes of one warp write the doorbells of one queue per SSD (`queue()` picks per warp; `warp_queue()` gives each queue whole warps, for `bench/ssd io` and `apps/vsearch`; `tools/rules.sh` lists where a GPU picks a queue). When lanes of one warp wrote the doorbells of two neighbouring queues at once, the drive ran stale commands of the Linux queue whose doorbells sat in the same 32-byte block.
+- Queue ids whose doorbells a GPU or a process writes start at the first one sharing no 128-byte block with the doorbells of Linux's queues (`xmem/doorbell.h`: ids in groups of 16; Linux with 16 I/O queues: from id 32). The block is margin on top of the warp rule, assuming a store reaches at most its GPU L2 line (not measured). xmem.ko refuses lower ids with `ERANGE`, so `reserved_queues` must cover the gap. It guards against widened writes, not a hostile tenant (a claim with queues can map those doorbells, see `mmap`).
+- Our own queues stay adjacent, which relies on the warp rule: many warps on queues side by side, each warp on one, never disturbed the Linux queue in the same 32-byte block: stores of different warps showed no such merging.
 
 ## Eviction
 

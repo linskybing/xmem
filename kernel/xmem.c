@@ -7,8 +7,10 @@
 // from the kernel, and the pins and the queues that use them share one file).
 // /dev/xmem is root-only; it also makes claims, one node /dev/xmem-<uid> each (handed to one tenant), whose files pin
 // only for the claim's drive and within its byte budgets, make queues only on its queue ids and map only its doorbell
-// pages. A claim holds a module reference until it is destroyed.
+// pages. A claim holds a module reference until it is destroyed. Queue ids whose doorbells share a block with Linux's
+// are refused for every file (claim.h, doorbell.h).
 // XMEM_RW is a single MMIO access used by tests to stand in for a peer device.
+#include <linux/atomic.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -30,14 +32,15 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("NVMe queues driven by a GPU, with data in VRAM");
 
 int nvme_pci_peer_queue(struct pci_dev *pdev, u16 qid, u16 depth, dma_addr_t sq, dma_addr_t cq);
+int nvme_pci_linux_queues(struct pci_dev *pdev);
 
 // pci: domain << 16 | bus << 8 | devfn of the device that will DMA (0: physical addresses)
 struct xmem_pin { __s32 fd; __u32 entries; __u64 len, out; __u32 pci, pad; __u64 va; };  // out: len / 64 KiB addresses
 struct xmem_host { __u64 va, len, out; __u32 pci, pad; };                     // out: len / 4 KiB addresses
 struct xmem_queue { __u32 pci; __u16 qid, depth; __u64 sq, cq; };  // pci: the controller
 struct xmem_rw { __u64 pa, val; __u32 write; };
-// fd: another /dev/xmem file; out: len / 64 KiB addresses; uid: returns the claim of that file ("": none)
-struct xmem_adopt { __s32 fd; __u32 pci; __u64 len, out; char uid[64]; };
+// fd: another /dev/xmem file; out: len / 64 KiB addresses; uid: returns the claim of that file ("": none); adopt_id: unique id for XMEM_UNPIN_VRAM
+struct xmem_adopt { __s32 fd; __u32 pci; __u64 len, out; char uid[64]; __u64 adopt_id; };
 // Claim uid: pins only for drive pci, queues only on ids [qid0, qid0 + nq) (nq 0: none, and no doorbells), at most vram
 // and host bytes pinned. Listing fills stride (doorbell bytes), stuck (a queue of the drive could not be deleted) and
 // the bytes used.
@@ -51,6 +54,7 @@ struct xmem_claims { __u32 n, pad; __u64 out; };  // room for n claims at out; n
 #define XMEM_CLAIM_CREATE _IOW('x', 6, struct xmem_claim)
 #define XMEM_CLAIM_DESTROY _IOW('x', 7, char[64])          // the uid
 #define XMEM_CLAIM_LIST _IOWR('x', 8, struct xmem_claims)  // a claim's node lists only its claim
+#define XMEM_UNPIN_VRAM _IOW('x', 9, __u64)                // unpin all VRAM extents from one XMEM_ADOPT by adopt_id (after DMA drain)
 #define VRAM_PAGE (64 << 10)
 
 enum { VRAM_BYTES, HOST_BYTES };
@@ -65,10 +69,11 @@ struct claim {
 	char uid[64], name[sizeof("xmem-") + 64];
 };
 struct res { struct list_head link; void (*release)(struct res *); };  // released newest first
-struct vram { struct res r; struct nvidia_p2p_page_table *pt; struct pci_dev *peer; struct nvidia_p2p_dma_mapping *map; u64 va, len; struct claim *claim; };
+struct vram { struct res r; struct nvidia_p2p_page_table *pt; struct pci_dev *peer; struct nvidia_p2p_dma_mapping *map; u64 va, len, adopt_id; struct claim *claim; };
 struct host { struct res r; unsigned long n; struct pci_dev *peer; struct claim *claim; dma_addr_t *dma; struct page *pages[]; };
-struct queue { struct res r; struct pci_dev *pdev; u16 qid, depth; };
+struct queue { struct res r; struct pci_dev *pdev; u16 qid, depth; u64 sq, cq; };
 struct file_state { struct mutex lock; struct list_head res; struct claim *claim; };  // claim: NULL for /dev/xmem
+static atomic64_t next_adopt_id = ATOMIC64_INIT(0);
 static LIST_HEAD(claims);
 static DEFINE_MUTEX(claims_lock);  // never held while taking misc_mtx (open may run under it)
 static DEFINE_MUTEX(create_lock);  // one create or destroy at a time: the list does not change between check and add
@@ -176,6 +181,15 @@ static void queue_release(struct res *r)
 	pci_dev_put(q->pdev);
 }
 
+// 0 if queue ids [qid0, qid0 + nq) keep their doorbells clear of Linux's on controller d; -ERANGE if not; -ENODEV if
+// the patched nvme does not drive d.
+static int isolated(struct pci_dev *d, u16 qid0, u16 nq)
+{
+	const int n = nq ? nvme_pci_linux_queues(d) : 0;
+
+	return n < 0 ? n : claim_qids_isolated(n, qid0, nq) ? 0 : -ERANGE;
+}
+
 static void track(struct file_state *s, struct res *r, void (*release)(struct res *))
 {
 	r->release = release;
@@ -187,6 +201,34 @@ static void track(struct file_state *s, struct res *r, void (*release)(struct re
 static bool inside(u64 addr, u64 len, u64 base, u64 size)
 {
 	return addr >= base && addr - base <= size && len <= size - (addr - base);
+}
+
+static bool overlaps(u64 a, u64 alen, u64 b, u64 blen)
+{
+	return a < b + blen && b < a + alen;
+}
+
+static bool vram_used_by_queue(struct file_state *s, struct vram *v)
+{
+	struct res *r;
+	u32 i;
+
+	list_for_each_entry(r, &s->res, link) {
+		if (r->release == queue_release) {
+			struct queue *q = container_of(r, struct queue, r);
+
+			if (q->pdev != v->peer)
+				continue;
+			for (i = 0; i < v->pt->entries; i++) {
+				const u64 base = vram_addr(v, i);
+
+				if (overlaps(q->sq, (u64)q->depth * 64, base, VRAM_PAGE) ||
+				    overlaps(q->cq, (u64)q->depth * 16, base, VRAM_PAGE))
+					return true;
+			}
+		}
+	}
+	return false;
 }
 
 // Is [addr, addr + len) inside one page this file pinned for peer (NULL: physical addresses)?
@@ -402,10 +444,12 @@ static long xmem_queue(struct file_state *s, struct xmem_queue __user *arg)
 	q->pdev = peer_of(x.pci);
 	q->qid = x.qid;
 	q->depth = x.depth;
+	q->sq = x.sq;
+	q->cq = x.cq;
 	mutex_lock(&s->lock);  // held until the queue is on the list: XMEM_ADOPT cannot move its pins away meanwhile
 	ok = q->pdev && pinned(s, x.sq, (u64)x.depth * 64, q->pdev) && pinned(s, x.cq, (u64)x.depth * 16, q->pdev);
 	rc = !q->pdev ? -ENODEV : !ok ? -EINVAL : q->pdev->class != PCI_CLASS_STORAGE_EXPRESS ? -ENODEV
-	     : nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
+	     : isolated(q->pdev, x.qid, 1) ?: nvme_pci_peer_queue(q->pdev, x.qid, x.depth, x.sq, x.cq);
 	if (!rc) {
 		q->r.release = queue_release;
 		list_add(&q->r.link, &s->res);
@@ -454,12 +498,14 @@ static long xmem_adopt(struct file_state *s, struct xmem_adopt __user *arg)
 	struct file_state *from;
 	struct res *r, *tmp;
 	LIST_HEAD(moved);
-	u64 n = 0, k = 0;
+	u64 n = 0, k = 0, id = 0;
 	u32 i;
 	long rc = 0;
 
 	if (copy_from_user(&x, arg, sizeof(x)))
 		return -EFAULT;
+	if (!x.len || x.len % VRAM_PAGE)
+		return -EINVAL;
 	src = fget(x.fd);
 	if (!src)
 		return -EBADF;
@@ -492,8 +538,17 @@ static long xmem_adopt(struct file_state *s, struct xmem_adopt __user *arg)
 	strscpy_pad(x.uid, from->claim ? from->claim->uid : "", sizeof(x.uid));
 	if (!rc && copy_to_user(arg->uid, x.uid, sizeof(x.uid)))
 		rc = -EFAULT;
-	if (rc)
+	if (!rc) {
+		id = atomic64_inc_return(&next_adopt_id);
+		if (put_user(id, &arg->adopt_id))
+			rc = -EFAULT;
+	}
+	if (rc) {
 		list_splice(&moved, &from->res);  // nothing moves
+	} else {
+		list_for_each_entry(r, &moved, link)
+			container_of(r, struct vram, r)->adopt_id = id;
+	}
 	mutex_unlock(&from->lock);
 	fput(src);
 	if (rc)
@@ -502,6 +557,58 @@ static long xmem_adopt(struct file_state *s, struct xmem_adopt __user *arg)
 	list_splice(&moved, &s->res);
 	mutex_unlock(&s->lock);
 	return 0;
+}
+
+// Dynamically unpins all VRAM extents moved by one XMEM_ADOPT (identified by its adopt_id) once the caller has drained
+// all in-flight DMAs targeting them. Refused with -EIO if a peer drive is stuck (pins stay until reboot) or -EBUSY if
+// an active queue overlaps any page.
+static long xmem_unpin_vram(struct file_state *s, const __u64 __user *arg)
+{
+	__u64 id;
+	struct res *r, *tmp;
+	LIST_HEAD(dead);
+	bool found = false;
+	long rc = 0;
+
+	if (copy_from_user(&id, arg, sizeof(id)))
+		return -EFAULT;
+	if (!id)
+		return -EINVAL;
+	mutex_lock(&s->lock);
+	list_for_each_entry(r, &s->res, link) {
+		if (r->release == vram_release) {
+			struct vram *v = container_of(r, struct vram, r);
+
+			if (v->adopt_id == id) {
+				found = true;
+				if (stuck_for(v->peer)) {
+					rc = -EIO;
+					break;
+				}
+				if (vram_used_by_queue(s, v)) {
+					rc = -EBUSY;
+					break;
+				}
+			}
+		}
+	}
+	if (!found)
+		rc = -ENOENT;
+	if (!rc) {
+		list_for_each_entry_safe(r, tmp, &s->res, link) {
+			if (r->release == vram_release && container_of(r, struct vram, r)->adopt_id == id)
+				list_move_tail(&r->link, &dead);
+		}
+	}
+	mutex_unlock(&s->lock);
+	list_for_each_entry_safe(r, tmp, &dead, link) {
+		struct vram *v = container_of(r, struct vram, r);
+
+		list_del(&r->link);
+		vram_unpin(v);
+		kfree(v);
+	}
+	return rc;
 }
 
 // The doorbell stride of NVMe controller d (CAP.DSTRD); 0 if its registers cannot be read.
@@ -537,6 +644,7 @@ static long claim_create(struct xmem_claim __user *arg)
 		kfree(c);
 		return -ENODEV;
 	}
+	rc = isolated(c->drive, x.qid0, x.nq);
 	refcount_set(&c->files, 1);
 	c->pci = x.pci;
 	c->qid0 = x.qid0;
@@ -684,6 +792,7 @@ static long xmem_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case XMEM_RW: return xmem_rw(s, p);
 	case XMEM_ADOPT: return xmem_adopt(s, p);
+	case XMEM_UNPIN_VRAM: return xmem_unpin_vram(s, p);
 	case XMEM_CLAIM_CREATE: return claim_create(p);
 	case XMEM_CLAIM_DESTROY: return claim_destroy(p);
 	}

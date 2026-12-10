@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -49,7 +50,8 @@ private:
 };
 
 // Two readers. Per key (shared: one for every key), units move toward the reader that finished later, the move
-// halving whenever its direction flips, so both finish together; a new key starts on the line through the two nearest
+// halving whenever its direction flips and doubling (up to a quarter of the units) from the third step in one direction, so both
+// finish together and a moved balance is followed in a few steps; a new key starts on the line through the two nearest
 // tuned keys.
 class finish_order : public policy {
 public:
@@ -65,7 +67,7 @@ public:
             const double base = static_cast<double>(at_[a]), span = static_cast<double>(at_[b] - at_[a]);
             const double guess = a == b ? base : base + span * (key - a) / (b - a);
             at_[key] = grains(static_cast<long>(guess), total, grain_);
-            moves_[key] = {std::max(grain_, grains(total / 32, total, grain_)), -1};
+            moves_[key] = {std::max(grain_, grains(total / 32, total, grain_)), -1, 0};
             order_.push_back(key);
         }
         auto it = at_.find(key);
@@ -76,11 +78,13 @@ public:
         int key = shared_ ? 0 : s.key;
         long first = s.counts[0];
         int more = first < total_ && s.first_done > 0.5;  // with nothing for reader 1 it waits: give it units back
-        auto [move, last] = moves_.count(key) ? moves_[key] : std::pair{std::max(grain_, grains(total_ / 8, total_, grain_)), -1};
+        auto [move, last, run] = moves_.count(key) ? moves_[key] : walk{std::max(grain_, grains(total_ / 8, total_, grain_)), -1, 0};
+        run = last == more ? run + 1 : 0;
         if (last != -1 && last != more) move = std::max(grain_, grains(move / 2, total_, grain_));
+        else if (run >= 2) move = std::max(grain_, grains(std::min(move * 2, total_ / 4), total_, grain_));  // the balance moved
         if (!at_.count(key)) order_.push_back(key);
         at_[key] = grains(first + (more ? move : -move), total_, grain_);
-        moves_[key] = {move, more};
+        moves_[key] = {move, more, run};
     }
 
     const std::map<int, long>& at() const { return at_; }
@@ -90,7 +94,12 @@ private:
     bool shared_;
     long grain_;
     std::map<int, long> at_;
-    std::map<int, std::pair<long, int>> moves_;  // move, last direction (-1: none yet)
+    struct walk {
+        long move;
+        int last;  // last direction (-1: none yet)
+        int run;   // steps in a row in that direction after the first
+    };
+    std::map<int, walk> moves_;
     std::vector<int> order_;                     // keys in the order they were first tuned
 };
 
@@ -99,6 +108,63 @@ private:
 // still found; a probe replaces its old time. A candidate not measured at this key takes its time relative to the others
 // from the nearest key that measured more candidates (neighbouring keys behave alike). Only
 // the candidate that chose a step observes it.
+// Two readers. The share at which both finish together follows from their measured rates (units / own time); it is
+// estimated as the mean log rate ratio of every step since the last change, not a moving average, and replaced at once
+// when two steps in a row lie more than SIGMAS standard deviations (at least FLOOR) from it: a lone outlier moves nothing,
+// a real change is followed after two steps.
+class rate_shift : public policy {
+public:
+    static constexpr double SIGMAS = 4, FLOOR = 0.03;  // FLOOR: the least deviation of the log ratio taken as a change
+
+    explicit rate_shift(long start, long grain = 1) : start_(start), grain_(grain) {}
+
+    std::vector<long> choose(int key, long total) override {
+        total_ = total;
+        const auto it = st_.find(key);
+        if (it == st_.end() || !it->second.n) return two(grains(start_, total, grain_), total);
+        const double r = std::exp(it->second.mean);  // reader 0's rate over reader 1's
+        return two(grains(std::lround(double(total) * r / (1 + r)), total, grain_), total);
+    }
+
+    void observe(const step& s) override {
+        if (s.counts.size() != 2 || s.done.size() != 2 || s.counts[0] <= 0 || s.counts[1] <= 0) return;
+        const double t0 = s.done[0], t1 = s.done[1];
+        if (!(t0 > 0) || !(t1 > 0)) return;  // NaN or zero: not timed
+        const double x = std::log((double(s.counts[0]) / t0) / (double(s.counts[1]) / t1));
+        stats& k = st_[s.key];
+        const double sd = k.n > 1 ? std::sqrt(k.m2 / double(k.n - 1)) : 0;
+        const bool off = k.n >= 3 && std::abs(x - k.mean) > std::max(SIGMAS * sd, FLOOR);
+        if (off && k.pending) {  // second outlier in a row: a new regime, from these two steps
+            const double first = k.held;
+            const long changes = k.changes + 1;
+            k = stats{};
+            k.changes = changes;
+            add(k, first), add(k, x);
+            return;
+        }
+        if (off) { k.pending = true, k.held = x; return; }
+        k.pending = false;
+        add(k, x);
+    }
+
+    bool timed() const override { return true; }
+    long changes(int key) const { const auto it = st_.find(key); return it == st_.end() ? 0 : it->second.changes; }
+
+private:
+    struct stats {
+        long n = 0, changes = 0;
+        double mean = 0, m2 = 0, held = 0;
+        bool pending = false;
+    };
+    static void add(stats& k, double x) {  // Welford
+        k.n++;
+        const double d = x - k.mean;
+        k.mean += d / double(k.n), k.m2 += d * (x - k.mean);
+    }
+    long start_, grain_, total_ = 0;
+    std::map<int, stats> st_;
+};
+
 class fastest_of : public policy {
 public:
     static constexpr long FIRST = 16, EVERY = 64, LATEST = 256;

@@ -12,6 +12,7 @@ include/xmem/        the header-only library
   policy.cuh         the cache's replacement, admission and promotion decisions
   options.h          the configuration: every variable the library reads, parsed and checked in one place
   drives.h           checks of the SSDs a configuration names, the queues on each, and number parsing
+  doorbell.h         NVMe doorbell layout, shared with xmem.ko: the first queue id clear of Linux's doorbells
   host.h             xmem::device: pins, GPU and stream queues, and doorbells for a partition
   store.h            xmem::store
   stream.h           xmem::stream<T>: multi-home allocations (VRAM, pinned host, SSD) and split readers (copy_reader, path_reader, ssd_reader)
@@ -38,6 +39,7 @@ tools/               rdma_export.cpp: exports a region of host memory to rdma re
                      configuration and logging rules (make check-host); regs.sh, sass.py: registers and SASS of two trees
 kernel/              the patches and the xmem module; claim.h: a claim's limits (also tests/claim.cpp)
 arbiter/             node-level P2P issue point: arbiter/README.md
+apps/vsearch/        vector search with the vectors on a drive, one read path per arm (FAISS, liburing; `make vsearch`)
 tests/               correctness tests; softnvme.h is an NVMe controller played by a CPU thread
 bench/               benchmarks on a real or emulated SSD
 ```

@@ -4,6 +4,7 @@
 #include <sched.h>
 
 #include <chrono>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,6 +15,10 @@ namespace xmem::arbiter::cli {
 
 inline double now_ns() { return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// Pacing as arb_tenant's ARB_RATE_GBPS: item k is not sent before t0 + k x gap_ns (gap_ns 0: unpaced).
+inline bool not_yet(double now, double t0, uint64_t k, double gap_ns) { return gap_ns > 0 && now < t0 + double(k) * gap_ns; }
+
+#ifdef __linux__  // CPU affinity is Linux's; the clock also serves the host-only benchmark elsewhere
 // The calling thread on cpu.
 inline void pin_to(unsigned cpu)
 {
@@ -45,5 +50,6 @@ inline std::vector<unsigned> cpus(const char* name, size_t n)
                                  " given or allowed");
     return v;
 }
+#endif
 
 }  // namespace xmem::arbiter::cli
