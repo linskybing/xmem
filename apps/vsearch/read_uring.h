@@ -13,10 +13,13 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,7 +48,9 @@ public:
             rings_.push_back(std::make_unique<ring>(fds, iov, k));
             if (rings_.back()->fixed != rings_[0]->fixed) throw std::runtime_error("uring: rings differ in buffer registration (RLIMIT_MEMLOCK)");
         }
+        if (k.rings > 1) pool_ = std::make_unique<worker_pool>(k.rings);
     }
+    ~uring_reader() { pool_.reset(); }
     place where() const override { return st_.where(); }
     const char* base() const override { return st_.vram(); }
     void read(const plan& p, const uint64_t*) override
@@ -54,15 +59,8 @@ public:
         const size_t n = p.page.size(), t = rings_.size();
         if (t == 1) {
             slice(*rings_[0], p, 0, n);
-        } else {  // shortcut: threads start per batch (~10-20 us each); a persistent pool if a small batch wants several rings
-            std::vector<std::exception_ptr> err(t);
-            std::vector<std::thread> th;
-            try {
-                for (size_t r = 0; r < t; r++)
-                    th.emplace_back([&, r] { try { slice(*rings_[r], p, share(n, r, t), share(n, r + 1, t)); } catch (...) { err[r] = std::current_exception(); } });
-            } catch (...) { for (std::thread& x : th) x.join(); throw; }
-            for (std::thread& x : th) x.join();
-            for (const std::exception_ptr& e : err) if (e) std::rethrow_exception(e);
+        } else {
+            pool_->run([&](size_t r) { slice(*rings_[r], p, share(n, r, t), share(n, r + 1, t)); });
         }
         host_bytes = st_.finish();
         drive_bytes = n * PAGE;
@@ -113,10 +111,76 @@ private:
             }
         }
     }
+    class worker_pool {
+    public:
+        explicit worker_pool(size_t n) : err_(n)
+        {
+            th_.reserve(n);
+            for (size_t r = 0; r < n; r++) {
+                th_.emplace_back([this, r] {
+                    uint64_t seen = 0;
+                    for (;;) {
+                        std::function<void(size_t)> fn;
+                        {
+                            std::unique_lock<std::mutex> lk(mu_);
+                            cv_work_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                            if (stop_) return;
+                            seen = gen_;
+                            fn = fn_;
+                        }
+                        std::exception_ptr ex;
+                        try { fn(r); } catch (...) { ex = std::current_exception(); }
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            if (ex) err_[r] = ex;
+                            if (--pending_ == 0) cv_done_.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        ~worker_pool()
+        {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+                cv_work_.notify_all();
+            }
+            for (std::thread& t : th_) if (t.joinable()) t.join();
+        }
+        void run(const std::function<void(size_t)>& fn)
+        {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                err_.assign(err_.size(), nullptr);
+                fn_ = fn;
+                pending_ = th_.size();
+                gen_++;
+                cv_work_.notify_all();
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_done_.wait(lk, [&] { return pending_ == 0; });
+            }
+            for (const std::exception_ptr& e : err_) if (e) std::rethrow_exception(e);
+        }
+
+    private:
+        std::mutex mu_;
+        std::condition_variable cv_work_, cv_done_;
+        std::function<void(size_t)> fn_;
+        std::vector<std::exception_ptr> err_;
+        std::vector<std::thread> th_;
+        uint64_t gen_ = 0;
+        size_t pending_ = 0;
+        bool stop_ = false;
+    };
+
     static bool is_block(const std::string& dev) { struct stat sb; return !stat(dev.c_str(), &sb) && S_ISBLK(sb.st_mode); }
     host_staging st_;
     std::vector<xmem::arbiter::FdGuard> fd_;
     std::vector<std::unique_ptr<ring>> rings_;  // after st_: unregistered before the buffer goes
+    std::unique_ptr<worker_pool> pool_;         // destroyed before rings_ in ~uring_reader()
     uint64_t first_;
     unsigned depth_;
 };
