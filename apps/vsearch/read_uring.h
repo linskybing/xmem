@@ -46,7 +46,8 @@ public:
         const iovec iov{st_.host(), pages * PAGE};
         for (unsigned r = 0; r < k.rings; r++) {
             rings_.push_back(std::make_unique<ring>(fds, iov, k));
-            if (rings_.back()->fixed != rings_[0]->fixed) throw std::runtime_error("uring: rings differ in buffer registration (RLIMIT_MEMLOCK)");
+            if (rings_.back()->fixed != rings_[0]->fixed)
+                throw std::runtime_error("io_uring buffer registration: mixed effective fixed-buffer modes");
         }
         if (k.rings > 1) pool_ = std::make_unique<worker_pool>(k.rings);
     }
@@ -74,13 +75,25 @@ private:
         {
             io_uring_params p{};
             p.flags = (k.sqpoll ? IORING_SETUP_SQPOLL : 0) | (k.iopoll ? IORING_SETUP_IOPOLL : 0);
-            if (int e = io_uring_queue_init_params(k.depth, &r, &p)) throw std::runtime_error(std::string("io_uring setup: ") + strerror(-e));
+            const std::string requested = k.fixed ? "on" : "off";
+            if (int e = io_uring_queue_init_params(k.depth, &r, &p))
+                throw std::runtime_error("io_uring setup fixed_requested=" + requested + " fixed_effective=unavailable: " + strerror(-e));
             int e = io_uring_register_files(&r, fds.data(), unsigned(fds.size()));
-            if (!e && fixed && (e = io_uring_register_buffers(&r, &iov, 1)) == -ENOMEM) {  // over RLIMIT_MEMLOCK without CAP_IPC_LOCK
-                fixed = false, e = 0;
-                fprintf(stderr, "vsearch: uring: buffer not registered (RLIMIT_MEMLOCK); plain reads, pages pinned per read\n");
+            if (e) {
+                io_uring_queue_exit(&r);
+                throw std::runtime_error("io_uring file registration fixed_requested=" + requested + " fixed_effective=off: " + strerror(-e));
             }
-            if (e) { io_uring_queue_exit(&r); throw std::runtime_error(std::string("io_uring files / buffers: ") + strerror(-e)); }
+            if (fixed && (e = io_uring_register_buffers(&r, &iov, 1))) {
+                if (e == -ENOMEM) {
+                    fixed = false;
+                    fprintf(stderr, "vsearch: io_uring buffer registration requested_bytes=%zu fixed_effective=off: %s; using plain reads\n",
+                            iov.iov_len, strerror(-e));
+                } else {
+                    io_uring_queue_exit(&r);
+                    throw std::runtime_error("io_uring buffer registration requested_bytes=" + std::to_string(iov.iov_len) +
+                                             " fixed_effective=off: " + strerror(-e));
+                }
+            }
         }
         ~ring() { io_uring_queue_exit(&r); }
         ring(const ring&) = delete;

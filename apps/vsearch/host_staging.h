@@ -7,12 +7,13 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
 
-#include "cuda_raii.h"
+#include "allocation_diagnostics.h"
 #include "pages.h"
 
 namespace vsearch {
@@ -20,13 +21,16 @@ namespace vsearch {
 class host_staging {
 public:
     host_staging(size_t pages, uint32_t chunk, place how, const layout& l)
-        : l_(l), how_(how), chunk_(chunk), host_(static_cast<char*>(aligned_alloc(PAGE, pages * PAGE)), &free),
-          vram_((how == place::records ? l.record : PAGE) * pages), stream_(CU_STREAM_NON_BLOCKING)
+        : l_(l), how_(how), chunk_(chunk), host_(allocate_host(pages * PAGE), &free),
+          vram_(device_buffer<char>("device staging allocation", (how == place::records ? l.record : PAGE) * pages)),
+          stream_(CU_STREAM_NON_BLOCKING)
     {
         if (!chunk || (how != place::pages && how != place::records)) throw std::invalid_argument("host staging: a chunk of pages, pages or records");
-        if (!host_) throw std::runtime_error("host staging: host memory");
-        reg_ = xmem::arbiter::HostRegGuard(host_.get(), pages * PAGE, 0);
-        if (how == place::records) records_ = xmem::arbiter::PinnedHostGuard<char>(pages * l.record);
+        reg_ = allocation_stage("CUDA host memory registration", pages * PAGE, true,
+                                [&] { return xmem::arbiter::HostRegGuard(host_.get(), pages * PAGE, 0); });
+        if (how == place::records)
+            records_ = allocation_stage("pinned record host staging allocation", pages * l.record, true,
+                                        [&] { return xmem::arbiter::PinnedHostGuard<char>(pages * l.record); });
     }
     char* host() const { return host_.get(); }
     place where() const { return how_; }
@@ -66,6 +70,16 @@ public:
     }
 
 private:
+    static char* allocate_host(size_t bytes)
+    {
+        auto* p = static_cast<char*>(aligned_alloc(PAGE, bytes));
+        if (!p) {
+            const int error = errno;
+            throw std::runtime_error("host staging allocation requested_bytes=" + std::to_string(bytes) + ": " + strerror(error));
+        }
+        return p;
+    }
+
     void copy(char* to, const char* from, size_t n)
     {
         if (n) xmem::arbiter::check_rt(cudaMemcpyAsync(to, from, n, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream_.s)), "staged copy to VRAM");
