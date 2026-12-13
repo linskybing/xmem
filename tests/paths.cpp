@@ -186,6 +186,16 @@ static int run()
     CK(xmem::steady_seconds() - t0 < 0.010);  // returned without waiting for the round
     CK(slow->wait() == 0);
     CK(slow->done() - t0 >= 0.020 + 32 * 4096 / 100e6 && slow->done() - t0 < 1.0);
+
+    // partition LBA bounds: valid boundaries, upper out-of-bounds, signed-negative/wraparound, and uninitialized
+    {
+        constexpr xmem::lba_extent ext{4096, 100, 8};
+        CK(ext.contains(0) && ext.contains(99) && ext.lba(0) == 4096 && ext.lba(99) == 4096 + 99ull * 8);
+        CK(!ext.contains(100) && !ext.contains(101) && !ext.contains(UINT64_MAX) &&
+           !ext.contains(static_cast<uint64_t>(-1LL)));
+        constexpr xmem::lba_extent empty{}, no_lbas{4096, 100, 0};
+        CK(!empty.contains(0) && !no_lbas.contains(0));
+    }
     std::puts("paths ok");
     return 0;
 }

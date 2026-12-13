@@ -128,7 +128,7 @@ private:
     void setup(uint32_t n1, uint32_t n2, uint32_t nq, uint64_t pages, bool host_disk, uint8_t* image, uint8_t* l2,
                uint32_t shift)
     {
-        c.dev.nd = 1, c.n1 = n1, c.n2 = n2, c.dev.nq = nq, c.dev.lbas = 1, c.dev.nsid[0] = 1, c.shift = shift;
+        c.dev.nd = 1, c.n1 = n1, c.n2 = n2, c.dev.nq = nq, c.dev.lbas = 1, c.dev.nsid[0] = 1, c.dev.pages[0] = pages, c.shift = shift;
         const size_t page = xmem::page_bytes(c), lists_len = xmem::prp_list_bytes(shift, 1, size_t{n1} + n2);
         uint8_t *dlists, *dsq;
         own_disk_ = !image, host_disk_ = host_disk;

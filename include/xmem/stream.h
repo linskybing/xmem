@@ -431,6 +431,8 @@ public:
                 }
                 moves[k] = {p0 + done + k, static_cast<uint32_t>(k)};
             }
+            if (caps_.dest == dest::gpu)  // pageable H2D cudaMemcpy <= 64 KiB returns before DMA lands in VRAM
+                detail::stream_ck(cudaStreamSynchronize(nullptr), "path_reader stage H2D sync");
             writable_->write(moves.data(), moves.size());
             if (path_.wait() != 0)
                 throw std::runtime_error("xmem::path_reader: stage write failed");
@@ -617,8 +619,7 @@ public:
         drives_.resize(nd);
         for (uint32_t d = 0; d < nd; d++) {
             drives_[d].nsid = dev_->drive_nsid(d);
-            drives_[d].lbas = dev_->drive_lbas();
-            drives_[d].lba_base = dev_->stream_lba_base(d);
+            drives_[d].extent = dev_->stream_extent(d);
             drives_[d].cmds.reserve(256);
         }
         g_lo_ = 0, g_hi_ = std::min<uint64_t>(1, rec_->groups);
@@ -695,6 +696,7 @@ public:
                 std::memset(pad.data() + take, 0, m * rec_->page_bytes - take);
             detail::stream_ck(cudaMemcpy(rec_->xfer_vram[0], pad.data(), m * rec_->page_bytes, cudaMemcpyHostToDevice),
                               "ssd_reader stage H2D");
+            detail::stream_ck(cudaStreamSynchronize(nullptr), "ssd_reader stage H2D sync");  // pageable H2D returns before DMA lands
             detail::range_plan rp;
             rp.spans.push_back({g, first_pg + done, m, 0, 0, 0});
             rp.total_pages = m;
@@ -812,8 +814,8 @@ private:
         uint32_t slot = 0;
     };
     struct drive_round {
-        uint32_t nsid = 0, lbas = 0;
-        uint64_t lba_base = 0;
+        uint32_t nsid = 0;
+        lba_extent extent{};
         std::vector<cmd> cmds;
     };
     struct q_state {
@@ -838,7 +840,10 @@ private:
             for (uint64_t k = 0; k < sp.pages; k++) {
                 const uint64_t spage = rec_->ssd_page_base + sp.page0 + k;
                 const uint32_t d = static_cast<uint32_t>(spage % nd);
-                drives_[d].cmds.push_back({spage / nd, static_cast<uint32_t>(sp.slot0 + k)});
+                const uint64_t local = spage / nd;
+                if (!drives_[d].extent.contains(local))
+                    throw std::out_of_range("xmem::ssd_reader: page outside partition extent");
+                drives_[d].cmds.push_back({local, static_cast<uint32_t>(sp.slot0 + k)});
             }
         }
         {
@@ -860,11 +865,13 @@ private:
         return round_errs_;
     }
 
-    void post_one(uint32_t d, uint32_t q, unsigned id, const cmd& c)
+    bool post_one(uint32_t d, uint32_t q, unsigned id, const cmd& c)
     {
         const auto& qi = dev_->stream_queue(d, q);
         q_state& qs = qstate_[static_cast<size_t>(d) * dev_->stream_queue_count() + q];
         const drive_round& dr = drives_[d];
+        if (!dr.extent.contains(c.local_page))
+            return false;
         const uint64_t slot_bus = rec_->xfer_bus[round_set_][static_cast<size_t>(d) * rec_->xfer_slots + c.slot];
         const unsigned pieces = static_cast<unsigned>(rec_->page_bytes / MPS);
         uint64_t prp2 = 0;
@@ -884,11 +891,12 @@ private:
         e[7] = static_cast<uint32_t>(slot_bus >> 32);
         e[8] = static_cast<uint32_t>(prp2);
         e[9] = static_cast<uint32_t>(prp2 >> 32);
-        const uint64_t lba = dr.lba_base + c.local_page * dr.lbas;
+        const uint64_t lba = dr.extent.lba(c.local_page);
         e[10] = static_cast<uint32_t>(lba);
         e[11] = static_cast<uint32_t>(lba >> 32);
-        e[12] = dr.lbas - 1;
+        e[12] = dr.extent.lbas - 1;
         qs.tail = (qs.tail + 1) % QD;
+        return true;
     }
 
     uint64_t run_drive(uint32_t d)
@@ -910,7 +918,12 @@ private:
             while (next[q] < n && qs.nfree) {
                 const unsigned id = qs.freeid[--qs.nfree];
                 qs.busy[id] = 1;
-                post_one(d, q, id, cmds[next[q]]);
+                if (!post_one(d, q, id, cmds[next[q]])) {
+                    qs.busy[id] = 0;
+                    qs.freeid[qs.nfree++] = id;
+                    dead_ = true;
+                    break;
+                }
                 next[q] += nq;
                 live++, issued++, any = true;
             }
@@ -922,9 +935,13 @@ private:
         for (uint32_t q = 0; q < nq; q++) {
             next[q] = q;
             fill(q);
+            if (dead_.load())
+                return errs + live + (n - issued);
         }
         auto last = std::chrono::steady_clock::now();
         while (live || issued < n) {
+            if (dead_.load())
+                return errs + live + (n - issued);
             bool any = false;
             for (uint32_t q = 0; q < nq; q++) {
                 const auto& qi = dev_->stream_queue(d, q);

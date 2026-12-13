@@ -426,7 +426,7 @@ public:
         const size_t p1 = xmem::pieces(shift, n1), p2 = xmem::pieces(shift, n2), list_pieces = lists_.size() * 8 / xmem::MPS;
         std::vector<uint64_t> piece(drv.nd * (p1 + p2)), lists_bus(drv.nd * list_pieces);
         for (size_t d = 0; d < drv.nd; d++) {  // each drive has its own namespace, first block and addresses
-            drv.nsid[d] = d + 1, drv.lba0[d] = d * first;
+            drv.nsid[d] = d + 1, drv.lba0[d] = d * first, drv.pages[d] = pages ? (pages + drv.nd - 1 - d) / drv.nd : 0;
             for (size_t k = 0; k < p1; k++)
                 piece[d * (p1 + p2) + k] = BUS1 + d * soft_nvme::STEP + k * xmem::MPS;
             for (size_t k = 0; k < p2; k++)

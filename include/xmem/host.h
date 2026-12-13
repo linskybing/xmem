@@ -213,11 +213,21 @@ public:
     uint32_t drive_nsid(uint32_t d) const { if (d >= c_.dev.nd) fail("drive index out of range"); return c_.dev.nsid[d]; }
     uint32_t drive_lbas() const { return c_.dev.lbas; }
     uint64_t drive_lba0(uint32_t d) const { if (d >= c_.dev.nd) fail("drive index out of range"); return c_.dev.lba0[d]; }
+    lba_extent drive_extent(uint32_t d) const
+    {
+        if (d >= c_.dev.nd) fail("drive index out of range");
+        return {c_.dev.lba0[d], c_.dev.pages[d], c_.dev.lbas};
+    }
     uint64_t stream_lba_base(uint32_t d) const
     {
-        if (d >= c_.dev.nd)
-            fail("drive index out of range");
-        return c_.dev.lba0[d] + ((cache_pages_ + c_.dev.nd - 1) / c_.dev.nd) * c_.dev.lbas;
+        return stream_extent(d).lba0;
+    }
+    lba_extent stream_extent(uint32_t d) const
+    {
+        const lba_extent full = drive_extent(d);
+        const uint64_t skip = (cache_pages_ + c_.dev.nd - 1) / c_.dev.nd;
+        const uint64_t rem = full.pages > skip ? full.pages - skip : 0;
+        return {full.lba(skip), rem, full.lbas};
     }
     bool needs_p2p_flush() const { return needs_p2p_flush_; }
 
@@ -444,7 +454,7 @@ private:
             fail("XMEM_QID: queue IDs " + std::to_string(first) + " and the next " + std::to_string(total_q - 1) +
                  " must lie in 1..65535");
         dr.qid0 = static_cast<uint16_t>(first);
-        c_.dev.lba0[d] = n.lba0, c_.dev.lbas = page / n.lba_bytes, c_.dev.nsid[d] = n.nsid;
+        c_.dev.lba0[d] = n.lba0, c_.dev.pages[d] = n.bytes / page, c_.dev.lbas = page / n.lba_bytes, c_.dev.nsid[d] = n.nsid;
 
         // Doorbells of BAR0 mapped into the GPU; the registers below XMEM_DB0 (CC, AQA, ...) stay out of its reach. A
         // claim's node maps only the pages of its own doorbells (BAR0 offsets, as resource0) and knows the stride.

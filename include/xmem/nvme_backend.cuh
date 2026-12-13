@@ -25,6 +25,7 @@ static_assert(uint64_t{PRP_LIST} / PRP_ENTRY * MPS >= MAX_PAGE, "a slot's PRP li
 struct nvme_backend {
     struct state {               // inside the cache, passed by value to kernels
         uint64_t lba0[DRIVES] = {};  // per drive: LBA of its first page
+        uint64_t pages[DRIVES] = {};  // per drive: page count within its partition
         uint32_t nsid[DRIVES] = {};
         uint32_t nd = 0, nq = 0;     // drives; queues per drive
         uint32_t lbas = 0, slots = 0;  // LBAs per page; slots of the cache (L1's, then L2's)
@@ -79,11 +80,17 @@ private:
     // nvme_claim waits for the ring position's id while taking completions for others (rule 3).
     __device__ static ticket submit(const state& s, uint8_t op, uint64_t page, uint32_t slot, unsigned* notify)
     {
+        if (!s.nd || s.nd > DRIVES)
+            return {nullptr, NO_POS};
         const uint32_t d = page % s.nd;
+        const uint64_t local = page / s.nd;
+        const lba_extent ext{s.lba0[d], s.pages[d], s.lbas};
+        if (!ext.contains(local))  // refuse out-of-partition LBAs before claiming a queue slot
+            return {nullptr, NO_POS};
         nvme_queue& q = queue(s, d);
         const unsigned long long pos = nvme_claim(q);  // first: see nvme_claim
         const uint64_t* bus = s.bus + static_cast<size_t>(d) * 2 * s.slots;
-        return {&q, nvme_submit(q, pos, s.nsid[d], op, s.lba0[d] + page / s.nd * s.lbas, s.lbas, bus[slot], bus[s.slots + slot], notify)};
+        return {&q, nvme_submit(q, pos, s.nsid[d], op, ext.lba(local), s.lbas, bus[slot], bus[s.slots + slot], notify)};
     }
 };
 static_assert(can_write<nvme_backend>, "the NVMe backend writes");

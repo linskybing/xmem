@@ -25,6 +25,26 @@ constexpr unsigned DRIVES = 8;   // SSDs one array can be striped over
 constexpr unsigned QUEUES = 16;  // GPU queues over all SSDs: one 64 KiB VRAM page of page-aligned completion queues
 constexpr unsigned DEFAULT_QUEUES = 8;  // per SSD, when XMEM_QUEUES is unset
 
+// Partition LBA bounds for one drive: whole pages in [0, pages) map to [lba0, lba0 + pages * lbas).
+struct lba_extent {
+    uint64_t lba0 = 0, pages = 0;
+    uint32_t lbas = 0;
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    constexpr bool contains(uint64_t drive_page) const noexcept
+    {
+        return lbas != 0 && drive_page < pages;
+    }
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    constexpr uint64_t lba(uint64_t drive_page) const noexcept
+    {
+        return lba0 + drive_page * lbas;
+    }
+};
+
 // v as an unsigned decimal or 0x number in x; false if v is empty, signed, spaced, not a number or too large.
 inline bool to_u64(const std::string& v, uint64_t& x)
 {
