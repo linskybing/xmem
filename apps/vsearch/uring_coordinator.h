@@ -1,11 +1,7 @@
 #pragma once
 #include <chrono>
-#include <condition_variable>
-#include <exception>
-#include <mutex>
-#include <thread>
 
-#include "pipeline_schedule.h"
+#include "pipeline_worker.h"
 #include "read_uring.h"
 
 namespace vsearch {
@@ -23,90 +19,29 @@ public:
     };
 
     uring_coordinator(uring_reader& reader, CUcontext context)
-        : reader_(reader), context_(context), thread_([this] { work(); }) {}
-
-    ~uring_coordinator() { join(); }
-
-    void join()
-    {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        changed_.notify_one();
-        if (thread_.joinable()) thread_.join();
-    }
+        : worker_([&reader, context](const request& work) {
+            xmem::arbiter::check_cu(cuCtxSetCurrent(context), "bind CUDA context on uring coordinator");
+            const double start = now_ms();
+            const auto bytes = reader.read_into(*work.pages, work.destination);
+            return result{bytes, now_ms() - start};
+        }) {}
 
     void start(batch_ticket ticket, const plan& pages, char* destination)
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (state_ != state::idle || stopping_) throw std::logic_error("uring coordinator is busy or stopped");
-            ticket_ = ticket;
-            pages_ = &pages;
-            destination_ = destination;
-            state_ = state::queued;
-        }
-        changed_.notify_one();
+        worker_.start(ticket, {&pages, destination});
     }
 
-    bool collect(batch_ticket ticket, result& output)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (ticket.slot != ticket_.slot || ticket.id != ticket_.id || ticket.generation != ticket_.generation)
-            throw std::logic_error("uring completion has the wrong slot generation");
-        if (state_ != state::done) return false;
-        if (error_) std::rethrow_exception(error_);
-        output = result_;
-        state_ = state::idle;
-        return true;
-    }
+    bool collect(batch_ticket ticket, result& output) { return worker_.collect(ticket, output); }
+
+    void join() { worker_.join(); }
 
 private:
-    enum class state { idle, queued, running, done };
+    struct request {
+        const plan* pages = nullptr;
+        char* destination = nullptr;
+    };
 
-    void work()
-    {
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                changed_.wait(lock, [&] { return stopping_ || state_ == state::queued; });
-                if (state_ != state::queued) return;
-                state_ = state::running;
-            }
-
-            result output;
-            std::exception_ptr error;
-            try {
-                xmem::arbiter::check_cu(cuCtxSetCurrent(context_), "bind CUDA context on uring coordinator");
-                const double start = now_ms();
-                output.bytes = reader_.read_into(*pages_, destination_);
-                output.elapsed_ms = now_ms() - start;
-            } catch (...) {
-                error = std::current_exception();
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                result_ = output;
-                error_ = error;
-                state_ = state::done;
-            }
-        }
-    }
-
-    uring_reader& reader_;
-    CUcontext context_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    state state_ = state::idle;
-    bool stopping_ = false;
-    batch_ticket ticket_{};
-    const plan* pages_ = nullptr;
-    char* destination_ = nullptr;
-    result result_;
-    std::exception_ptr error_;
-    std::thread thread_;
+    pipeline_worker<request, result> worker_;
 };
 
 }  // namespace vsearch
