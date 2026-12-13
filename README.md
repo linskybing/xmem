@@ -28,6 +28,7 @@ Linux source trees.
 ```sh
 patch -d "$NVSRC" -p1 < kernel/0002-nvidia-p2p-get-pages-fd.patch && make -C "$NVSRC" modules -j
 make -C kernel NVSRC="$NVSRC" KSRC="$LINUX_SRC"   # kernel/nvme/*.ko and kernel/xmem.ko
+sudo insmod kernel/xmem.ko                         # creates /dev/xmem (load once NVMe + NVIDIA modules are active)
 make                                               # tests and benchmarks into build/
 ```
 
@@ -62,6 +63,18 @@ int main()
 
 Arrays, pins, the cache's own calls and error handling are in [usage](docs/usage.md) and
 [errors and limits](docs/errors-and-limits.md).
+
+Build an out-of-tree CUDA application against an unpacked or cloned `xmem` tree (`XMEM_DIR`):
+
+```sh
+make -C "$XMEM_DIR" cccl
+CCCL=$(make -C "$XMEM_DIR" -s print-cccl)
+nvcc -O3 -std=c++17 -arch=native -Xcompiler -pthread \
+  -I"$CCCL/libcudacxx/include" -I"$CCCL/cub" -I"$CCCL/thrust" \
+  -I"$XMEM_DIR/include" app.cu -lcuda -o app
+```
+
+For CMake, PyTorch extensions, arbiter clients, and apps such as `vsearch`, see [build](docs/build.md).
 
 ## Configuration
 
