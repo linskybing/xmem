@@ -6,7 +6,7 @@ Use existing scored fixtures with matching FAISS index, query, ground-truth, and
 
 | Variable | Value and effect |
 | --- | --- |
-| `VSEARCH_RESULT_DUMP` | Path to a TSV file for a scored run. An empty or unset value disables output. Use a dedicated output path because the writer truncates an existing file at that path. |
+| `VSEARCH_RESULT_DUMP` | New path to a TSV file for a scored run. An empty or unset value disables output. Use a directory on a filesystem that supports hard links. The writer publishes the file only after successful verification and close. An interrupted run can leave a sibling directory ending in `.partial`. |
 | `VSEARCH_VERIFY` | `sampled` checks up to eight positions in the final batch. `exhaustive` checks every position in every batch, including warm-up. An empty or unset value uses the original final-batch check and summary behavior. |
 
 Treat enabled diagnostics as correctness runs. The byte verifier reads the original packed record by candidate ID using buffered `pread`, then compares it against bytes at the actual device offset sent to rerank. It checks each valid occurrence, including duplicate IDs, so an incorrect association for one occurrence can be detected. Missing candidates are attempted positions with no valid vector. Separate counters cover valid IDs, compared vectors, failed reads, short reads, byte mismatches and out-of-bounds device offsets. Skipped verification and zero comparisons both produce a nonzero exit status in explicit verification mode. Exhaustive mode is intended for small fixtures.

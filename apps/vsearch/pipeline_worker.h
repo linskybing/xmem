@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include "pipeline_schedule.h"
@@ -14,6 +15,8 @@ template <class Request, class Result>
 class pipeline_worker {
 public:
     using operation = std::function<Result(const Request&)>;
+    static_assert(std::is_nothrow_default_constructible<Result>::value &&
+                  std::is_nothrow_copy_assignable<Result>::value, "worker result publication must not throw");
 
     explicit pipeline_worker(operation execute)
         : execute_(std::move(execute)), thread_([this] { work(); }) {}
@@ -45,7 +48,8 @@ public:
     bool collect(batch_ticket ticket, Result& output)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (ticket.slot != ticket_.slot || ticket.id != ticket_.id || ticket.generation != ticket_.generation)
+        if (state_ == state::idle || ticket.slot != ticket_.slot ||
+            ticket.id != ticket_.id || ticket.generation != ticket_.generation)
             throw std::logic_error("pipeline worker completion has the wrong slot generation");
         if (state_ != state::done) return false;
         if (error_) std::rethrow_exception(error_);

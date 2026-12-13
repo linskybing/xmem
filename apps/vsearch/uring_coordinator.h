@@ -14,8 +14,8 @@ inline double now_ms()
 class uring_coordinator {
 public:
     struct result {
-        uring_reader::read_bytes bytes{};
-        double elapsed_ms = 0;
+        uring_reader::read_bytes bytes;
+        double elapsed_ms;
     };
 
     uring_coordinator(uring_reader& reader, CUcontext context)

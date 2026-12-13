@@ -1,11 +1,14 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "recall.h"
 
@@ -13,13 +16,22 @@ namespace vsearch {
 
 class result_dump {
 public:
+    ~result_dump() { discard(); }
+
     void open(const std::string& path, uint64_t warm, uint64_t batches, uint64_t batch_size,
               uint64_t blocks, uint64_t candidates, unsigned top_k)
     {
         if (path.empty()) return;
+        target_ = path;
+        if (std::filesystem::exists(std::filesystem::symlink_status(target_)))
+            throw std::runtime_error("result dump already exists: " + path);
+        std::filesystem::path staging = path + ".partial";
+        if (!std::filesystem::create_directory(staging))
+            throw std::runtime_error("result dump staging directory already exists: " + staging.string());
+        staging_ = std::move(staging);
         out_.exceptions(std::ios::failbit | std::ios::badbit);
         out_.imbue(std::locale::classic());
-        out_.open(path, std::ios::binary);
+        out_.open(staging_ / "dump.tsv", std::ios::binary);
         out_ << "vsearch-results-v1\t" << warm << '\t' << batches << '\t' << batch_size << '\t' << blocks
              << '\t' << candidates << '\t' << top_k << '\n';
         out_ << std::setprecision(std::numeric_limits<double>::max_digits10);
@@ -51,9 +63,28 @@ public:
     {
         out_ << "end\n";
         out_.close();
+        // Publish only after close succeeds. A hard link also refuses an output path
+        // claimed by a concurrent writer between open() and finish().
+        std::filesystem::create_hard_link(staging_ / "dump.tsv", target_);
+        discard();
     }
 
 private:
+    void discard() noexcept
+    {
+        if (staging_.empty()) return;
+        try {
+            out_.exceptions(std::ios::goodbit);
+            if (out_.is_open()) out_.close();
+            std::error_code ignored;
+            std::filesystem::remove(staging_ / "dump.tsv", ignored);
+            std::filesystem::remove(staging_, ignored);
+            staging_.clear();
+        } catch (...) {
+            // A failed dump remains under the partial path.
+        }
+    }
+
     void ids(const int64_t* values, size_t n)
     {
         out_ << '\t';
@@ -76,6 +107,7 @@ private:
     }
 
     std::ofstream out_;
+    std::filesystem::path target_, staging_;
 };
 
 }  // namespace vsearch

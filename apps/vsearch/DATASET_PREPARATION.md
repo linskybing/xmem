@@ -9,7 +9,7 @@ python3 apps/vsearch/prepare_dataset.py fixture ./fixture
 python3 apps/vsearch/prepare_dataset.py validate ./fixture --require-index
 ```
 
-The fixture uses 256 clustered 16-dimensional base rows, four queries, squared L2, and IVF-PQ `nlist=1, M=4, nbits=8`. Use `VSEARCH_NPROBE=1`, `VSEARCH_BATCH=1` or `2`, `VSEARCH_R=60` and the 4096-byte logical range. FAISS may warn that 256 samples is below its recommended clustering sample size. The fixture deliberately uses the minimum required for the eight-bit codebook. With `--without-index`, the fixture exercises packing, queries, truth and manifest validation and needs a matching index before running scored search.
+The fixture uses 256 clustered 16-dimensional base rows, four queries, squared L2, and IVF-PQ `nlist=1, M=4, nbits=8`. Use `VSEARCH_NPROBE=1`, `VSEARCH_BATCH=1` or `2`, `VSEARCH_R=60` and the 16384-byte logical range. FAISS may warn that 256 samples is below its recommended clustering sample size. The fixture deliberately uses the minimum required for the eight-bit codebook. With `--without-index`, the fixture exercises packing, queries, truth and manifest validation and needs a matching index before running scored search.
 
 FP32 inputs must be little endian. For headerless input use `--base-format raw`. For an eight-byte count-and-dimension header use `--base-format fbin`. Both require `--base FILE`. Use the corresponding query options independently. Only selected external base rows are scanned for nonfinite values. An input file cannot supply dimension or element type metadata in headerless mode, so those are part of the caller's format declaration. `--base-format generated --rows N` supports uniform, Gaussian and clustered distributions. Generated base and queries use independent seeds, share fixed cluster centers, and produce the same bytes across chunk sizes on the same Python implementation. The manifest records Python and NumPy versions.
 
@@ -22,7 +22,7 @@ The teammate's dataset, preprocessing, query corpus, IVF-PQ settings and trainin
 python3 apps/vsearch/prepare_dataset.py prepare ./dataset-prefixes \
   --base-format fbin --base "$BASE" --query-format fbin --queries "$QUERIES" \
   --dim "$DIM" --prefix 1000000 --prefix 10000000 --prefix 40000000 \
-  --nlist "$NLIST" --m "$M" --nbits "$NBITS" --train-size "$TRAIN_SIZE" \
+  --metric l2 --nlist "$NLIST" --m "$M" --nbits "$NBITS" --train-size "$TRAIN_SIZE" \
   --train-seed "$TRAIN_SEED" --k "$K" --chunk 8192 --base-tile 8192 --query-tile 16
 python3 apps/vsearch/prepare_dataset.py validate ./dataset-prefixes --require-index
 ```

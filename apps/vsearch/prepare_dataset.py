@@ -295,7 +295,7 @@ def validate_index(faiss, index, dim, config, count):
     if (index.d, index.nlist, index.pq.M, index.pq.nbits, index.metric_type, index.ntotal) != (
             dim, config["nlist"], config["m"], config["nbits"], faiss.METRIC_L2, count):
         raise ValueError("FAISS index dimension, configuration, metric or row count disagrees")
-    if index.by_residual is False or index.quantizer.metric_type != faiss.METRIC_L2:
+    if not index.by_residual or index.quantizer.metric_type != faiss.METRIC_L2:
         raise ValueError("expected residual L2 IVF-PQ")
 
 
@@ -377,12 +377,13 @@ def prepare(args):
     controls = (args.nlist, args.m, args.nbits, args.train_size, args.train_seed)
     config = None
     if args.without_index:
-        if args.trained or args.shared_training or any(value is not None for value in controls):
+        if args.trained or args.shared_training or args.metric is not None or any(value is not None for value in controls):
             raise ValueError("index options require index construction")
     else:
-        if any(value is None for value in controls):
-            raise ValueError("supply nlist, m, nbits, train-size and train-seed explicitly")
-        config = index_config(args.dim, *controls, count=prefixes[-1] if args.shared_training else prefixes[0])
+        if args.metric != "l2" or any(value is None for value in controls):
+            raise ValueError("supply metric l2, nlist, m, nbits, train-size and train-seed explicitly")
+        training_limit = UINT32 if args.trained else prefixes[-1 if args.shared_training else 0]
+        config = index_config(args.dim, *controls, count=training_limit)
     numpy_module()
     faiss = faiss_module(True) if config else None
     trained_info = None
@@ -502,11 +503,15 @@ def validate(root, require_index=False):
     for _ in query.chunks(query.count, 4096):
         pass
     entries = metadata["experiments"]
-    if not entries:
+    if not isinstance(entries, list) or not entries:
         raise ValueError("manifest has no experiments")
     config = metadata["index_config"]
+    shared_packing = metadata["preparation"]["share_packed"]
+    shared_training = metadata["shared_training"]
+    if type(shared_packing) is not bool or type(shared_training) is not bool:
+        raise ValueError("invalid shared artifact settings")
     if config is not None:
-        training_limit = entries[-1 if metadata["shared_training"] else 0]["rows"]
+        training_limit = UINT32 if metadata["input_trained_index"] else entries[-1 if shared_training else 0]["rows"]
         if config != index_config(dim, config["nlist"], config["m"], config["nbits"],
                                   config["sample"], config["seed"], training_limit):
             raise ValueError("invalid index configuration")
@@ -514,6 +519,15 @@ def validate(root, require_index=False):
         raise ValueError("manifest has no FAISS index")
     faiss = faiss_module(require_index) if config is not None else None
     seen_packed, seen_models = {}, set()
+    single_use = {query.path}
+
+    def unique(name):
+        path = resolve(name).resolve()
+        if path in single_use:
+            raise ValueError(f"artifact must belong to one experiment and role: {name}")
+        single_use.add(path)
+        return path
+
     previous = 0
     for entry in entries:
         count = bounded(entry["rows"], source_rows, "experiment rows")
@@ -523,24 +537,33 @@ def validate(root, require_index=False):
                 or entry["length"] != packing.size(count) or (physical > count and count % packing.per_page)):
             raise ValueError("invalid experiment prefix or logical range")
         previous = count
-        packed_path = resolve(entry["packed"])
+        packed_path = resolve(entry["packed"]).resolve()
+        if physical != (entries[-1]["rows"] if shared_packing else count):
+            raise ValueError("packed row count disagrees with shared artifact configuration")
         if packed_path not in seen_packed:
+            unique(entry["packed"])
             packing.validate(packed_path, physical)
             seen_packed[packed_path] = physical
-        elif seen_packed[packed_path] != physical:
+        elif not shared_packing or seen_packed[packed_path] != physical:
             raise ValueError("shared packed file has conflicting row counts")
-        validate_truth(resolve(entry["truth"]), query.count, k, count)
+        validate_truth(unique(entry["truth"]), query.count, k, count)
         if config is not None:
-            index_path, model_path = resolve(entry["index"]), resolve(entry["trained"])
+            index_path, model_path = unique(entry["index"]), resolve(entry["trained"]).resolve()
             if faiss is not None:
                 validate_index(faiss, faiss.read_index(str(index_path)), dim, config, count)
-                if model_path not in seen_models:
+            if model_path not in seen_models:
+                unique(entry["trained"])
+                if faiss is not None:
                     validate_index(faiss, faiss.read_index(str(model_path)), dim, config, 0)
-                    seen_models.add(model_path)
+                seen_models.add(model_path)
+            elif not shared_training:
+                raise ValueError("trained index unexpectedly shared across experiments")
         elif "index" in entry or "trained" in entry:
             raise ValueError("unexpected FAISS artifact")
     if referenced != artifacts.keys():
         raise ValueError("manifest contains unreferenced artifacts")
+    if (shared_packing and len(seen_packed) != 1) or (shared_training and len(seen_models) != 1):
+        raise ValueError("manifest declares a shared artifact but references different files")
     return "checked" if faiss else "unavailable" if config is not None else "absent"
 
 
@@ -566,6 +589,7 @@ def parser():
     prep.add_argument("--query-tile", type=int, default=16)
     for flag in ("nlist", "m", "nbits", "train-size", "train-seed"):
         prep.add_argument("--" + flag, type=int)
+    prep.add_argument("--metric", choices=("l2",))
     prep.add_argument("--trained", type=Path, help="compatible trained empty IVF-PQ")
     prep.add_argument("--shared-training", action="store_true", help="train once on largest prefix")
     prep.add_argument("--share-packed", action="store_true", help="share packed bytes across page-aligned prefixes")
@@ -576,7 +600,7 @@ def parser():
     fixture.set_defaults(dim=16, base_format="generated", base=None, rows=256, prefix=None,
                          query_format="generated", queries=None, query_rows=4, distribution="clustered",
                          base_seed=1, query_seed=2, k=10, chunk=13, base_tile=19, query_tile=3,
-                         nlist=1, m=4, nbits=8, train_size=256, train_seed=3, trained=None,
+                         nlist=1, m=4, nbits=8, train_size=256, train_seed=3, metric="l2", trained=None,
                          shared_training=False, share_packed=False)
     check = actions.add_parser("validate", help="validate artifacts and, when installed, CPU FAISS metadata")
     check.add_argument("output", type=Path)
@@ -592,6 +616,7 @@ def main(argv=None):
         else:
             if args.command == "fixture" and args.without_index:
                 args.nlist = args.m = args.nbits = args.train_size = args.train_seed = None
+                args.metric = None
             prepare(args)
             print(args.output / "manifest.json")
     except (OSError, TypeError, ValueError, KeyError, RuntimeError) as error:

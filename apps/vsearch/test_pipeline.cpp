@@ -368,6 +368,7 @@ static void worker_tests()
         std::this_thread::yield();
     }
     require(output == 22, "worker returned the wrong result");
+    expect_error([&] { worker.collect(first, output); }, "wrong slot generation");
     worker.start(second, 22);
     expect_error([&] { worker.collect(first, output); }, "wrong slot generation");
     worker.join();

@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -154,12 +155,25 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     throw std::runtime_error("unknown ARM " + s.arm);
 }
 
+static uint64_t used_vector_bytes(place where, const layout& l, uint64_t ntotal, const plan& p)
+{
+    if (where == place::packed) return l.pages(ntotal) * PAGE;
+    if (where == place::pages) return p.page.size() * PAGE;
+    return p.id.size() * uint64_t(l.record);
+}
+
+static bool verification_address_valid(uint64_t id, uint64_t offset, uint64_t ntotal, uint64_t used, size_t record)
+{
+    return id < ntotal && used >= record && offset <= used - record && offset % sizeof(float) == 0;
+}
+
 // Up to 8 candidates spread over the batch: their vectors where the re-rank read them, against the drive; -1 when this
 // process may not read the partition (an unprivileged arb tenant).
 static int check(const int64_t* cand, const uint64_t* off, const char* base, place where,
-                 const setup& s, const layout& l)
+                 const setup& s, const layout& l, uint64_t ntotal, const plan& p)
 {
     std::vector<xmem::arbiter::FdGuard> fd;
+    fd.reserve(s.dev.size());
     for (const std::string& d : s.dev) {
         const int f = open(d.c_str(), O_RDONLY | O_DIRECT), e = errno;
         if (f < 0 && (e == EACCES || e == EPERM)) return -1;
@@ -170,11 +184,16 @@ static int check(const int64_t* cand, const uint64_t* off, const char* base, pla
     std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
     if (!page) throw std::runtime_error("check: host memory");
     std::vector<char> got(l.record);
+    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
     int bad = 0;
     unsigned seen = 0;
     for (size_t c = 0; c < s.cap && seen < 8; c += std::max<uint64_t>(1, s.cap / 8)) {
         if (cand[c] < 0) continue;
         seen++;
+        if (!verification_address_valid(uint64_t(cand[c]), off[c], ntotal, used, l.record)) {
+            ++bad;
+            continue;
+        }
         check_rt(cudaMemcpy(got.data(), base + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
         const uint64_t pg = l.page_of(uint64_t(cand[c]));
         bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
@@ -211,6 +230,7 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
     const bool packed = where == place::packed;
     const size_t drives = packed ? 1 : s.dev.size();
     std::vector<xmem::arbiter::FdGuard> fd;
+    fd.reserve(drives);
     for (size_t d = 0; d < drives; ++d) {
         const int f = open(s.dev[d].c_str(), O_RDONLY);
         if (f < 0) {
@@ -224,15 +244,14 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
     // Derive the reference address from the packed file format and the original ID.
     // Use the actual rerank offset for the VRAM side, including each duplicate occurrence.
     const size_t record = size_t(l.dim) * sizeof(float), per_page = PAGE / record;
-    const uint64_t used = packed ? l.pages(ntotal) * PAGE :
-                          where == place::pages ? p.page.size() * PAGE : p.id.size() * record;
+    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
     std::vector<char> expected(record), actual(record);
     const size_t stride = exhaustive ? 1 : std::max<uint64_t>(1, s.cap / 8);
     for (size_t c = 0, checks = 0; c < s.cap && (exhaustive || checks < 8); c += stride, ++checks) {
         ++v.attempted;
         if (cand[c] < 0) continue;
         ++v.valid;
-        if (uint64_t(cand[c]) >= ntotal || used < record || off[c] > used - record || off[c] % sizeof(float)) {
+        if (!verification_address_valid(uint64_t(cand[c]), off[c], ntotal, used, record)) {
             ++v.invalid_offsets;
             continue;
         }
@@ -322,7 +341,10 @@ struct run_measurements {
         printf("\t%.1f\t%.0f\t%.0f\t%.4f\t%.4f\t%d\n", double(pages) / completed, drive / nq, host / nq,
                scored ? recall_id / nq : NAN, scored ? recall_tie / nq : NAN, bad);
         const bool failed = bad > 0 || (!verify_mode.empty() && !verified.passed());
-        if (dump && !failed) dump.finish();
+        if (dump && !failed) {
+            if (fflush(stdout) || ferror(stdout)) throw std::runtime_error("benchmark output write failed");
+            dump.finish();
+        }
         return failed ? 1 : 0;
     }
 };
@@ -356,7 +378,7 @@ static int run(int argc, char** argv)
 {
     if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|arbz|skip FIRST LEN");
     setup s{argv[1], xmem::drive_options::from_env(), {}, {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
-    const std::string depth = xmem::env_str("VSEARCH_PIPELINE", "1");
+    const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
     if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
     const bool pipelined = depth == "2";
     if (pipelined && s.arm != "uring") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring arm");
@@ -419,6 +441,7 @@ static int run(int argc, char** argv)
     if (pipelined) {
         const double interval = qps > 0 ? double(b) * 1e3 / qps : 0;
         if (!std::isfinite(interval * batches)) throw std::runtime_error("pipeline arrival interval is too large");
+        check_rt(cudaDeviceSynchronize(), "pipeline FAISS and query initialization");
         const pipeline_parameters cfg{b, r, warm, batches, nprobe, interval, tol, verify_mode, dump_path};
         const auto reader = make_reader(s, l, ntotal);
         cuda_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, ctx.context,
@@ -489,7 +512,7 @@ static int run(int argc, char** argv)
     const double secs = (now_ms() - metrics.start_ms) / 1e3;
     int bad = -1;
     if (verify_mode.empty() && s.arm != "skip")
-        bad = check(cand.data(), off.data(), rd->base(), rd->where(), s, l);
+        bad = check(cand.data(), off.data(), rd->base(), rd->where(), s, l, ntotal, p);
     if (verify_mode == "sampled")
         verify_batch(verified, false, cand.data(), off.data(), rd->base(), rd->where(), s, l, ntotal, p);
     return metrics.finish(secs, s, rd->where(), b, r, synth ? 0 : nprobe, scored, verify_mode, verified, bad, dump);

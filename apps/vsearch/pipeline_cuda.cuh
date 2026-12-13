@@ -58,7 +58,7 @@ struct pipeline_batch {
     xmem::arbiter::StreamGuard stream;
     xmem::arbiter::EventGuard completion;
     plan pages;
-    uring_coordinator::result read;
+    uring_coordinator::result read{};
     double start = 0, searched = 0, planned = 0, rerank_start = 0, finished = 0;
 };
 
@@ -97,7 +97,7 @@ public:
             verify_batch(verified_, false, last.cand.ptr, last.off.ptr, last.destination,
                          where_, s_, l_, ntotal_, last.pages);
         if (cfg_.verify_mode.empty())
-            bad = check(last.cand.ptr, last.off.ptr, last.destination, where_, s_, l_);
+            bad = check(last.cand.ptr, last.off.ptr, last.destination, where_, s_, l_, ntotal_, last.pages);
         return metrics_.finish(seconds, s_, where_, cfg_.batch, cfg_.candidates, cfg_.nprobe, true,
                                cfg_.verify_mode, verified_, bad, dump_);
     }

@@ -1,5 +1,7 @@
 import contextlib
+import importlib.util
 import io
+import json
 from pathlib import Path
 import struct
 import tempfile
@@ -7,6 +9,9 @@ import unittest
 from unittest.mock import patch
 
 import prepare_dataset as ds
+
+requires_numpy = unittest.skipUnless(importlib.util.find_spec("numpy"), "NumPy unavailable")
+requires_faiss = unittest.skipUnless(importlib.util.find_spec("faiss"), "FAISS unavailable")
 
 
 class DatasetTest(unittest.TestCase):
@@ -90,6 +95,7 @@ class DatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagree with source"):
             layout.validate(packed, count, source)
 
+    @requires_numpy
     def test_exact_tiles_against_scalar_reference(self):
         base = [(0, 0), (1, 0), (-1, 0), (1, 0), (1, 2**-20), (1, 2**-21), (1e9, 2)]
         queries = [(0, 0), (1, 0), (1e9, 1), (0, 2**-21)]
@@ -103,6 +109,7 @@ class DatasetTest(unittest.TestCase):
                               for tile in ds.exact_tiles(a, b, len(base), k, bt, qt) for d, i in tile]
                     self.assertEqual(actual, expected)
 
+    @requires_numpy
     def test_exact_rejects_invalid_data_or_configuration(self):
         a = ds.Source("raw", 1, self.rows("base", [(0,), (float("inf"),)]))
         b = ds.Source("fbin", 1, self.rows("query", [(0,)], True))
@@ -111,6 +118,7 @@ class DatasetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(ds.exact_tiles(a, b, count, k, bt, qt))
 
+    @requires_numpy
     def test_query_and_truth_binary_format(self):
         a = ds.Source("raw", 1, self.rows("base", [(1,), (-1,), (0,)]))
         b = ds.Source("raw", 1, self.rows("query", [(0,), (1,)]))
@@ -128,6 +136,7 @@ class DatasetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ds.validate_truth(truth, 2, 2, 3)
 
+    @requires_numpy
     def test_fixture_manifest_overwrite_and_corruption(self):
         out = self.root / "fixture"
         args = ["fixture", str(out), "--without-index"]
@@ -141,6 +150,7 @@ class DatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             ds.validate(out)
 
+    @requires_numpy
     def test_shared_packed_prefix_and_failure_cleanup(self):
         out = self.root / "shared"
         config = ["prepare", str(out), "--dim", "96", "--base-format", "generated",
@@ -155,6 +165,12 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual(ds.main(config + ["--prefix", "10"]), 0)
         self.assertEqual(ds.validate(out), "absent")
         self.assertEqual((out / "packed.bin").stat().st_size, 3 * 4096)
+        manifest = out / "manifest.json"
+        contents = json.loads(manifest.read_text(encoding="utf-8"))
+        contents["experiments"][1]["truth"] = contents["experiments"][0]["truth"]
+        manifest.write_text(json.dumps(contents), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "one experiment"):
+            ds.validate(out)
 
     def test_index_configuration_and_mock_incremental_add(self):
         for values in ((96, 3, 5, 8, 256, 1, 300), (96, 3, 4, 8, 255, 1, 300),
@@ -162,6 +178,9 @@ class DatasetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ds.index_config(*values)
         self.assertEqual(ds.index_config(96, 3, 4, 8, 256, 1, 300)["metric"], "l2")
+
+    @requires_numpy
+    def test_mock_incremental_add(self):
         base = ds.Source("raw", 1, self.rows("base", [(i,) for i in range(17)]))
 
         class Index:
@@ -186,6 +205,23 @@ class DatasetTest(unittest.TestCase):
         index.add = lambda data: None
         with self.assertRaisesRegex(ValueError, "sequential"):
             ds.add_prefixes(backend, index, base, {17: Path("bad")}, 7)
+
+    @requires_numpy
+    @requires_faiss
+    def test_real_faiss_fixture_and_loaded_trained_index(self):
+        faiss = ds.faiss_module(True)
+        self.addCleanup(faiss.omp_set_num_threads, faiss.omp_get_max_threads())
+        faiss.omp_set_num_threads(1)
+        out = self.root / "faiss-fixture"
+        self.assertEqual(ds.main(["fixture", str(out)]), 0)
+        self.assertEqual(ds.validate(out, require_index=True), "checked")
+        smaller = self.root / "faiss-smaller"
+        self.assertEqual(ds.main(["prepare", str(smaller), "--dim", "16", "--base-format", "generated",
+                                  "--rows", "128", "--query-format", "generated", "--query-rows", "4",
+                                  "--distribution", "clustered", "--metric", "l2", "--nlist", "1", "--m", "4",
+                                  "--nbits", "8", "--train-size", "256", "--train-seed", "3",
+                                  "--trained", str(out / "trained-256.faiss")]), 0)
+        self.assertEqual(ds.validate(smaller, require_index=True), "checked")
 
 
 if __name__ == "__main__":
