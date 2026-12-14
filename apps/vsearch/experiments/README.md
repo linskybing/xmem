@@ -67,6 +67,8 @@ E07 quick has roughly 16 minutes of scheduled arrivals at the default rates. Ful
 
 ## Dataset configuration and scalability
 
+The [DEEP scalability preparation guide](../DEEP_SCALABILITY.md) produces a validated `scalability.json` with six nested prefixes. Its [example configuration](deep_scalability.example.json) gives the schema, logical ranges and initial VRAM predictions.
+
 The single-dataset groups default to the supplied DEEP10M files under `$HOME/deps/data`. Override with `--dataset path.json`. To test capacity, pass one or more `--scale-datasets path.json` options. Each scalability file can contain one object or an array of objects. Example fitting input:
 
 ```json

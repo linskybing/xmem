@@ -1,5 +1,7 @@
 # Dataset preparation
 
+For the public DEEP1B prefixes used by E11–E13 and E16, follow the staged [DEEP scalability preparation guide](DEEP_SCALABILITY.md). The fixture and generic input workflow below remain available.
+
 Run the tool with Python 3.11 or newer. Input, packing, artifact hashing and validation use the standard library. Preparing exact truth requires installed NumPy. CPU IVF-PQ training, serialization and optional manifest index validation use the installed FAISS Python bindings. FAISS Python CPU serialization must be compatible with the GPU FAISS used by the application.
 
 ## Tiny fixture

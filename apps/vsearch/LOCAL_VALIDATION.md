@@ -37,3 +37,19 @@ CUDA and Scatter Test compilation, GPU FAISS search, real reader and ring worker
 | `git diff --check bb1880141775e4cce390abf9bc87fed4471a0cde` | Aggregate check passed |
 
 The C++ publication regression used NTFS hard links. GPU FAISS, CUDA and io_uring remain uncompiled and untested in this Windows environment.
+
+## DEEP scalability preparation
+
+Windows validation on 2026-12-14 used Python 3.13.2, NumPy 2.1.3 and CPU FAISS 1.16.1 installed in a temporary workspace directory. The HTTP tests served deterministic tiny fbin fixtures over loopback. The user-deployed Linux machine and the large production data were outside this validation.
+
+| Command or check | Result |
+| --- | --- |
+| `python -B -m unittest discover -s apps/vsearch -p 'test_*.py' -v` | 38 passed, including 15 DEEP tests and both real CPU FAISS fixtures |
+| `python -B -m unittest discover -s apps/vsearch/experiments -p 'test_*.py' -v` | 9 passed. The Linux process-group timeout and cleanup test was skipped on Windows |
+| `python -B apps/vsearch/prepare_deep.py exact --dry-run` | Reported the 89,796,955,216-byte default peak disk estimate and 63,488,004-byte CUDA allocation estimate without acquiring the lock or starting a worker. The sandbox withheld filesystem capacity for the production path |
+| MSVC 18 Community developer environment, `cl /std:c++17 /EHsc /W4 /utf-8` for `test_formats.cpp` | Binary reader bounds, dump encoding and atomic publication passed. Existing C library and conversion warnings appeared |
+| MSVC `cl /std:c++17 /EHsc /W4` for `test_pipeline.cpp` | 108 scheduling cases, overlap and backpressure, ownership, 42 injected failures and worker lifecycle checks passed |
+
+The DEEP tests exercised exact HTTP ranges, rejection of HTTP 200 and inconsistent range or length headers, invalid fbin headers, interrupted-range resume, Last-Modified, validator changes, partial corruption, existing destinations, symlinks, atomic publication and disk refusal. They also checked shared packed pages, official-format truth distance conversion and identity checks, saved exact-prefix state and top-k ties against the scalar FP64 oracle, CPU IVF-PQ resume with exact codebook and ID checks, the real experiment entry point in dry-run mode, and lock exclusion and staging cleanup with local fixtures.
+
+Linux remains responsible for the process-group supervisor, directory publication and Linux FAISS mmap path at production scale. The CUDA worker has source and a target-side oracle check. Its compilation, GPU correctness, resource use and production runtime remain unverified here. The published dataset and ground-truth formats were checked against provider documentation and benchmark source. The live server responses and retrieved truth distances will be checked on the Linux host. Available storage and RAM, CPU FAISS throughput, GPU FAISS cloning, direct I/O and actual VRAM fit or OOM also require the target run. Follow the [manual deployment and execution guide](DEEP_SCALABILITY.md).
