@@ -3,11 +3,14 @@
 #include <cub/block/block_radix_sort.cuh>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 using Key = unsigned long long;
@@ -124,6 +127,47 @@ void send(const void* data, size_t bytes) {
     }
 }
 
+// Enable CUDA event collection only when requested by the fixture benchmark.
+class Timings {
+public:
+    explicit Timings(bool active) : active_(active) {
+        if (active_) {
+            for (auto& event : events_) {
+                cuda_check(cudaEventCreate(&event));
+            }
+        }
+    }
+    ~Timings() {
+        for (auto event : events_) {
+            if (event) {
+                cudaEventDestroy(event);
+            }
+        }
+    }
+    void record(size_t slot) {
+        if (active_) {
+            cuda_check(cudaEventRecord(events_[slot]));
+        }
+    }
+    void collect(std::initializer_list<size_t> phases) {
+        if (active_) {
+            cuda_check(cudaEventSynchronize(events_[phases.size()]));
+            size_t slot = 0;
+            for (size_t phase : phases) {
+                float ms = 0;
+                cuda_check(cudaEventElapsedTime(&ms, events_[slot], events_[slot + 1]));
+                elapsed_[phase] += ms;
+                ++slot;
+            }
+        }
+    }
+    void report() const { send(elapsed_.data(), elapsed_.size() * sizeof(double)); }
+private:
+    bool active_;
+    std::array<cudaEvent_t, 5> events_{};
+    std::array<double, 6> elapsed_{};
+};
+
 int positive(const char* word, int maximum) {
     char* end = nullptr;
     const long value = std::strtol(word, &end, 10);
@@ -135,8 +179,13 @@ int positive(const char* word, int maximum) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 6) {
-            throw std::runtime_error("expected DIM BASE_TILE QUERY_TILE K GPU_BYTES");
+        if (argc < 6 || argc > 7) {
+            throw std::runtime_error("expected DIM BASE_TILE QUERY_TILE K GPU_BYTES [report|profile]");
+        }
+        const std::string_view mode = argc == 7 ? argv[6] : "";
+        const bool profile = mode == "profile";
+        if (argc == 7 && !profile && mode != "report") {
+            throw std::runtime_error("unknown CUDA reporting mode");
         }
         const int dim = positive(argv[1], 1024), base_tile = positive(argv[2], 262144);
         const int query_tile = positive(argv[3], 1024), k = positive(argv[4], block_rows);
@@ -160,10 +209,17 @@ int main(int argc, char** argv) {
         DeviceBuffer<float> original(base_values), base(base_values), queries(query_values);
         DeviceBuffer<Key> ranks(keys), merge(keys);
         DeviceBuffer<unsigned> invalid(1);
+        Timings timings(profile);
         std::vector<float> host(std::max(base_values, query_values));
         std::vector<Key> result(size_t(query_tile) * k);
         uint32_t n = 0, first = 0;
         send("R", 1);
+        if (argc == 7) {
+            size_t after = 0;
+            cuda_check(cudaMemGetInfo(&after, &total));
+            const uint64_t memory[] = {needed, free, after};
+            send(memory, sizeof(memory));
+        }
         for (int op = std::fgetc(stdin); op != EOF; op = std::fgetc(stdin)) {
             uint32_t msg[2];
             receive(msg, sizeof(msg));
@@ -173,21 +229,28 @@ int main(int argc, char** argv) {
                 first = msg[1];
                 const size_t bytes = size_t(n) * dim * sizeof(float);
                 receive(host.data(), bytes);
+                timings.record(0);
                 cuda_check(cudaMemcpy(original.data, host.data(), bytes, cudaMemcpyHostToDevice));
+                timings.record(1);
                 transpose<<<dim3((n + 255) / 256, dim), 256>>>(original.data, base.data, n, dim);
                 cuda_check(cudaGetLastError());
+                timings.record(2);
+                timings.collect({0, 1});
             } else if (op == 'Q' && n && msg[0] && msg[0] <= query_tile) {
                 const int nq = msg[0];
                 const size_t bytes = size_t(nq) * dim * sizeof(float);
                 receive(host.data(), bytes);
+                timings.record(0);
                 cuda_check(cudaMemcpy(queries.data, host.data(), bytes, cudaMemcpyHostToDevice));
                 cuda_check(cudaMemset(invalid.data, 0, sizeof(unsigned)));
                 int groups = (n + block_rows - 1) / block_rows;
                 Key* current = ranks.data;
                 Key* next = merge.data;
+                timings.record(1);
                 rank_blocks<<<dim3(groups, nq), threads>>>(base.data, queries.data, n, dim,
                                                          first, k, current, invalid.data);
                 cuda_check(cudaGetLastError());
+                timings.record(2);
                 while (groups > 1) {
                     const int reduced = (groups + 1) / 2;
                     reduce_blocks<<<dim3(reduced, nq), threads>>>(current, groups, k, next);
@@ -195,6 +258,7 @@ int main(int argc, char** argv) {
                     groups = reduced;
                     std::swap(current, next);
                 }
+                timings.record(3);
                 unsigned bad = 0;
                 cuda_check(cudaMemcpy(&bad, invalid.data, sizeof(bad), cudaMemcpyDeviceToHost));
                 if (bad) {
@@ -202,7 +266,11 @@ int main(int argc, char** argv) {
                 }
                 const size_t output_bytes = size_t(nq) * k * sizeof(Key);
                 cuda_check(cudaMemcpy(result.data(), current, output_bytes, cudaMemcpyDeviceToHost));
+                timings.record(4);
+                timings.collect({2, 3, 4, 5});
                 send(result.data(), output_bytes);
+            } else if (op == 'P' && profile && msg[0] == 0 && msg[1] == 0) {
+                timings.report();
             } else {
                 throw std::runtime_error("invalid CUDA worker request");
             }
