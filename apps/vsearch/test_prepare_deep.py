@@ -11,7 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -151,6 +151,35 @@ class DeepTest(unittest.TestCase):
                 io.download_prefix(self.destination, url, 12, 6, 4)
         self.assertEqual(part.read_bytes(), b"unrelated partial")
 
+    def test_download_interruptions_around_initial_partial_publication(self):
+        target = self.root / "base-before-journal.fbin"
+        with http_fixture(self.payload) as (url, _, _):
+            with patch.object(io, "json_write", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    io.download_prefix(target, url, 12, 6, 4)
+            self.assertTrue(all(not path.exists() for path in io.download_paths(target)))
+            io.download_prefix(target, url, 12, 6, 4)
+        for crash_after_publish in (False, True):
+            with self.subTest(crash_after_publish=crash_after_publish), http_fixture(self.payload) as (url, _, _):
+                target = self.root / f"base-{crash_after_publish}.fbin"
+                part, journal = io.download_paths(target)
+                original = io.rename_noreplace
+
+                def interrupted(candidate, path):
+                    if crash_after_publish:
+                        original(candidate, path)
+                    raise KeyboardInterrupt
+
+                with patch.object(io, "rename_noreplace", side_effect=interrupted):
+                    with self.assertRaises(KeyboardInterrupt):
+                        io.download_prefix(target, url, 12, 6, 4)
+                state = io.json_read(journal)
+                self.assertEqual(state["completed"], 0)
+                self.assertIn("partial_file", state)
+                self.assertEqual(part.exists(), crash_after_publish)
+                io.download_prefix(target, url, 12, 6, 4)
+                self.assertEqual(target.read_bytes(), HEADER.pack(6, 4) + self.base[:6].tobytes())
+
     def test_publication_preserves_existing_and_cleans_failure(self):
         bundle = self.root / "bundle"
         with self.assertRaises(RuntimeError):
@@ -180,6 +209,12 @@ class DeepTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             io.json_write(link / "target", {"bad": True})
         self.assertEqual(list(actual.iterdir()), [])
+        query = actual / "query.fbin"
+        query.write_bytes(self.payload)
+        meta = {"bytes": len(self.payload), "sha256": hashlib.sha256(self.payload).hexdigest()}
+        deep.compare_queries((link / query.name).resolve(strict=True), meta)
+        self.assertEqual(query.read_bytes(), self.payload)
+        self.assertTrue(link.is_symlink())
 
     def test_preflight_and_dry_run(self):
         cli = deep.parser()
@@ -199,6 +234,57 @@ class DeepTest(unittest.TestCase):
             self.assertIn("peak_additional_disk_bytes", json.loads(output.call_args.args[0]))
             self.assertEqual(deep.main(["plan", "--name", "../sky"]), 1)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_rolling_budget_and_benchmark_dry_run(self):
+        args = deep.parser().parse_args(["preflight", "--index-checkpoint-millions", "10"])
+        with patch.object(deep, "available_disk", return_value=127*deep.GIB), patch.object(
+                deep, "host_available", return_value=30*deep.GIB):
+            report = deep.plan(self.root, args)
+        self.assertEqual(report["rolling_index_extra_disk_bytes"], deep.index_bytes(90_000_000))
+        self.assertEqual(report["peak_additional_disk_bytes"], 89_796_955_216 + deep.index_bytes(90_000_000))
+        self.assertTrue(report["disk_safe"])
+        with patch.object(deep, "supervise", side_effect=AssertionError("lock attempted")), patch.object(
+                deep, "plan", side_effect=AssertionError("production disk probed")), patch("builtins.print") as output:
+            self.assertEqual(deep.main(["cuda-benchmark", "--dry-run"]), 0)
+            self.assertEqual(json.loads(output.call_args.args[0])["gpu_worker_allocation_bytes"], 63_488_004)
+            self.assertEqual(deep.main(["cuda-benchmark", "--bench-rows", "1000000",
+                                        "--bench-queries", "8192"]), 1)
+
+    def test_cuda_production_fixture_and_tie_aware_validation(self):
+        base, queries = truth.production_fixture()
+        self.assertEqual((base.shape, queries.shape), ((3572, 96), (13, 96)))
+        oracle = reference(base.tolist(), queries.tolist(), 100)
+        ids = np.array([[i for _, i in row] for row in oracle], dtype="<u8")
+        distances = np.array([[d for d, _ in row] for row in oracle], dtype="<f4")
+        keys = (distances.view("<u4").astype("<u8") << 32) | ids
+        keys.sort(axis=1)
+        self.assertEqual(truth.compare_fixture(base, queries, keys)["cutoff_membership_substitutions"], 0)
+        # Substitute a later duplicate exactly at the cutoff. The strict order
+        # check on the device fixture separately enforces the smallest tied IDs.
+        alternative = next(i for i in range(int(ids[0, -1]) + 1, len(base))
+                           if np.dot(base[i], base[i]) == distances[0, -1])
+        keys[0, -1] = (keys[0, -1] >> np.uint64(32) << np.uint64(32)) | np.uint64(alternative)
+        self.assertEqual(truth.compare_fixture(base, queries, keys)["cutoff_membership_substitutions"], 1)
+        keys[0, -1] = (np.array(123, dtype="<f4").view("<u4").astype("<u8") << np.uint64(32)) | np.uint64(alternative)
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            truth.compare_fixture(base, queries, keys)
+
+    def test_cuda_benchmark_accounting_with_mock_worker(self):
+        args = deep.parser().parse_args(["cuda-benchmark", "--bench-rows", "146", "--bench-queries",
+                                       "7", "--base-tile", "64", "--query-tile", "3",
+                                       "--k", "10", "--cuda-profile"])
+        worker = Mock(memory={"explicit_bytes": truth.cuda_bytes(96, 64, 3, 10)})
+        worker.search.side_effect = lambda q: np.full((len(q), 10), truth.MISSING, dtype="<u8")
+        worker.timings.return_value = {"rank": 1.5}
+        with patch.object(truth, "cuda_worker") as context:
+            context.return_value.__enter__.return_value = worker
+            report = truth.cuda_benchmark("test-worker", args)
+        self.assertEqual(report["distance_evaluations"], 146*7*2)
+        self.assertEqual([len(call.args[0]) for call in worker.load.call_args_list], [64, 64, 18]*2)
+        self.assertEqual(worker.search.call_count, 18)
+        self.assertEqual(report["cuda_phase_ms"], {"rank": 1.5})
+        self.assertAlmostEqual(report["estimated_production_seconds_at_fixture_rate"],
+                               500_000_000_000/report["distance_evaluations_per_second"])
 
     def fbin(self, name, vectors):
         path = self.root / name
@@ -284,7 +370,11 @@ class DeepTest(unittest.TestCase):
         base = self.fbin("input", np.random.default_rng(1).random((256, 8), dtype=np.float32))
         cfg = index_config(8, 2, 2, 2, 128, 7, 256)
         trained = self.root / "trained"
-        faiss.write_index(start_index(faiss, base, 256, cfg, 19, precompute=False), str(trained))
+        progress = Mock()
+        faiss.write_index(start_index(faiss, base, 256, cfg, 19, precompute=False, verbose=True,
+                                      progress=progress), str(trained))
+        self.assertEqual([call.args[0] for call in progress.call_args_list],
+                         ["Training sample preparation", "FAISS training"])
         deep.add_indexes(faiss, base, trained, self.root, (100,), 13, cfg, {"fixture": True})
         with patch.object(base, "tiles", wraps=base.tiles) as tiles:
             deep.add_indexes(faiss, base, trained, self.root, (100, 256), 17, cfg, {"fixture": True})
@@ -297,6 +387,30 @@ class DeepTest(unittest.TestCase):
             deep.validate_index(faiss, index, 8, cfg, 257)
         with self.assertRaisesRegex(ValueError, "provenance"):
             deep.add_indexes(faiss, base, trained, self.root, (100, 256), 17, cfg, {"fixture": False})
+
+    def test_real_faiss_rolling_checkpoint_survives_interruption(self):
+        faiss = faiss_module(False)
+        if faiss is None:
+            self.skipTest("FAISS unavailable")
+        faiss.omp_set_num_threads(1)
+        base = self.fbin("rolling-input", np.random.default_rng(9).random((104, 8), dtype=np.float32))
+        cfg = index_config(8, 2, 2, 2, 104, 7, 104)
+        trained = self.root / "trained"
+        faiss.write_index(start_index(faiss, base, 104, cfg, 19, precompute=False), str(trained))
+        provenance = {"fixture": True}
+        prefixes = (50, 100)
+        with patch.object(deep, "ROWS", prefixes):
+            with patch.object(deep, "discard_rolling", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    deep.add_indexes(faiss, base, trained, self.root, prefixes, 7, cfg, provenance, interval=10)
+            self.assertTrue((self.root / "index-resume-60/data").is_file())
+            self.assertTrue((self.root / "index-resume-70/data").is_file())
+            self.assertFalse((self.root / "index-100").exists())
+            with patch.object(base, "tiles", wraps=base.tiles) as tiles:
+                deep.add_indexes(faiss, base, trained, self.root, prefixes, 7, cfg, provenance, interval=10)
+                self.assertEqual(tiles.call_args_list[0].args, (80, 7, 70))
+        self.assertEqual(list(self.root.glob("index-resume-*")), [])
+        deep.index_ids(faiss, deep.read_index(faiss, self.root / "index-100/data", mapped=True), 100)
 
     def test_config_schema_and_suite_dry_run(self):
         path = self.root / "scalability.json"

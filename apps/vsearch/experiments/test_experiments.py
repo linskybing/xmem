@@ -5,15 +5,17 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
 import collect_results as results
-from common import (Deadline, HERE, box_lock, clean_environment, output_root, run_command,
+from common import (Deadline, HERE, box_lock, clean_environment, live_group_members, output_root, run_command,
                     session_path, write_json)
 from prepare_queries import make_prefix
 from suite import Suite, SuiteFailure, parser
@@ -209,7 +211,7 @@ class ExperimentsTest(unittest.TestCase):
                 self.assertEqual(runner.call_count, 3)
                 self.assertEqual(len(list((session / "runs").iterdir())), 3)
 
-    @unittest.skipUnless(os.name == "posix", "process-group stop is Linux runtime behavior")
+    @unittest.skipUnless(sys.platform == "linux", "process-group stop is Linux runtime behavior")
     def test_timeout_and_logged_exit(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -218,6 +220,88 @@ class ExperimentsTest(unittest.TestCase):
             self.assertEqual(data["reason"], "command timeout")
             self.assertLess(data["exit_code"], 0)
             self.assertTrue((root / "command.sh").is_file())
+
+    @unittest.skipUnless(sys.platform == "linux", "orphaned process-group cleanup requires Linux")
+    def test_normal_exit_drains_owned_descendants(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ready = root / "group"
+            grandchild = (
+                "import os, pathlib, signal, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "ready = pathlib.Path(sys.argv[1]); pending = ready.with_suffix('.tmp'); "
+                "pending.write_text(str(os.getpgrp())); pending.replace(ready); time.sleep(30)"
+            )
+            leader = (
+                "import pathlib, subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+                "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(.01)\n"
+            )
+            result = run_command(root, [sys.executable, "-c", leader, grandchild, str(ready)],
+                                 clean_environment(), Deadline(10), 5, root)
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(list(live_group_members(int(ready.read_text()))), [])
+
+    @unittest.skipUnless(sys.platform == "linux", "real supervisor signals require Linux")
+    def test_preparation_supervisor_holds_lock_through_signal_cleanup(self):
+        descendant = """
+import os, pathlib, signal, sys, time
+lock, ready, term = map(pathlib.Path, sys.argv[1:])
+signal.signal(signal.SIGTERM, lambda *_: term.write_text(str(lock.is_dir())))
+pending = ready.with_suffix(".tmp")
+pending.write_text(str(os.getpgrp()))
+pending.replace(ready)
+time.sleep(30)
+"""
+        worker = """
+import subprocess, sys, time
+import prepare_deep
+def fixture(*_):
+    subprocess.Popen([sys.executable, "-B", "-c", *sys.argv[1:]])
+    time.sleep(30)
+prepare_deep.run_stage = fixture
+sys.exit(prepare_deep.worker_main(["cuda-benchmark"], ""))
+"""
+        supervisor = """
+from pathlib import Path
+import subprocess, sys
+from unittest.mock import patch
+from prepare_deep import Deadline, box_lock, supervise
+deadline = Deadline(30)
+deadline.install_signal_handlers()
+launch = subprocess.Popen
+def fixture(_, **kwargs):
+    return launch([sys.executable, "-B", "-c", *sys.argv[1:]], **kwargs)
+with patch("prepare_deep.guard"), patch("prepare_deep.subprocess.Popen", side_effect=fixture):
+    sys.exit(supervise(["cuda-benchmark"], deadline, lambda: box_lock(Path(sys.argv[3]))))
+"""
+        env = dict(os.environ, PYTHONPATH=str(HERE.parent))
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum), TemporaryDirectory() as case:
+                lock, ready, term = (Path(case) / name for name in ("lock", "ready", "term"))
+                unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                             start_new_session=True)
+                manager = subprocess.Popen([sys.executable, "-B", "-c", supervisor, worker,
+                                             descendant, str(lock), str(ready), str(term)], env=env)
+                try:
+                    until = time.monotonic() + 10
+                    while not ready.exists() and manager.poll() is None and time.monotonic() < until:
+                        time.sleep(.02)
+                    group = int(ready.read_text())
+                    self.assertTrue(lock.is_dir())
+                    self.assertIn(group, live_group_members(group))
+                    manager.send_signal(signum)
+                    self.assertEqual(manager.wait(timeout=10), 128 + signum)
+                    self.assertEqual(term.read_text(), "True")
+                    self.assertFalse(lock.exists())
+                    self.assertEqual(list(live_group_members(group)), [])
+                    self.assertIsNone(unrelated.poll())
+                finally:
+                    if manager.poll() is None:
+                        manager.terminate()
+                        manager.wait(timeout=10)
+                    unrelated.terminate()
+                    unrelated.wait(timeout=5)
 
     def test_dry_run_matrix_and_sanitization(self):
         args = [sys.executable, "-B", str(HERE / "suite.py"), "all", "--all", "--dry-run", "--profile", "quick"]

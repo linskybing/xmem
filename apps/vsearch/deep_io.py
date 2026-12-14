@@ -48,7 +48,7 @@ def sync_file(path):
         os.fsync(stream.fileno())
 
 
-def publish_directory(source, target):
+def rename_noreplace(source, target):
     if sys.platform == "linux":
         # Ordinary POSIX rename can replace an unrelated empty directory.
         rename = ctypes.CDLL(None, use_errno=True).renameat2
@@ -113,7 +113,7 @@ def publish(bundle, provenance, staging=None):
         json_write(temp / "receipt.json", dict(provenance=provenance, artifact=artifact(path)))
         if checked(bundle, directory=True) is not None:
             raise FileExistsError(bundle)
-        publish_directory(temp, bundle)
+        rename_noreplace(temp, bundle)
         sync_directory(bundle.parent)
     finally:
         # This directory was created here and contains only these known names.
@@ -186,7 +186,7 @@ def download_receipt(path, url, original_rows, rows, dim, verify=False):
     return meta
 
 
-def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
+def download_prefix(path, url, original_rows, rows, dim, block=64 << 20, *, staging=None):
     """One validated HTTP range per durable progress update."""
     if not (0 < rows <= original_rows and dim > 0 and 0 < block <= 64 << 20):
         raise ValueError("invalid prefix or HTTP range size")
@@ -217,7 +217,6 @@ def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
         if existing:
             raise ValueError("unrelated partial file exists")
         state = dict(**source, observed_headers=observed, completed=0, sha256=digest.hexdigest())
-        json_write(journal, state)
     completed = state["completed"]
     if type(completed) is not int or not (completed == 0 or 8 <= completed <= size):
         raise ValueError("invalid download checkpoint")
@@ -225,13 +224,24 @@ def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
         raise ValueError("partial file is shorter than its committed checkpoint")
     if existing and "partial_file" not in state:
         raise ValueError("partial file ownership was not established; retained untouched")
-    with part.open("r+b" if existing else "x+b") as stream:
+    if not existing:
+        fd, name = tempfile.mkstemp(prefix=".base-part-", dir=staging or part.parent)
+        candidate = Path(name)
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                state["partial_file"] = [info.st_dev, info.st_ino]
+            # The empty partial becomes reachable only after its ownership is durable.
+            json_write(journal, state, replace=progress is not None)
+            rename_noreplace(candidate, part)
+            sync_directory(part.parent)
+        finally:
+            candidate.unlink(missing_ok=True)
+    with part.open("r+b") as stream:
         info = os.fstat(stream.fileno())
         file_id = [info.st_dev, info.st_ino]
-        if info.st_nlink != 1 or (existing and state["partial_file"] != file_id):
+        if info.st_nlink != 1 or state["partial_file"] != file_id:
             raise ValueError("partial file identity changed; retained untouched")
-        if not existing:
-            state["partial_file"] = file_id
         remaining = completed
         while remaining:
             block_bytes = read_exact(stream, min(remaining, 1 << 20))

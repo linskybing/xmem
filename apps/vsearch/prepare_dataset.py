@@ -9,6 +9,7 @@ import random
 import shutil
 import struct
 import sys
+import time
 
 PAGE = 4096
 UINT32 = 2**32 - 1
@@ -299,7 +300,8 @@ def validate_index(faiss, index, dim, config, count):
         raise ValueError("expected residual L2 IVF-PQ")
 
 
-def start_index(faiss, base, training_count, config, chunk, trained=None, *, precompute=True):
+def start_index(faiss, base, training_count, config, chunk, trained=None, *, precompute=True,
+                verbose=False, progress=None):
     np = numpy_module()
     if trained is not None:
         index = faiss.read_index(str(trained))
@@ -309,7 +311,12 @@ def start_index(faiss, base, training_count, config, chunk, trained=None, *, pre
                                  config["nbits"], faiss.METRIC_L2)
         if not precompute:
             index.use_precomputed_table = -1
+        if verbose:
+            for component in (index, index.cp, index.pq, index.pq.cp):
+                if hasattr(component, "verbose"):
+                    component.verbose = True
         index.cp.seed = index.pq.cp.seed = config["seed"]
+        started = time.monotonic()
         n = config["sample"]
         picks = np.asarray(sorted(random.Random(config["seed"]).sample(range(training_count), n)), dtype=np.int64)
         sample = np.empty((n, base.dim), dtype=np.float32)
@@ -324,7 +331,12 @@ def start_index(faiss, base, training_count, config, chunk, trained=None, *, pre
                 break
         if filled != n:
             raise ValueError("training sample was incomplete")
+        if progress:
+            progress("Training sample preparation", time.monotonic() - started)
+        started = time.monotonic()
         index.train(sample)
+        if progress:
+            progress("FAISS training", time.monotonic() - started)
     validate_index(faiss, index, base.dim, config, 0)
     return index
 

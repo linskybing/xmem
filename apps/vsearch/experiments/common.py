@@ -12,6 +12,7 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 from datetime import datetime, timezone
 import time
 
@@ -119,15 +120,22 @@ def box_lock(path=LOCK):
     except FileExistsError as error:
         raise RuntimeError(f"box lock already exists; retained untouched: {path}") from error
     owned = path.stat(follow_symlinks=False)
+    # Keep the inode pinned so a removed and recreated lock cannot reuse it.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if sys.platform == "linux" else None
     try:
+        if fd is not None and not os.path.samestat(owned, os.fstat(fd)):
+            raise RuntimeError(f"box lock was replaced during acquisition: {path}")
         yield
     finally:
         try:
             current = path.stat(follow_symlinks=False)
-            if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+            if os.path.samestat(current, owned):
                 path.rmdir()  # Only the empty directory created here.
         except FileNotFoundError:
             pass
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 class Deadline:
@@ -141,7 +149,8 @@ class Deadline:
 
     def install_signal_handlers(self):
         def stop(number, _frame):
-            self.signal = number
+            if self.signal is None:
+                self.signal = number
         for name in ("SIGINT", "SIGTERM", "SIGHUP"):
             signal.signal(getattr(signal, name), stop)
 
@@ -153,17 +162,41 @@ class Deadline:
         return ""
 
 
-def stop_process(process):
-    # A child may have helpers in its process group. Keep the box lock until
-    # the leader has exited and any remaining group members have been stopped.
+def process_exited(process):
+    # Keep the new session leader unreaped until group cleanup. Its PID anchors
+    # the process-group ID and cannot be recycled for an unrelated session.
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def live_group_members(group):
+    for path in Path("/proc").iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            fields = (path / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        state, _, pgid, session = fields[:4]
+        if int(pgid) == group and int(session) == group and state not in (b"Z", b"X"):
+            yield int(path.name)
+
+
+def stop_process(process, grace=2):
+    """Drain a new-session Popen group before reaping its leader."""
+    group = process.pid
+    if process.returncode is not None:
+        return
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        pass
+        os.killpg(group, signal.SIGTERM)
+    until = time.monotonic() + grace
+    while time.monotonic() < until and next(live_group_members(group), None) is not None:
+        time.sleep(.05)
+    # Also signal after a scan that found no live members. A process could have
+    # forked while /proc was being enumerated. Keep the lock while SIGKILL drains.
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(group, signal.SIGKILL)
+    while next(live_group_members(group), None) is not None:
+        time.sleep(.05)
     process.wait()
 
 
@@ -199,18 +232,14 @@ def run_command(directory, args, env, deadline, timeout, cwd, sampler=None):
                         if not reason and per_command_left <= 0:
                             reason = "command timeout"
                         if reason:
-                            stop_process(process)
-                            exit_code = process.returncode
                             break
-                        try:
-                            exit_code = process.wait(timeout=min(0.2, per_command_left,
-                                                                 max(0.001, deadline.remaining)))
+                        if process_exited(process):
                             break
-                        except subprocess.TimeoutExpired:
-                            continue
+                        time.sleep(min(0.05, per_command_left, max(0.001, deadline.remaining)))
     finally:
-        if process is not None and process.poll() is None:
+        if process is not None:
             stop_process(process)
+            exit_code = process.returncode
         if sampler:
             sampler.close()
     return dict(exit_code=exit_code, reason=reason, launch_epoch=launch_epoch,
