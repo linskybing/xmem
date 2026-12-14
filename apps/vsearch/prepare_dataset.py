@@ -299,7 +299,7 @@ def validate_index(faiss, index, dim, config, count):
         raise ValueError("expected residual L2 IVF-PQ")
 
 
-def start_index(faiss, base, training_count, config, chunk, trained=None):
+def start_index(faiss, base, training_count, config, chunk, trained=None, *, precompute=True):
     np = numpy_module()
     if trained is not None:
         index = faiss.read_index(str(trained))
@@ -307,6 +307,8 @@ def start_index(faiss, base, training_count, config, chunk, trained=None):
         quantizer = faiss.IndexFlatL2(base.dim)
         index = faiss.IndexIVFPQ(quantizer, base.dim, config["nlist"], config["m"],
                                  config["nbits"], faiss.METRIC_L2)
+        if not precompute:
+            index.use_precomputed_table = -1
         index.cp.seed = index.pq.cp.seed = config["seed"]
         n = config["sample"]
         picks = np.asarray(sorted(random.Random(config["seed"]).sample(range(training_count), n)), dtype=np.int64)

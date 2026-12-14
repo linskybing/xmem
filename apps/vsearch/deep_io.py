@@ -1,6 +1,7 @@
 """Publication, provenance and transfer primitives for DEEP preparation."""
 
 from contextlib import contextmanager
+import ctypes
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
@@ -9,10 +10,14 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from urllib.request import Request, urlopen
 
 from prepare_dataset import HEADER, Source, artifact, read_exact
+
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
 
 
 def checked(path, directory=False):
@@ -41,6 +46,20 @@ def sync_directory(path):
 def sync_file(path):
     with path.open("r+b") as stream:
         os.fsync(stream.fileno())
+
+
+def publish_directory(source, target):
+    if sys.platform == "linux":
+        # Ordinary POSIX rename can replace an unrelated empty directory.
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        if rename(AT_FDCWD, os.fsencode(source), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(target))
+    else:
+        # The local Windows implementation already refuses an existing destination.
+        source.rename(target)
 
 
 def json_write(path, value, *, replace=False):
@@ -94,7 +113,7 @@ def publish(bundle, provenance, staging=None):
         json_write(temp / "receipt.json", dict(provenance=provenance, artifact=artifact(path)))
         if checked(bundle, directory=True) is not None:
             raise FileExistsError(bundle)
-        temp.rename(bundle)
+        publish_directory(temp, bundle)
         sync_directory(bundle.parent)
     finally:
         # This directory was created here and contains only these known names.
@@ -135,6 +154,8 @@ def ranged(url, first, last, total, identity=None, effective=None):
                 or response.headers.get_all("Content-Length") != [str(last - first + 1)]
                 or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
             raise ValueError("server did not return the exact requested HTTP 206 byte range")
+        if url.startswith("https:") and not response.geturl().startswith("https:"):
+            raise ValueError("dataset URL redirected away from HTTPS")
         if identity and response.headers.get(identity[0]) != identity[1]:
             raise ValueError("remote object validator changed")
         if effective is not None and response.geturl() != effective:
@@ -183,6 +204,7 @@ def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
         if HEADER.unpack(read_exact(response, 8)) != (original_rows, dim) or response.read(1):
             raise ValueError("remote fbin header disagrees with the published collection")
         identity, effective = validator(response.headers), response.geturl()
+        observed = {key: response.headers[key] for key in ("ETag", "Last-Modified") if key in response.headers}
     if not identity:
         raise ValueError("remote object lacks a strong ETag or Last-Modified")
     source = dict(url=url, effective_url=effective, validator=identity, original_rows=original_rows,
@@ -194,14 +216,22 @@ def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
     else:
         if existing:
             raise ValueError("unrelated partial file exists")
-        state = dict(**source, completed=0, sha256=digest.hexdigest())
+        state = dict(**source, observed_headers=observed, completed=0, sha256=digest.hexdigest())
         json_write(journal, state)
     completed = state["completed"]
     if type(completed) is not int or not (completed == 0 or 8 <= completed <= size):
         raise ValueError("invalid download checkpoint")
     if completed and (existing is None or existing.st_size < completed):
         raise ValueError("partial file is shorter than its committed checkpoint")
+    if existing and "partial_file" not in state:
+        raise ValueError("partial file ownership was not established; retained untouched")
     with part.open("r+b" if existing else "x+b") as stream:
+        info = os.fstat(stream.fileno())
+        file_id = [info.st_dev, info.st_ino]
+        if info.st_nlink != 1 or (existing and state["partial_file"] != file_id):
+            raise ValueError("partial file identity changed; retained untouched")
+        if not existing:
+            state["partial_file"] = file_id
         remaining = completed
         while remaining:
             block_bytes = read_exact(stream, min(remaining, 1 << 20))
@@ -249,7 +279,8 @@ def download_prefix(path, url, original_rows, rows, dim, block=64 << 20):
 def small_get(url, expected):
     with urlopen(Request(url, headers={"Accept-Encoding": "identity"}), timeout=30) as response:
         if (response.status != 200 or response.headers.get_all("Content-Length") != [str(expected)]
-                or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                or (url.startswith("https:") and not response.geturl().startswith("https:"))):
             raise ValueError(f"unexpected response or length from {url}")
         data = read_exact(response, expected)
         if response.read(1):
