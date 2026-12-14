@@ -53,3 +53,21 @@ Windows validation on 2026-12-14 used Python 3.13.2, NumPy 2.1.3 and CPU FAISS 1
 The DEEP tests exercised exact HTTP ranges, rejection of HTTP 200 and inconsistent range or length headers, invalid fbin headers, interrupted-range resume, Last-Modified, validator changes, partial corruption, existing destinations, symlinks, atomic publication and disk refusal. They also checked shared packed pages, official-format truth distance conversion and identity checks, saved exact-prefix state and top-k ties against the scalar FP64 oracle, CPU IVF-PQ resume with exact codebook and ID checks, the real experiment entry point in dry-run mode, and lock exclusion and staging cleanup with local fixtures.
 
 Linux remains responsible for the process-group supervisor, directory publication and Linux FAISS mmap path at production scale. The CUDA worker has source and a target-side oracle check. Its compilation, GPU correctness, resource use and production runtime remain unverified here. The published dataset and ground-truth formats were checked against provider documentation and benchmark source. The live server responses and retrieved truth distances will be checked on the Linux host. Available storage and RAM, CPU FAISS throughput, GPU FAISS cloning, direct I/O and actual VRAM fit or OOM also require the target run. Follow the [manual deployment and execution guide](DEEP_SCALABILITY.md).
+
+### DEEP final review follow-up
+
+The final review reused Windows Python 3.13.2, NumPy 2.1.3 and a temporary workspace installation of CPU FAISS 1.16.1.
+
+| Local check | Result |
+| --- | --- |
+| Windows `python -B -m unittest discover -s apps/vsearch -p 'test_*.py' -q` | 43 passed, including real FAISS serialization and rolling recovery |
+| Windows `python -B -m unittest discover -s apps/vsearch/experiments -p 'test_*.py' -q` | Nine passed and three Linux-only tests skipped |
+| Local Ubuntu WSL Python 3.14.4 with `python3 -B -m unittest discover -s apps/vsearch/experiments -p test_experiments.py -v` | All 12 passed, including all three tests skipped on Windows |
+| Local Ubuntu WSL no-replace publication smoke check | An existing file survived the attempted rename, and atomic bundle publication and checksum verification passed |
+| MSVC `test_formats.cpp` and `test_pipeline.cpp` | Both suites passed. The format build reported the existing portable C I/O and narrowing warnings |
+| `python -B apps/vsearch/prepare_deep.py cuda-benchmark --dry-run` | Reported 63,488,004 explicit GPU allocation bytes and 256 MiB post-context headroom. The dry-run used no CUDA worker |
+| `python -B apps/vsearch/prepare_deep.py plan --index-checkpoint-millions 10` | Reported 3,633,554,432 extra rolling-index bytes and a peak of 93,430,509,648 bytes |
+
+The tests checked canonical read-only query paths and strict writable symlink rejection, download recovery around initial journal and partial publication, and the 96-dimensional fixture's FP64 comparison using CPU-generated scores. Benchmark accounting and timing fields were exercised with a mock worker. Real FAISS printed coarse and PQ iteration progress. A real small IVF-PQ index resumed after two overlapping rolling checkpoints, validated its IDs and retired the temporary bundles. The experiment dry-run accepted the same scalability configuration and produced E11–E13 commands.
+
+The Linux-only tests covered INT, TERM and HUP through the preparation supervisor, a TERM-resistant descendant, lock retention while the group exits, an unrelated process and cleanup after a normal leader exit. The tests used private temporary locks in local WSL. The target's shared-lock integration and production runs remain unverified. No local CUDA toolkit was available, so CUDA compilation, the device-oracle check, CUDA event timings, GPU throughput and actual resource peaks still require target-side validation. The [deployment guide](DEEP_SCALABILITY.md) includes the exact fixture commands and Linux test procedure.
