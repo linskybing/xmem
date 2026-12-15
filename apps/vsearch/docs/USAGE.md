@@ -2,7 +2,7 @@
 
 **Implementation revision:** `a0a3871` (search implementation validated at `a43a14e`, experiment framework introduced at `5bf5eea`)
 
-**Tasks:** P0–P4, V01–V13, G01–G11, E01–E13; E14–E16 pending team integration.
+**Tasks:** P0–P4, V01–V13, G01–G11, E01–E13, E17; E14–E16 pending team integration.
 
 本文件提供 Conventional Baselines 的編譯、執行、驗證與實驗重現方式。架構與程式碼見 [IMPLEMENTATION.md](IMPLEMENTATION.md)，資料建置見 [DATASET.md](DATASET.md)，實驗結果見 [EXPERIMENTS.md](EXPERIMENTS.md)。所有命令均由操作者在已獲授權的 Linux 環境手動執行。
 
@@ -242,7 +242,7 @@ grep -E 'verify mode=sampled status=pass ' "$out/v0.stderr" "$out/v1.stderr"
 
 ## 6. Automated Experiment Reproduction
 
-**Tasks:** V12–V13, E01–E13
+**Tasks:** V12–V13, E01–E13, E17
 
 所有 suite 命令自行取得 lock，無需 `with_box_lock`。以下為已執行的正式配置及重現指令；先確認機器使用權與足夠時間，不要一次無條件執行全部 groups。
 
@@ -306,9 +306,153 @@ bash "$x/run_all.sh" --profile full --resume vsearch-XXXXXXXX --max-runtime 3600
 
 輸出包含 `runs.csv`、`batch_metrics.csv`、`summary.csv`、`correctness.csv`、`speedup.csv`、`failed_runs.csv`，以及各 run 的 raw stdout/stderr、command、metadata。正式完成紀錄未獨立產生 `capacity.json`；capacity 資訊以 runs/logs 為準。不要只看 CSV 中的 QPS 而忽略失敗狀態、completed query count 或 correctness。
 
+### 6.4 E17 — DEEP100M large-batch benchmark
+
+在同一 Bash session 完成 §1.2 環境設定並定義 §1.3 的 `with_box_lock`。建立專用目錄，只寫入新的 query/truth prefix 與設定檔，packed dataset 與 index 直接引用原路徑。
+
+```bash
+set -euo pipefail
+src="$HOME/vsearch-baseline/datasets/deep-prep-tools"
+out="$HOME/vsearch-baseline/datasets/deep-scalability-v1"
+app="$HOME/vsearch-baseline/final/build/apps/vsearch/vsearch"
+suite="$src/apps/vsearch/experiments/run_all.sh"
+
+export OMP_NUM_THREADS=2
+
+e17=$(mktemp -d "$HOME/vsearch-baseline/experiments/e17-XXXXXXXX")
+```
+
+```bash
+with_box_lock python "$src/apps/vsearch/experiments/prepare_queries.py" \
+    "$out/queries/data" \
+    "$out/truth-100000000/data" \
+    9728 "$e17"
+
+with_box_lock python - "$out" "$e17" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+dest = Path(sys.argv[2]).resolve()
+
+entries = json.loads(
+    (root / "scalability.json").read_text()
+)
+
+entry = next(
+    dict(x) for x in entries
+    if x["rows"] == 100_000_000
+)
+
+for key in ("packed", "index", "queries", "truth"):
+    entry[key] = str((root / entry[key]).resolve())
+
+entry["queries"] = str(dest / "prefix.fbin")
+entry["truth"] = str(dest / "prefix.truth")
+entry["query_count"] = 9728
+entry["vram"] = "oom"
+
+path = dest / "deep100m-e17.json"
+path.write_text(json.dumps(entry, indent=2))
+print(path)
+PY
+```
+
+兩組共用下列參數，僅調整 queue depth 與 chunk pages。
+
+```bash
+common_args=(
+    scalability
+    --profile full
+    --app "$app"
+    --scale-datasets "$e17/deep100m-e17.json"
+    --batch-size 512
+    --candidates 60
+    --nprobe 128
+    --rings 1
+    --fixed-requested 0
+    --iopoll 0
+    --sqpoll 0
+    --offered-qps 0
+    --warm-batches 5
+    --measured-batches 190
+    --scale-check-batches 12
+    --repetitions 5
+    --seed 2026
+    --max-runtime 1800
+    --run-timeout 300
+)
+
+control_args=(
+    --queue-depth 256
+    --chunk-pages 1024
+)
+
+tuned_args=(
+    --queue-depth 512
+    --chunk-pages 128
+)
+```
+
+```bash
+bash "$suite" "${common_args[@]}" \
+    "${control_args[@]}" --dry-run \
+    > "$e17/control-plan.log" 2>&1
+
+bash "$suite" "${common_args[@]}" \
+    "${tuned_args[@]}" --dry-run \
+    > "$e17/tuned-plan.log" 2>&1
+```
+
+確認兩份 plan 各有 28 jobs。正式執行由 suite 自行取得 lock，Control 成功結束後才啟動 Tuned。各組預期 27 pass、1 次 expected full-vector OOM。
+
+```bash
+(
+    set -o pipefail
+    bash "$suite" "${common_args[@]}" "${control_args[@]}" 2>&1 | tee "$e17/control-run.log"
+) && (
+    set -o pipefail
+    bash "$suite" "${common_args[@]}" "${tuned_args[@]}" 2>&1 | tee "$e17/tuned-run.log"
+)
+```
+
+從兩次執行各自印出的 `Parsed results` 目錄讀取 CSV。下列範例只取正式 throughput case，stage 與 latency 的單位為 ms。
+
+```bash
+for config in control tuned; do
+    collected=$(sed -n 's/^Parsed results: //p' "$e17/$config-run.log")
+    python - "$config" "$collected" <<'PY'
+import csv
+import sys
+from pathlib import Path
+
+config, directory = sys.argv[1:]
+def rows(name):
+    with (Path(directory) / name).open(newline="") as stream:
+        yield from (r for r in csv.DictReader(stream) if r["case"] == "E13-throughput")
+
+metrics = set("""p50_ms p99_ms p999_ms search_p50_ms pages_p50_ms read_p50_ms
+                 rerank_p50_ms pages_per_batch drive_bytes_per_query host_bytes_per_query
+                 recall_id recall_tie""".split())
+for r in rows("summary.csv"):
+    metric = r["metric"]
+    if metric == "achieved_qps":
+        relative = 100 * float(r["stdev"]) / float(r["median"])
+        print(config, r["mode"], "QPS median/SD/min/max", r["median"], r["stdev"],
+              r["min"], r["max"], f"SD/Median={relative:.4f}%")
+    elif metric in metrics:
+        print(config, r["mode"], metric, r["median"])
+for r in rows("speedup.csv"):
+    if r["mode"].startswith("v1-") and r["baseline"] == r["mode"].replace("v1-", "v0-", 1):
+        print(config, r["mode"], "/", r["baseline"], r["speedup"])
+PY
+done
+```
+
 ## 7. Metrics & Troubleshooting
 
-**Tasks:** P0, P4, E01–E16
+**Tasks:** P0, P4, E01–E17
 
 | Symptom / field | Interpretation / action |
 |---|---|

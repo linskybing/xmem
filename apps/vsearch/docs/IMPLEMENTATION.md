@@ -8,12 +8,12 @@
 |---|---|---|
 | P | P0–P4 | Core Implementation Phases |
 | V | V01–V13 | Implementation Validation |
-| E | E01–E16 | Performance & Comparison Experiments |
+| E | E01–E17 | Performance & Comparison Experiments |
 | D | D01–D08 | Large-scale Dataset Preparation Development |
 | R | R01–R05 | Dataset Preparation Review & Hardening |
 | G | G01–G11 | Dataset Preparation Deployment & Validation |
 
-以下對照依功能關聯整理；Related Tasks 不代表該章首次實作或獨立完成該任務。V01–V13、E01–E13 與 G01–G11 已完成；E14–E16 為待團隊整合的 Profiling / Comparison Tasks。Automation 為開發階段名稱，非另行新增的 Task ID。
+以下對照依功能關聯整理；Related Tasks 不代表該章首次實作或獨立完成該任務。V01–V13、E01–E13、E17 與 G01–G11 已完成；E14–E16 為待團隊整合的 Profiling / Comparison Tasks。Automation 為開發階段名稱，非另行新增的 Task ID。
 
 | Section | Implementation Tasks | Validation / Deployment Tasks | Related Experiments |
 |---|---|---|---|
@@ -23,9 +23,9 @@
 | 4 | P2；related P0, P3, P4 | V04–V06, V10–V13 | E01–E09, E12–E13；E14–E15 pending |
 | 5 | P3；related P0, P1, P4 | V01–V13 | E12 |
 | 6 | P4；related P0–P3 | V04–V08, V10–V13 | E08–E11 |
-| 7 | Automation (`5bf5eea`) | V12–V13 | E01–E13；E14–E16 pending |
-| 8 | P0–P4, D01–D08, R01–R05 | V01–V13, G01–G11 | E01–E13；E14–E16 pending |
-| 9 | All implementation phases | V01–V13, G01–G11 | E01–E16 (see status above) |
+| 7 | Automation (`5bf5eea`) | V12–V13 | E01–E13、E17；E14–E16 pending |
+| 8 | P0–P4, D01–D08, R01–R05 | V01–V13, G01–G11 | E01–E13、E17；E14–E16 pending |
+| 9 | All implementation phases | V01–V13, G01–G11 | E01–E17 (see status above) |
 
 詳細驗證與效能數據見 `EXPERIMENTS.md`，Dataset Tasks 與部署紀錄見 `DATASET.md`。D / R Tasks 與個別 Commit 的精確對應尚待核對原始 Checklist，因此本文件僅標註其 Commit Group，不推定單一 Task 的 Commit 歸屬。
 
@@ -1505,7 +1505,7 @@ P4 完成後已進一步在 Linux GPU Machine 執行 Build、Unit Tests、End-to
 
 **Implementation Stage:** Automation (no separate Task ID)  
 **Validation Tasks:** V12–V13  
-**Experiment Tasks:** E01–E13; E14–E16 (team integration pending)
+**Experiment Tasks:** E01–E13, E17; E14–E16 (team integration pending)
 
 **Implementation checkpoint:** `5bf5eea`
 
@@ -1572,9 +1572,11 @@ Framework 支援以下 Experiment Groups：
 | I/O Sweep | `run_io_sweep.sh` | E04–E06 |
 | QPS Sweep | `run_qps_sweep.sh` | E07 |
 | Memory | `run_memory.sh` | E08–E10 |
-| Scalability | `run_scalability.sh` | E11–E13 |
+| Scalability | `run_scalability.sh` | E11–E13、E17 |
 
 每個 Group 支援 Quick Profile 與 Full Profile。Quick Profile 用於確認基本執行行為及實驗配置，Full Profile 則用於正式量測。
+
+E17 沿用 scalability group，以 session 與 runtime configuration 區分 Control / Tuned，未新增 source code 或 implementation checkpoint。
 
 E14–E15 Hardware Profiling 與 E16 xmem Comparison 由團隊另外協調，不屬於此 Framework 已完成的獨立 Baseline Experiments。
 
@@ -1674,7 +1676,7 @@ Framework 透過 `test_experiments.py` 驗證 Experiment Planning、Configuratio
 
 完成本機 Syntax Checks、Unit Tests 與 Dry-run 後，透過 Git Bundle 部署至 Linux GPU Machine。
 
-目前已完成 V12–V13 與 E01–E13 的正式執行，包含六種 Dataset Sizes 的 Capacity、Correctness 與 Scalability Experiments。
+目前已完成 V12–V13、E01–E13 與 E17 的正式執行，包含六種 Dataset Sizes 的 Capacity、Correctness 與 Scalability Experiments。
 
 完整操作方式見 [`experiments/README.md`](../experiments/README.md) 與 `USAGE.md`；實驗結果見 `EXPERIMENTS.md`。
 
@@ -1684,7 +1686,7 @@ Framework 透過 `test_experiments.py` 驗證 Experiment Planning、Configuratio
 
 **Related Implementation Tasks:** P0–P4, D01–D08, R01–R05  
 **Related Validation Tasks:** V01–V13, G01–G11  
-**Related Experiments:** E01–E13; E14–E16 (pending)
+**Related Experiments:** E01–E13, E17; E14–E16 (pending)
 
 本專案以維持原始搜尋語意、建立可重現的 Conventional Baselines，以及改善 Inter-batch Scheduling 為主要目標。以下整理目前實作的重要設計取捨與限制。
 
@@ -1767,7 +1769,7 @@ Conventional Baseline Experiments 使用 Regular-file Direct I/O，而 xmem Back
 
 另外，E01–E10 使用既有 DEEP10M Index，E11–E13 使用重新建立的 Shared-training DEEP Prefix Indexes。兩組 DEEP10M 雖然具有相同 Cardinality，但不能直接視為相同 Workload。
 
-目前 DEEP100M 的正式結果使用固定 Batch Size 與 I/O Parameters，尚未完成與 DEEP10M 相同範圍的 Batch Size、I/O Parameter 與 Open-loop QPS Sweeps。
+E13 跨規模使用固定 Batch Size 與 I/O Parameters，DEEP100M 尚未完成與 DEEP10M 相同範圍的 Batch Size、I/O Parameter 與 Open-loop QPS Sweeps。E17 的 B=512 workload 提高吞吐，也增加 batch completion latency。DEEP10M 的調參結果不能直接沿用：DEEP100M 同時提高 depth 並縮小 chunk 後，V1 median 改善有限，四種 SSD modes 的 P99 與相對變異皆增加。因此 throughput-oriented 共同配置採 E17-a（depth=256、chunk=1024），應用程式預設值與 E13 設定維持原樣。
 
 ### 8.8 Correctness and Failure Coverage
 
@@ -1783,7 +1785,7 @@ Fatal CUDA Context Errors、無法觀察的 io_uring CQEs、硬體故障與強�
 
 **Implementation Tasks:** P0–P4, D01–D08, R01–R05, Automation  
 **Related Validation / Deployment Tasks:** V01–V13, G01–G11  
-**Related Experiments:** E01–E16 (E14–E16 pending)
+**Related Experiments:** E01–E17 (E14–E16 pending)
 
 本專案的 Conventional Baseline Implementation 建立於原始 Revision：
 

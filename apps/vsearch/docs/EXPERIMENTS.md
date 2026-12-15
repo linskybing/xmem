@@ -2,7 +2,7 @@
 
 **Implementation:** `a43a14e`（核心搜尋）、`5bf5eea`（Automation）、`a0a3871`（DEEP Preparation / 最終工具）。
 
-**Task IDs:** V01–V13、E01–E16。相關 P0–P4 見 [IMPLEMENTATION.md](IMPLEMENTATION.md)，D/R/G Tasks 見 [DATASET.md](DATASET.md)，重現指令見 [USAGE.md](USAGE.md)。
+**Task IDs:** V01–V13、E01–E17。相關 P0–P4 見 [IMPLEMENTATION.md](IMPLEMENTATION.md)，D/R/G Tasks 見 [DATASET.md](DATASET.md)，重現指令見 [USAGE.md](USAGE.md)。
 
 ## 1. Experimental setup
 
@@ -16,7 +16,7 @@ RTX 4070 SUPER（12,282 MiB physical VRAM）、Ryzen 7 9850X3D、約 30 GiB Host
 | V1 Pages | uring | pages | 2 |
 | V1 Records | uring | records | 2 |
 
-正式共同設定：B=100、R=60、nprobe=128、warm=5、measured=100、QPS=0、depth=256、rings=1、chunk=1024、fixed=0、IOPOLL=SQPOLL=0、OMP_NUM_THREADS=2；各實驗的例外如下。固定 buffer 未要求註冊，不代表所有 host memory 未 pinned。E01–E10 使用原有 DEEP10M；E11–E13 使用同一新訓練模型的六個 nested prefixes。兩組 10M index 不同。
+正式共同設定：B=100、R=60、nprobe=128、warm=5、measured=100、QPS=0、depth=256、rings=1、chunk=1024、fixed=0、IOPOLL=SQPOLL=0、OMP_NUM_THREADS=2；各實驗的例外如下。固定 buffer 未要求註冊，不代表所有 host memory 未 pinned。E01–E10 使用原有 DEEP10M；E11–E13 使用同一新訓練模型的六個 nested prefixes。兩組 10M index 不同。E17 沿用 E13 的 DEEP100M dataset，補充 B=512 的 Control 與 Combined I/O Tuning 比較。
 
 QPS = retired measured queries / measured wall time；latency 為 batch-level intended arrival 到結果完成（V1 為 host observation）。P50/P99/P999 是每次 run 的 batch percentiles，再取 repetitions 的 median，而非合併全部 samples。Stage durations 可重疊；read 包含 SSD、host staging、H2D 等工作。Drive/host bytes 為 logical accounting，非硬體 traffic。除另註外，數值為五次 repetitions 的 median；不把重複 query executions 當成獨立資料集。100 batches 時 P99/P999 幾乎無法區分，尾端估計須保守解讀。
 
@@ -391,6 +391,157 @@ B=100、warm=5、measured=12、sampled verification + exact dumps。26 scored se
 | E15 Data movement / overlap | Pending team integration | Hardware counters and actual overlap; profiler overhead |
 | E16 xmem comparison | Pending team integration | Matched dataset/index/query/truth, SSD/device, byte range, B/R/nprobe, arrival mode, repetitions and metric definitions |
 
-## 17. Result provenance and limitations
+## 17. E17 — DEEP100M Large-batch Benchmark and Parameter Tuning
+
+### Objective and experimental configuration
+
+E17 檢查 E03–E06 在 DEEP10M 觀察到的有利參數能否沿用至 DEEP100M。E13 保留跨 Dataset Size 同參數的 scalability 比較。下表的 E13 欄僅列 DEEP100M。
+
+| Parameter | E13 | E17-a Control | E17-b Tuned |
+|---|---:|---:|---:|
+| Dataset | DEEP100M | DEEP100M | DEEP100M |
+| Dimension | 96 | 96 | 96 |
+| Batch Size | 100 | 512 | 512 |
+| Queue Depth | 256 | 256 | 512 |
+| Ring Count | 1 | 1 | 1 |
+| Chunk Pages | 1024 | 1024 | 128 |
+| Candidates R | 60 | 60 | 60 |
+| nprobe | 128 | 128 | 128 |
+| Fixed Buffer | 0 | 0 | 0 |
+| IOPOLL | 0 | 0 | 0 |
+| SQPOLL | 0 | 0 | 0 |
+| Offered QPS | 0 | 0 | 0 |
+| Query Count | 10000 | 9728 | 9728 |
+| Warm-up Batches | 5 | 5 | 5 |
+| Measured Batches | 100 | 190 | 190 |
+| Correctness Measured Batches | 12 | 12 | 12 |
+| Repetitions | 5 | 5 | 5 |
+
+E17-a（Control）與 E17-b（Tuned）共用 packed dataset、FAISS index、executable，以及原始 10000 筆 queries 與對應 truth 的前 9728 筆。兩組均設 `OMP_NUM_THREADS=2`、seed=2026。每個 query cycle 有 19 個 batches，每次正式 run 測量 10 cycles，共 97280 次 query executions。兩組設定僅 queue depth 與 chunk pages 不同。
+
+### Validation results
+
+| Job Type | Control | Tuned | Total |
+|---|---:|---:|---:|
+| Expected VRAM OOM | 1 | 1 | 2 |
+| Sampled Correctness | 4 | 4 | 8 |
+| Exact Comparison | 3 | 3 | 6 |
+| Performance Runs | 20 | 20 | 40 |
+| Total Jobs | 28 | 28 | 56 |
+| Unexpected Failures | 0 | 0 | 0 |
+
+兩組合計 54 pass、2 次預期的 full-vector allocation OOM。40 次 performance runs 共測量 7600 個 batches、3891200 次 query executions。兩份 `failed_runs.csv` 都只有表頭。
+
+各組均在自己的 session 內以 V0 Pages 為 exact comparison reference，沒有跨組 exact comparison。每次 comparison 含 5 個 warm-up 與 12 個 measured batches。E17-b 每次比對 17 個 batches、8704 個 query instances，三次合計 26112 個，均無 mismatch，最大有限距離誤差為 0。四次 sampled byte verification 各有 8 筆 valid 且完成比對的 records，共 32 筆。Byte mismatches、invalid offsets、failed reference reads 與 short reference reads 均為 0。E17-a 的通過狀態依 suite execution logs，提供的紀錄未附該組詳細 correctness.csv。
+
+### Throughput comparison
+
+SSD 數值為五次正式 performance runs 的 median QPS。Full VRAM 欄記錄 capacity probe 結果。
+
+| Mode | E13 | E17-a | E17-b | E17-a 相對 E13 | E17-b 相對 E17-a |
+|---|---:|---:|---:|---:|---:|
+| Full VRAM | OOM | OOM | OOM | — | — |
+| V0 Pages | 7999.4 | 8721.4 | 8568.7 | +9.03% | −1.75% |
+| V0 Records | 8070.3 | 8731.3 | 8604.6 | +8.19% | −1.45% |
+| V1 Pages | 13323.6 | 14503.8 | 14609.3 | +8.86% | +0.73% |
+| V1 Records | 13477.5 | 14514.7 | 14527.1 | +7.70% | +0.09% |
+
+| Configuration | V1 Pages / V0 Pages | V1 Records / V0 Records |
+|---|---:|---:|
+| E17-a | 1.6630x | 1.6624x |
+| E17-b | 1.7050x | 1.6883x |
+
+E17-b V1 Pages 的 14609.3 QPS 為本次觀察到的最高配置 median，比 E13 最高的 13477.5 QPS 高約 8.40%。其 matched speedup 達 1.7050×，同時反映 V1 Pages 的小幅上升及 V0 Pages 分母下降。
+
+### Throughput stability
+
+| Configuration | Mode | Median | SD | SD/Median (%) | Min | Max |
+|---|---|---:|---:|---:|---:|---:|
+| Control | V0 Pages | 8721.4 | 11.77 | 0.1350 | 8704.2 | 8733.8 |
+| Control | V0 Records | 8731.3 | 5.82 | 0.0666 | 8721.0 | 8736.1 |
+| Control | V1 Pages | 14503.8 | 31.53 | 0.2174 | 14482.5 | 14562.4 |
+| Control | V1 Records | 14514.7 | 8.12 | 0.0559 | 14503.2 | 14525.8 |
+| Tuned | V0 Pages | 8568.7 | 149.56 | 1.7455 | 8415.2 | 8758.0 |
+| Tuned | V0 Records | 8604.6 | 122.96 | 1.4290 | 8484.8 | 8763.5 |
+| Tuned | V1 Pages | 14609.3 | 168.04 | 1.1502 | 14281.3 | 14688.9 |
+| Tuned | V1 Records | 14527.1 | 239.69 | 1.6499 | 14134.2 | 14693.7 |
+
+表中保留提供的相對變異值。用已取位的 SD 與 median 重算，Control V0 Records、Tuned V0 Pages、Tuned V1 Records 分別為 0.0667%、1.7454%、1.6500%，與表中末位相差 0.0001 個百分點。
+
+各列含五次 runs，relative variability 定義為 SD/Median。Tuned 各 mode 的相對變異約為 Control 的 5.3–29.5 倍。V1 Records 的 median 僅提高 0.09%，相對變異由 0.0559% 增為 1.6499%。各 mode 的兩組 min–max 範圍均重疊，現有彙總值不足以判定差異具統計顯著性。
+
+### Latency analysis
+
+下表單位為 ms，先計算每次 run 的 batch completion latency percentiles，再跨 runs 取 median。這些數值描述整批完成時間，不能解讀為單筆 query service time。
+
+| Mode | E13 P50 | Control P50 | Tuned P50 | Control P99 | Tuned P99 | Control P999 | Tuned P999 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V0 Pages | 12.450 | 58.656 | 59.000 | 59.648 | 73.861 | 59.747 | 79.994 |
+| V0 Records | 12.361 | 58.591 | 58.950 | 59.499 | 63.038 | 59.566 | 67.822 |
+| V1 Pages | 14.872 | 70.313 | 69.490 | 71.418 | 71.926 | 71.538 | 72.181 |
+| V1 Records | 14.684 | 70.213 | 69.589 | 71.448 | 81.360 | 71.459 | 81.679 |
+
+| Mode | P50 Change | P99 Change | P999 Change |
+|---|---:|---:|---:|
+| V0 Pages | +0.59% | +23.83% | +33.89% |
+| V0 Records | +0.61% | +5.95% | +13.86% |
+| V1 Pages | -1.17% | +0.71% | +0.90% |
+| V1 Records | -0.89% | +13.87% | +14.30% |
+
+相較 E13，large-batch workload 提高吞吐，也拉長 batch completion latency。Tuned V1 Records 的 P99 增加 13.87%，兩種 V0 的 median throughput 下降且 tail latency 增加。每次 run 僅有 190 個 measured batches，P999 接近樣本極值，無法可靠估計母體第 99.9 百分位。
+
+### Stage timing analysis
+
+| Mode | Configuration | Search | Page Planning | Read & Staging | Rerank |
+|---|---|---:|---:|---:|---:|
+| V0 Pages | Control | 22.261 | 1.300 | 34.935 | 0.181 |
+| V0 Pages | Tuned | 22.340 | 1.313 | 35.147 | 0.182 |
+| V0 Records | Control | 22.259 | 1.274 | 34.907 | 0.148 |
+| V0 Records | Tuned | 22.353 | 1.289 | 35.101 | 0.150 |
+| V1 Pages | Control | 22.409 | 1.253 | 35.108 | 0.169 |
+| V1 Pages | Tuned | 22.496 | 1.257 | 34.711 | 0.169 |
+| V1 Records | Control | 22.266 | 1.222 | 35.093 | 0.136 |
+| V1 Records | Tuned | 22.349 | 1.226 | 34.803 | 0.136 |
+
+單位為 ms，各欄為 per-run stage P50 的 median。Read & Staging 是耗時最長的 stage，涵蓋讀取與 staging，不能單獨解讀為 SSD device service time。Tuned 的 read P50 在 V1 Pages / Records 分別減少 1.13% / 0.83%，在 V0 Pages / Records 分別增加 0.61% / 0.56%。Search 與 Page Planning 耗時接近。Queue depth 與 chunk size 可能影響排程或 completion timing，E17 未執行 hardware profiling，stage durations 無法重建實際 timeline 或證明 physical overlap。
+
+### Data movement and recall
+
+| Metric | Pages | Records |
+|---|---:|---:|
+| Drive Bytes per Query | 245344 | 245344 |
+| Host Bytes per Query | 490687 | 314441 |
+| ID Recall | 0.9725 | 0.9725 |
+| Tie-aware Recall | 0.9732 | 0.9732 |
+
+兩組結果相同，Control 平均為 30667.9 pages/batch。Records 比 Pages 少約 35.92% logical host bytes/query。Drive 與 host counters 均為應用程式的 logical accounting，無法據此推算實際 DRAM、PCIe 或 SSD physical traffic。
+
+### Configuration selection
+
+後續 throughput-oriented large-batch 比較建議採 E17-a（B=512、depth=256、rings=1、chunk=1024、R=60、nprobe=128、fixed=0）。V1 Records 為 14514.7 QPS、P99 71.448 ms、relative variability 0.0559%、matched speedup 1.6624×、ID Recall 97.25%。其 median 距最高觀察值僅約 0.65%，四種 SSD modes 的 Control 皆有較低的相對變異及 P99。Tuned 僅略增 V1 median，且降低 V0 median。
+
+### Limitations
+
+E13 與 E17 的 batch size、query prefix、measured query count 及測量時間均不同，無法單獨估計 batch size 效果。E17 兩組同時改動 depth 與 chunk，無法區分個別效果。配置分別在先後兩個 sessions 執行，repetitions 未交錯。每組每 mode 僅五次 repetitions，未提供逐次數值供統計檢定，小幅 V1 改善仍無顯著性證據。本次僅比較兩種配置，未建立全域最佳參數。
+
+### Raw data location
+
+2026-12-15 遠端 suite checkout 為 `~/vsearch-baseline/datasets/deep-prep-tools`（`a0a3871`），baseline checkout 為 `~/vsearch-baseline/final`（`5bf5eea`）。執行檔 `~/vsearch-baseline/final/build/apps/vsearch/vsearch` 的紀錄 SHA-256 為 `80d3ac2846c53d0f585e2e409af804dd79ca358687770252510d0f5866ca563d`。Dataset root 為 `~/vsearch-baseline/datasets/deep-scalability-v1`。E17-b 前檢查的 tracked 與 staged diffs 皆為空，仍有 untracked `apps/vsearch/experiments/__pycache__/` 與 `deep_exact`，commit 無法完整描述當時的 working tree。
+
+以下路徑相對於 `~/vsearch-baseline/experiments/`。各 collected 路徑的第一層為 session 目錄。
+
+| 用途 | 路徑 | 內容 |
+|---|---|---|
+| Preparation | `e17-jXUvCw8z/` | `deep100m-e17.json`、`prefix.fbin`、`prefix.truth`、`control-plan.log`、`tuned-plan.log`、`control-run.log`、`tuned-run.log` |
+| E17-a collected | `vsearch-znleggal/invocation-ug4hw6up/collected-eqludwjc/` | runs、batch_metrics、summary、correctness、speedup、failed_runs 六份 CSV |
+| E17-b collected | `vsearch-dp74l6cy/invocation-xj0i94wx/collected-7qd6a1bv/` | 同上 |
+
+E17-a / E17-b 是文件層級的 Task IDs，以 session 與 runtime configuration 區分。既有 scalability group 的內部 case 沿用 `E11-capacity`、`E12-sampled-exact`、`E12-vs-v0-pages` 與 `E13-throughput`。上述遠端結果依提供的實驗紀錄整理，本次未重跑或獨立驗證原始 CSV。
+
+### Conclusion
+
+DEEP10M sweep 的有利 I/O 參數無法直接推廣至 DEEP100M。E13 繼續作為同參數 scalability 基準，E17-a 作為已測 large-batch workload 的共同配置，E17-b 保留作 tuning 分析。後續 xmem 比較應分別報告共同配置結果與各自調參後的最高觀察吞吐。
+
+## 18. Result provenance and limitations
 
 各 session 的 `runs.csv`, `batch_metrics.csv`, `summary.csv`, `correctness.csv`, `speedup.csv`, `failed_runs.csv` 與 `runs/` raw logs 為正式紀錄。E11 capacity 由 runs.csv 的 classification 與 allocation fields 取得；沒有獨立 capacity.json 或 scalability.csv。重跑與收集指令見 [USAGE.md](USAGE.md)。本文件保留主要 median matrices，而非複製全部 per-run samples。E07 與部分 E01/E13 數值來自先前正式結果整理；未在本次重新取得遠端 CSV，不能視為獨立重算或逐欄 audit。E14–E16 尚未完成整合，且沒有將 DEEP100M 延伸 sweeps 當作已完成 E03–E07。
