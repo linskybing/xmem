@@ -134,4 +134,4 @@ bash "$suite" scalability --profile quick --app "$app" --scale-datasets "$out/sc
 bash "$suite" scalability --profile full --app "$app" --scale-datasets "$out/scalability.json"
 ```
 
-The [example JSON](experiments/deep_scalability.example.json) uses paths relative to its own location, like the export. For an offline suite dry-run with the example, missing files are expected and the declared ranges drive planning. The validated export lives next to the actual artifact directories.
+The [example JSON](../../experiments/deep_scalability.example.json) uses paths relative to its own location, like the export. For an offline suite dry-run with the example, missing files are expected and the declared ranges drive planning. The validated export lives next to the actual artifact directories.
