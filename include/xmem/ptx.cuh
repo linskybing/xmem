@@ -53,4 +53,10 @@ __device__ inline unsigned long long add_acquire(unsigned long long* p, unsigned
     return w;
 }
 
+// A store to a device register (an NVMe doorbell): always performed, never merged with or reordered against another.
+__device__ inline void mmio_store(volatile uint32_t* p, uint32_t v)
+{
+    asm volatile("st.mmio.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
 }  // namespace xmem

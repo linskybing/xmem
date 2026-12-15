@@ -60,7 +60,7 @@ __device__ inline void nvme_reap(nvme_queue& q)
     }
     if (n) {
         *(volatile unsigned*) &q.cq_head = h;
-        *q.cq_db = h % QD;  // the entries were read already: no fence needed before freeing them
+        mmio_store(q.cq_db, h % QD);  // the entries were read already: no fence needed before freeing them
     }
     __threadfence();
 }
@@ -87,7 +87,7 @@ __device__ inline void nvme_publish(nvme_queue& q)
     if (t != vload(q.tail)) {
         *(volatile unsigned long long*) &q.tail = t;
         __threadfence_system();
-        *q.sq_db = t % QD;
+        mmio_store(q.sq_db, t % QD);
     }
     __threadfence();
 }
@@ -141,9 +141,9 @@ __device__ inline unsigned long long nvme_submit(nvme_queue& q, unsigned long lo
     e[1] = make_uint4(0, 0, (uint32_t) prp1, prp1 >> 32);
     e[2] = make_uint4((uint32_t) prp2, prp2 >> 32, (uint32_t) lba, lba >> 32);
     e[3] = make_uint4(nblocks - 1, 0, 0, 0);
-    // the publisher's system fence is cumulative: it covers this entry before the doorbell (accepted risk for a non-PTX
-    // observer: a system fence here would cost every command)
-    __threadfence();
+    // another lane may publish this entry: it must be in host memory before that lane rings the doorbell (a GPU-scope
+    // fence here let the drive fetch an unwritten entry and stop answering)
+    __threadfence_system();
     atomicExch(&q.ready[pos % QD], pos + 1);
     while ((long long) (vload(q.tail) - pos) <= 0) {
         bool give_up = false;
