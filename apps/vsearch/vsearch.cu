@@ -1,6 +1,7 @@
 // Vector search with the full vectors on a drive: FAISS GPU IVF-PQ gives each query's top R candidates, the pages that
 // hold them are read into VRAM by one read path (the arm), and an exact float32 re-rank keeps the 10 nearest. Batches
-// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring batches in flight.
+// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring or gpu batches in flight (gpu: opt/pipeline_gpu.cuh,
+// VSEARCH_FAISS_SYNC=stream|device, stream by default).
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
 //                            several drives, each holding the same range (replicated layout, pages.h drive_of): arms
@@ -350,6 +351,7 @@ struct run_measurements {
 };
 
 #include "pipeline_cuda.cuh"
+#include "opt/pipeline_gpu.cuh"
 
 struct primary_context {
     CUdevice device{};
@@ -381,7 +383,7 @@ static int run(int argc, char** argv)
     const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
     if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
     const bool pipelined = depth == "2";
-    if (pipelined && s.arm != "uring") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring arm");
+    if (pipelined && s.arm != "uring" && s.arm != "gpu") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring or gpu arm");
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
@@ -443,6 +445,14 @@ static int run(int argc, char** argv)
         if (!std::isfinite(interval * batches)) throw std::runtime_error("pipeline arrival interval is too large");
         check_rt(cudaDeviceSynchronize(), "pipeline FAISS and query initialization");
         const pipeline_parameters cfg{b, r, warm, batches, nprobe, interval, tol, verify_mode, dump_path};
+        if (s.arm == "gpu") {  // before make_reader: one xmem::device (and one set of queues) only
+            const std::string sync = xmem::env_str("VSEARCH_FAISS_SYNC", "stream");
+            if (sync != "stream" && sync != "device") throw std::runtime_error("VSEARCH_FAISS_SYNC must be stream or device");
+            if (s.dev.size() != 1) throw std::runtime_error("gpu: one drive (XMEM_PART)");
+            gpu_pipe_reader gr(s.o, s.cap, unsigned(xmem::env_u64("VSEARCH_DEPTH", 256, 1, 1u << 16)), s.first);
+            gpu_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, gr, res->getDefaultStream(0), sync == "device", cfg);
+            return pipeline.run();
+        }
         const auto reader = make_reader(s, l, ntotal);
         cuda_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, ctx.context,
                                static_cast<uring_reader&>(*reader), cfg);

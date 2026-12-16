@@ -116,7 +116,7 @@ build/apps/vsearch/%: apps/vsearch/%.cpp $(wildcard apps/vsearch/*.h include/xme
 # install prefixes (include/, lib/) where they are not on the compiler's own paths.
 vsearch: build/apps/vsearch/vsearch build/apps/vsearch/vsearch_host
 
-build/apps/vsearch/vsearch: apps/vsearch/vsearch.cu $(wildcard apps/vsearch/* arbiter/*.h include/xmem/* bench/latency.h) | cccl
+build/apps/vsearch/vsearch: apps/vsearch/vsearch.cu $(wildcard apps/vsearch/* apps/vsearch/opt/* arbiter/*.h include/xmem/* bench/latency.h) | cccl
 	@mkdir -p $(@D)
 	$(NVCC) $(NVCCFLAGS) $(CCCL_INC) -Iinclude -Iarbiter $(foreach d,$(FAISS_DIR) $(URING_DIR),-I$(d)/include) $< \
 	  $(foreach d,$(FAISS_DIR) $(URING_DIR),-L$(d)/lib -Xlinker -rpath=$(d)/lib) -lfaiss -luring -lcublas -lcuda -o $@
