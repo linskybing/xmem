@@ -352,6 +352,7 @@ struct run_measurements {
 
 #include "pipeline_cuda.cuh"
 #include "opt/pipeline_gpu.cuh"
+#include "opt/xcache.cuh"
 
 struct primary_context {
     CUdevice device{};
@@ -378,7 +379,7 @@ struct primary_context {
 
 static int run(int argc, char** argv)
 {
-    if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|arbz|skip FIRST LEN");
+    if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|xcache|arb|arbz|skip FIRST LEN");
     setup s{argv[1], xmem::drive_options::from_env(), {}, {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
     const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
     if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
@@ -409,6 +410,7 @@ static int run(int argc, char** argv)
         throw std::runtime_error("VSEARCH_RESULT_DUMP requires a scored run");
 
     if (pipelined && synth) throw std::runtime_error("VSEARCH_PIPELINE=2 requires scored search");
+    if (s.arm == "xcache" && (synth || pipelined)) throw std::runtime_error("xcache: scored runs, VSEARCH_PIPELINE=1");
     const primary_context ctx;
     std::unique_ptr<faiss::Index> cpu;
     if (!synth) cpu.reset(allocation_stage("CPU FAISS index loading", 0, false,
@@ -440,6 +442,8 @@ static int run(int argc, char** argv)
         d_q = device_buffer<float>("query buffer allocation", queries.v.size());
         check_rt(cudaMemcpy(d_q.ptr, queries.v.data(), queries.v.size() * 4, cudaMemcpyHostToDevice), "queries to VRAM");
     }
+    if (s.arm == "xcache")  // opt/xcache.cuh: the xmem page cache under the re-rank
+        return run_xcache(s, l, ntotal, queries, gt, *index, d_q.ptr, b, r, warm, batches, nprobe, qps, tol, verify_mode, dump_path);
     if (pipelined) {
         const double interval = qps > 0 ? double(b) * 1e3 / qps : 0;
         if (!std::isfinite(interval * batches)) throw std::runtime_error("pipeline arrival interval is too large");

@@ -1,0 +1,217 @@
+// Private to vsearch.cu, included after pipeline_cuda.cuh. Arm xcache: the xmem page cache (include/xmem/cache.cuh)
+// under the re-rank. After the FAISS search, GPU threads take each candidate's page through an xmem::cursor: a page in
+// the VRAM cache is used in place, a missing one is read from the SSD by the GPU (lanes of a warp that miss one page
+// share its read). No candidate list to the host, no make_plan, no page list back: the CPU only launches kernels.
+// The cache lives across batches, so pages used again are not read again (drive_bytes counts the SSD reads).
+//
+// Ordering: on a GPU without GPUDirect RDMA write ordering (xmem warns "peer writes may be seen out of order"; GeForce),
+// data read in the same kernel as its completion may be stale. There a batch is two kernels: fetch (every candidate's
+// page into L1, data unused), the host flush (cuFlushGPUDirectRDMAWrites, as the gpu arm), then the re-rank with
+// try_page, which never starts a read; a page missing then (evicted) repeats the batch. With ordering (H200): one fused
+// kernel with cursor::page.
+//
+// Reads only: the kernels never write a page, so no page is dirty and eviction drops clean pages; nothing calls flush.
+// Each batch checks that the cache's SSD_WRITES counter did not move, and stops otherwise.
+//
+// env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
+//      at least BATCH x R), XMEM_QUEUES.
+// Stage columns: search as V0; pages 0 (no host plan); read = fetch + flush + exact re-rank (all on the GPU);
+// rerank = the top 10 back to the host. pages = pages read from the SSD in the batch.
+#pragma once
+#include "xmem/default_cache.cuh"
+
+// Build guard, as opt/pipeline_gpu.cuh: no gpu-hang fix (xmem::mmio_store), no build (~/README.md Safety Rules).
+__device__ inline void xcache_requires_hang_fix(volatile uint32_t* p) { xmem::mmio_store(p, 0); }
+
+// Every candidate's page into the cache (L1); its data are not read here. failed: pages the warp gave up on.
+__global__ void xcache_fetch(xmem::cache c, const int64_t* cand, uint64_t n, uint64_t page0, unsigned per_page,
+                             unsigned long long* failed)
+{
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += uint64_t(gridDim.x) * blockDim.x) {
+        const int64_t v = cand[i];
+        if (v < 0) continue;
+        xmem::cursor cur(c);
+        if (!cur.page<float>((page0 + uint64_t(v) / per_page) * (PAGE / sizeof(float)))) atomicAdd(failed, 1ull);
+    }  // each lane's cursor lets its page go here
+}
+
+// rerank (vsearch.cu) with each vector found through the cache. FETCH: cursor::page (reads a missing page); else
+// try_page (L1 only), and a miss is counted in missed. Same arithmetic and selection as rerank, so the same results.
+template <bool FETCH>
+__global__ void xcache_rerank(xmem::cache c, const float* q, unsigned dim, const int64_t* cand, unsigned r, uint64_t page0,
+                              unsigned per_page, unsigned record, int64_t* top, float* top_d, unsigned long long* missed)
+{
+    extern __shared__ int64_t sm[];  // r ids, r distances, r taken flags
+    int64_t* id = sm;
+    float* d = reinterpret_cast<float*>(id + r);
+    unsigned char* taken = reinterpret_cast<unsigned char*>(d + r);
+    const float* x = q + uint64_t(blockIdx.x) * dim;
+    for (unsigned k = threadIdx.x; k < r; k += blockDim.x) {
+        const uint64_t at = uint64_t(blockIdx.x) * r + k;
+        const int64_t v = cand[at];
+        float s = INFINITY;
+        if (v >= 0) {
+            xmem::cursor cur(c);
+            const uint64_t idx = (page0 + uint64_t(v) / per_page) * (PAGE / sizeof(float));
+            const float* pg = FETCH ? cur.page<float>(idx) : cur.try_page<float>(idx);
+            if (pg) {
+                const float* vec = pg + uint64_t(v) % per_page * (record / sizeof(float));
+                s = 0;
+                for (unsigned j = 0; j < dim; j++) { const float t = vec[j] - x[j]; s += t * t; }
+            } else {
+                atomicAdd(missed, 1ull);
+            }
+        }  // the cursor lets its page go before the barrier
+        id[k] = v, d[k] = s, taken[k] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (unsigned k = 0; k < K; k++) {
+        unsigned b = r;
+        for (unsigned j = 0; j < r; j++)
+            if (!taken[j] && (b == r || d[j] < d[b] || (d[j] == d[b] && id[j] < id[b]))) b = j;
+        top[blockIdx.x * K + k] = b < r ? id[b] : -1;
+        top_d[blockIdx.x * K + k] = b < r ? d[b] : INFINITY;
+        if (b < r) taken[b] = 1;
+    }
+}
+
+// The end check: up to n vectors copied out of the cache (lane i: id[i]), for a comparison with the drive's bytes.
+__global__ void xcache_gather(xmem::cache c, const int64_t* ids, unsigned n, uint64_t page0, unsigned per_page,
+                              unsigned record, char* out, unsigned long long* missed)
+{
+    const unsigned i = threadIdx.x;
+    if (i >= n) return;
+    xmem::cursor cur(c);
+    const uint64_t v = uint64_t(ids[i]);
+    const float* pg = cur.try_page<float>((page0 + v / per_page) * (PAGE / sizeof(float)));
+    if (!pg) { atomicAdd(missed, 1ull); return; }
+    const char* src = reinterpret_cast<const char*>(pg) + v % per_page * record;
+    for (unsigned j = 0; j < record; j++) out[size_t(i) * record + j] = src[j];
+}
+
+static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const matrix& queries, const truth& gt,
+                      faiss::Index& index, const float* d_q, uint64_t b, uint64_t r, uint64_t warm, uint64_t batches,
+                      uint64_t nprobe, double qps, double tol, const std::string& verify_mode, const std::string& dump_path)
+{
+    if (s.dev.size() != 1) throw std::runtime_error("xcache: one drive (XMEM_PART)");
+    if (!verify_mode.empty()) throw std::runtime_error("xcache: VSEARCH_VERIFY is not supported (the end check runs)");
+    const uint64_t page0 = s.first / PAGE, dpages = l.pages(ntotal);
+    const uint64_t n1 = xmem::env_u64("VSEARCH_CACHE_PAGES", std::min<uint64_t>(dpages, 1ull << 20), 1, UINT32_MAX);
+    if (n1 < s.cap) throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least BATCH x R (a batch's pages at once)");
+    xmem::device hw(uint32_t(n1), 0, page0 + dpages, nullptr, s.o);
+    if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
+    const xmem::cache& c = hw.get();
+    const bool two_pass = hw.needs_p2p_flush();
+    const unsigned per_page = unsigned(l.per_page), record = unsigned(l.record), threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
+    fprintf(stderr, "vsearch: xcache cache_pages=%llu dataset_pages=%llu two_pass=%d\n",
+            (unsigned long long) n1, (unsigned long long) dpages, int(two_pass));
+
+    auto d_cand = device_buffer<int64_t>("xcache d_cand", s.cap);
+    auto d_dist = device_buffer<float>("xcache d_dist", s.cap);
+    auto d_top = device_buffer<int64_t>("xcache d_top", b * K);
+    auto d_top_d = device_buffer<float>("xcache d_top_d", b * K);
+    auto d_cnt = device_buffer<unsigned long long>("xcache counters", 2);  // [0] fetch gave up, [1] re-rank missed
+    std::vector<int64_t> cand(s.cap), top(b * K);
+    std::vector<float> top_d(b * K);
+    result_dump dump;
+    if (!dump_path.empty()) dump.open(dump_path, warm, batches, b, queries.n / b, r, K);
+    verification verified;
+    run_measurements metrics(batches);
+    unsigned long long retries = 0, before[4], after[4], first[4] = {};
+    check_rt(xmem::counters(c, first), "xcache counters");
+
+    for (uint64_t k = 0; k < warm + batches; k++) {
+        if (k == warm) metrics.start();
+        const uint64_t qb = k % (queries.n / b);
+        const double arrival = k >= warm && qps > 0 ? metrics.start_ms + double(k - warm) * b * 1e3 / qps : now_ms();
+        while (now_ms() < arrival) std::this_thread::yield();
+        check_rt(xmem::counters(c, before), "xcache counters");
+        const double t_start = now_ms();
+        allocation_stage("FAISS search (including GPU workspace)", 0, true, [&] {
+            index.search(int64_t(b), d_q + qb * b * l.dim, int64_t(r), d_dist.ptr, d_cand.ptr);
+            check_rt(cudaDeviceSynchronize(), "search");
+        });
+        const double t1 = now_ms();
+        const float* qblock = d_q + qb * b * l.dim;
+        for (unsigned attempt = 0;; attempt++) {
+            unsigned long long cnt[2] = {0, 0};
+            check_rt(cudaMemset(d_cnt.ptr, 0, sizeof cnt), "xcache clear counters");
+            if (two_pass) {
+                xcache_fetch<<<unsigned((s.cap + 127) / 128), 128>>>(c, d_cand.ptr, s.cap, page0, per_page, d_cnt.ptr);
+                check_rt(cudaGetLastError(), "xcache fetch launch");
+                check_rt(cudaDeviceSynchronize(), "xcache fetch");
+                xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                                   CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
+                xcache_rerank<false><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), page0,
+                                                                     per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
+            } else {
+                xcache_rerank<true><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), page0,
+                                                                    per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
+            }
+            check_rt(cudaGetLastError(), "xcache re-rank launch");
+            check_rt(cudaMemcpy(cnt, d_cnt.ptr, sizeof cnt, cudaMemcpyDeviceToHost), "xcache counters to host");
+            if (cnt[0] || xmem::error(c))
+                throw std::runtime_error("xcache: " + std::to_string(cnt[0]) + " pages not read, cache error " + std::to_string(xmem::error(c)));
+            if (!cnt[1]) break;
+            if (attempt == 3) throw std::runtime_error("xcache: pages still missing after 4 attempts (cache too small?)");
+            retries++;
+        }
+        const double t3 = now_ms();
+        check_rt(cudaMemcpy(top.data(), d_top.ptr, b * K * 8, cudaMemcpyDeviceToHost), "top 10 to the host");
+        check_rt(cudaMemcpy(top_d.data(), d_top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost), "top 10 to the host");
+        const double t4 = now_ms();
+        check_rt(xmem::counters(c, after), "xcache counters");
+        if (after[xmem::SSD_WRITES] != before[xmem::SSD_WRITES])
+            throw std::runtime_error("xcache: the cache wrote to the SSD (it must only read); stopped");
+        // Recall needs the candidates on the host; not timed (V0 needs them for its plan, xcache does not).
+        check_rt(cudaMemcpy(cand.data(), d_cand.ptr, s.cap * 8, cudaMemcpyDeviceToHost), "candidates to the host (scoring)");
+        if (k < warm && !dump) continue;
+        const score sum = collect_score(queries, gt, dump, k, k < warm, b, r, tol, cand.data(), top.data(), top_d.data());
+        if (k < warm) continue;
+        const uint64_t reads = after[xmem::SSD_READS] - before[xmem::SSD_READS];
+        const double times[4] = {t1 - t_start, 0, t3 - t1, t4 - t3};
+        metrics.record(k - warm, arrival, t_start, t4, times, reads, reads * PAGE, 0, sum, b, true);
+    }
+    const double secs = (now_ms() - metrics.start_ms) / 1e3;
+    check_rt(xmem::counters(c, after), "xcache counters");
+    fprintf(stderr, "vsearch: xcache l1_hits=%llu ssd_reads=%llu ssd_writes=%llu retries=%llu\n",
+            after[xmem::L1_HITS] - first[xmem::L1_HITS], after[xmem::SSD_READS] - first[xmem::SSD_READS],
+            after[xmem::SSD_WRITES] - first[xmem::SSD_WRITES], retries);
+
+    // End check, as check(): up to 8 candidates of the last batch, their vectors in the cache against the drive's bytes.
+    int bad = 0;
+    {
+        std::vector<int64_t> ids;
+        for (size_t i = 0; i < s.cap && ids.size() < 8; i += std::max<uint64_t>(1, s.cap / 8))
+            if (cand[i] >= 0) ids.push_back(cand[i]);
+        const int f = open(s.dev[0].c_str(), O_RDONLY | O_DIRECT), e = errno;
+        if (f < 0 && (e == EACCES || e == EPERM)) {
+            bad = -1;
+        } else if (f < 0) {
+            throw std::runtime_error("xcache check: open " + s.dev[0] + ": " + strerror(e));
+        } else if (!ids.empty()) {
+            xmem::arbiter::FdGuard fd(f);
+            auto d_ids = device_buffer<int64_t>("xcache check ids", ids.size());
+            auto d_out = device_buffer<char>("xcache check vectors", ids.size() * record);
+            check_rt(cudaMemcpy(d_ids.ptr, ids.data(), ids.size() * 8, cudaMemcpyHostToDevice), "xcache check ids");
+            check_rt(cudaMemset(d_cnt.ptr, 0, 16), "xcache check counters");
+            xcache_gather<<<1, 32>>>(c, d_ids.ptr, unsigned(ids.size()), page0, per_page, record, d_out.ptr, d_cnt.ptr);
+            check_rt(cudaGetLastError(), "xcache gather launch");
+            check_rt(cudaDeviceSynchronize(), "xcache gather");
+            unsigned long long missed = 0;
+            check_rt(cudaMemcpy(&missed, d_cnt.ptr, 8, cudaMemcpyDeviceToHost), "xcache check missed");
+            std::vector<char> got(ids.size() * record);
+            check_rt(cudaMemcpy(got.data(), d_out.ptr, got.size(), cudaMemcpyDeviceToHost), "xcache check vectors");
+            std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
+            if (!page) throw std::runtime_error("xcache check: host memory");
+            bad += int(missed);  // a vector no longer in the cache counts as not checked: bad
+            for (size_t i = 0; i < ids.size(); i++) {
+                const uint64_t pg = l.page_of(uint64_t(ids[i]));
+                bad += pread(fd.fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
+                       memcmp(page.get() + uint64_t(ids[i]) % per_page * record, got.data() + i * record, record);
+            }
+        }
+    }
+    return metrics.finish(secs, s, place::pages, b, r, nprobe, true, verify_mode, verified, bad, dump);
+}
