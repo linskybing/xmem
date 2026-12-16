@@ -14,7 +14,9 @@
 // Each batch checks that the cache's SSD_WRITES counter did not move, and stops otherwise.
 //
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
-//      at least BATCH x R), XMEM_QUEUES.
+//      at least 2 x BATCH x R), XMEM_QUEUES. No L2 (host-RAM tier): payload never passes through host RAM.
+// Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
+// barrier and there is no L2 page held in place (Cursor); errors stop the run (a timed-out queue is dead).
 // Stage columns: search as V0; pages 0 (no host plan); read = fetch + flush + exact re-rank (all on the GPU);
 // rerank = the top 10 back to the host. pages = pages read from the SSD in the batch.
 #pragma once
@@ -98,7 +100,9 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     if (!verify_mode.empty()) throw std::runtime_error("xcache: VSEARCH_VERIFY is not supported (the end check runs)");
     const uint64_t page0 = s.first / PAGE, dpages = l.pages(ntotal);
     const uint64_t n1 = xmem::env_u64("VSEARCH_CACHE_PAGES", std::min<uint64_t>(dpages, 1ull << 20), 1, UINT32_MAX);
-    if (n1 < s.cap) throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least BATCH x R (a batch's pages at once)");
+    // docs/design.md, Cursor: L1 needs more slots than the distinct pages that lanes holding cursors keep (up to
+    // BATCH x R at once here); twice that leaves the clock room to find free slots.
+    if (n1 < 2 * s.cap) throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least 2 x BATCH x R");
     xmem::device hw(uint32_t(n1), 0, page0 + dpages, nullptr, s.o);
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
     const xmem::cache& c = hw.get();
