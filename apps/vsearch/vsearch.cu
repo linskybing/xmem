@@ -1,6 +1,6 @@
 // Vector search with the full vectors on a drive: FAISS GPU IVF-PQ gives each query's top R candidates, the pages that
 // hold them are read into VRAM by one read path (the arm), and an exact float32 re-rank keeps the 10 nearest. Batches
-// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring or gpu batches in flight (gpu: opt/pipeline_gpu.cuh,
+// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring, gpu or xcache batches in flight (gpu: opt/pipeline_gpu.cuh,
 // VSEARCH_FAISS_SYNC=stream|device, stream by default).
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
@@ -384,7 +384,8 @@ static int run(int argc, char** argv)
     const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
     if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
     const bool pipelined = depth == "2";
-    if (pipelined && s.arm != "uring" && s.arm != "gpu") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring or gpu arm");
+    if (pipelined && s.arm != "uring" && s.arm != "gpu" && s.arm != "xcache")
+        throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring, gpu or xcache arm");
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
@@ -410,7 +411,7 @@ static int run(int argc, char** argv)
         throw std::runtime_error("VSEARCH_RESULT_DUMP requires a scored run");
 
     if (pipelined && synth) throw std::runtime_error("VSEARCH_PIPELINE=2 requires scored search");
-    if (s.arm == "xcache" && (synth || pipelined)) throw std::runtime_error("xcache: scored runs, VSEARCH_PIPELINE=1");
+    if (s.arm == "xcache" && synth) throw std::runtime_error("xcache: scored runs only (no VSEARCH_SYNTH)");
     const primary_context ctx;
     std::unique_ptr<faiss::Index> cpu;
     if (!synth) cpu.reset(allocation_stage("CPU FAISS index loading", 0, false,
@@ -443,7 +444,8 @@ static int run(int argc, char** argv)
         check_rt(cudaMemcpy(d_q.ptr, queries.v.data(), queries.v.size() * 4, cudaMemcpyHostToDevice), "queries to VRAM");
     }
     if (s.arm == "xcache")  // opt/xcache.cuh: the xmem page cache under the re-rank
-        return run_xcache(s, l, ntotal, queries, gt, *index, d_q.ptr, b, r, warm, batches, nprobe, qps, tol, verify_mode, dump_path);
+        return run_xcache(s, l, ntotal, queries, gt, *index, d_q.ptr, b, r, warm, batches, nprobe, qps, tol, verify_mode, dump_path,
+                          pipelined, res->getDefaultStream(0));
     if (pipelined) {
         const double interval = qps > 0 ? double(b) * 1e3 / qps : 0;
         if (!std::isfinite(interval * batches)) throw std::runtime_error("pipeline arrival interval is too large");
