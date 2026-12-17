@@ -14,7 +14,7 @@
 // Each batch checks that the cache's SSD_WRITES counter did not move, and stops otherwise.
 //
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
-//      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (0: one per candidate), VSEARCH_READ_PRIORITY
+//      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (2048; 0: one per candidate), VSEARCH_READ_PRIORITY
 //      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh). No L2 (host-RAM tier): payload never
 //      passes through host RAM.
 // Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
@@ -114,9 +114,12 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     const xmem::cache& c = hw.get();
     const bool two_pass = hw.needs_p2p_flush();
     const unsigned per_page = unsigned(l.per_page), record = unsigned(l.record), threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
-    // VSEARCH_FETCH_THREADS: threads of the fetch kernel (0: one per candidate). Each keeps one page read in flight, and
-    // the SSD saturates near 256 in flight (ssd io), so a few hundred leave the SMs to FAISS; the kernel strides.
-    const uint64_t fetch_env = xmem::env_u64("VSEARCH_FETCH_THREADS", 0, 0, 1u << 20);
+    // VSEARCH_FETCH_THREADS: threads of the fetch kernel (default 2048; 0: one per candidate); the kernel strides. Each
+    // thread keeps one page read in flight, with the cache's lookup and slot work around it, so the SSD needs more
+    // threads than raw reads do (ssd io saturates near 256); but one per candidate (about 6,000 at B=100, R=60) holds
+    // SMs that FAISS's GEMM needs (nsys, 12/17). Measured 12/17: 2048 best at 10M and 100M, 3072 equal at 100M, 4096
+    // slows the search past the read.
+    const uint64_t fetch_env = xmem::env_u64("VSEARCH_FETCH_THREADS", 2048, 0, 1u << 20);
     const unsigned fetch_blocks = unsigned((std::min<uint64_t>(s.cap, fetch_env ? fetch_env : s.cap) + 127) / 128);
     fprintf(stderr, "vsearch: xcache cache_pages=%llu dataset_pages=%llu two_pass=%d fetch_threads=%u read_priority=%s\n",
             (unsigned long long) n1, (unsigned long long) dpages, int(two_pass), fetch_blocks * 128,
