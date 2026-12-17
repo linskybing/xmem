@@ -181,48 +181,66 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             if (cnt[0]) throw std::runtime_error("xcache: " + std::to_string(cnt[0]) + " pages not read");
             return cnt[1];
         };
+        // Batch k's results and candidates go to pinned host memory on xs ahead of batch k + 1's fetch, so that fetch is
+        // sent as soon as batch k's re-rank ends and the SSD does not wait for the host's bookkeeping (nsys, 12/17:
+        // 0.28 ms per batch between a re-rank and the next fetch). The copies run first in stream order: rerank k + 1
+        // cannot overwrite d_top before they end; search k + 2 (which writes dc[k % 2]) waits for them on the host.
+        auto h_cand = pipeline_pinned<int64_t>("xcache host candidates", s.cap);
+        auto h_top = pipeline_pinned<int64_t>("xcache host result IDs", b * K);
+        auto h_top_d = pipeline_pinned<float>("xcache host result distances", b * K);
+        xmem::arbiter::EventGuard copied(CU_EVENT_DISABLE_TIMING);
         // One phase (warm-up, then measurement), drained at its end, as pipeline_cuda.cuh's phases.
         auto phase = [&](uint64_t a, uint64_t e) {
-            double start_k = now_ms();
+            if (a >= e) return;  // VSEARCH_WARM=0: no warm-up phase (nothing may be left in flight)
+            double start[2] = {0, 0}, t_read[2] = {0, 0};  // per batch slot: its search launch, its fetch launch
+            start[a % 2] = now_ms();
             search(a);
+            check_rt(cudaStreamSynchronize(faiss_stream), "FAISS search");
+            check_rt(xmem::counters(c, before), "xcache counters");
+            t_read[a % 2] = now_ms();
+            fetch(a);
+            if (a + 1 < e) {  // runs on the GPU while batch a's pages arrive
+                start[(a + 1) % 2] = now_ms();
+                search(a + 1);
+            }
             for (uint64_t k = a; k < e; k++) {
-                check_rt(cudaStreamSynchronize(faiss_stream), "FAISS search");  // batch k's candidates are ready
-                float search_ms = 0;
-                xmem::arbiter::check_cu(cuEventElapsedTime(&search_ms, e0[k % 2].e, e1[k % 2].e), "xcache search time");
-                check_rt(xmem::counters(c, before), "xcache counters");
-                const double t_read = now_ms();
-                fetch(k);
-                double start_next = 0;
-                if (k + 1 < e) {  // runs on the GPU while batch k's pages arrive
-                    start_next = now_ms();
-                    search(k + 1);
-                }
-                for (unsigned attempt = 0; finish(k); attempt++) {     // a page evicted before its re-rank: again
+                for (unsigned attempt = 0; finish(k); attempt++) {  // a page evicted before its re-rank: again
                     if (attempt == 3) throw std::runtime_error("xcache: pages still missing after 4 attempts (cache too small?)");
                     retries++;
                     fetch(k);
                 }
                 const double t3 = now_ms();
-                check_rt(cudaMemcpyAsync(top.data(), d_top.ptr, b * K * 8, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
-                check_rt(cudaMemcpyAsync(top_d.data(), d_top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
-                check_rt(cudaStreamSynchronize(xs), "top 10 to the host");
+                check_rt(xmem::counters(c, after), "xcache counters");  // batch k's reads only: k + 1's fetch is not sent yet
+                float search_ms = 0;
+                xmem::arbiter::check_cu(cuEventElapsedTime(&search_ms, e0[k % 2].e, e1[k % 2].e), "xcache search time");
+                check_rt(cudaMemcpyAsync(h_top.ptr, d_top.ptr, b * K * 8, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
+                check_rt(cudaMemcpyAsync(h_top_d.ptr, d_top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
+                check_rt(cudaMemcpyAsync(h_cand.ptr, dc[k % 2], s.cap * 8, cudaMemcpyDeviceToHost, xs), "candidates (scoring)");
+                xmem::arbiter::check_cu(cuEventRecord(copied.e, xs_guard.s), "xcache copies event");
+                if (k + 1 < e) {
+                    check_rt(cudaStreamSynchronize(faiss_stream), "FAISS search");  // batch k + 1's candidates are ready
+                    t_read[(k + 1) % 2] = now_ms();
+                    fetch(k + 1);  // the SSD reads batch k + 1 while the host finishes batch k
+                }
+                xmem::arbiter::check_cu(cuEventSynchronize(copied.e), "top 10 and candidates to the host");
                 const double t4 = now_ms();
-                check_rt(xmem::counters(c, after), "xcache counters");
                 if (const unsigned err = xmem::error(c)) throw std::runtime_error("xcache: cache error " + std::to_string(err));
                 if (after[xmem::SSD_WRITES] != before[xmem::SSD_WRITES])
                     throw std::runtime_error("xcache: the cache wrote to the SSD (it must only read); stopped");
-                // Not timed, as in the sequential loop: the candidates for recall.
-                check_rt(cudaMemcpyAsync(cand.data(), dc[k % 2], s.cap * 8, cudaMemcpyDeviceToHost, xs), "candidates (scoring)");
-                check_rt(cudaStreamSynchronize(xs), "candidates (scoring)");
                 if (k >= warm || dump) {
-                    const score sum = collect_score(queries, gt, dump, k, k < warm, b, r, tol, cand.data(), top.data(), top_d.data());
+                    const score sum = collect_score(queries, gt, dump, k, k < warm, b, r, tol, h_cand.ptr, h_top.ptr, h_top_d.ptr);
                     if (k >= warm) {
                         const uint64_t reads = after[xmem::SSD_READS] - before[xmem::SSD_READS];
-                        const double times[4] = {double(search_ms), 0, t3 - t_read, t4 - t3};
-                        metrics.record(k - warm, start_k, start_k, t4, times, reads, reads * PAGE, 0, sum, b, true);
+                        const double times[4] = {double(search_ms), 0, t3 - t_read[k % 2], t4 - t3};
+                        metrics.record(k - warm, start[k % 2], start[k % 2], t4, times, reads, reads * PAGE, 0, sum, b, true);
                     }
                 }
-                start_k = start_next;
+                std::copy(h_cand.ptr, h_cand.ptr + s.cap, cand.begin());  // the end check reads the last batch's
+                std::copy(after, after + 4, before);                      // batch k + 1's reads count from here
+                if (k + 2 < e) {  // dc[k % 2] is free: its copy has ended
+                    start[k % 2] = now_ms();
+                    search(k + 2);
+                }
             }
         };
         phase(0, warm);
