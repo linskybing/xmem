@@ -5,7 +5,9 @@
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
 //                            several drives, each holding the same range (replicated layout, pages.h drive_of): arms
-//                            uring and arb read page p from drive p % N; vram loads from the first
+//                            uring and arb read page p from drive p % N; vram loads from the first;
+//                            VSEARCH_FIRSTS=F0,F1,...: that range at a different offset on each drive (F0 = FIRST;
+//                            arms uring and xcache)
 //                            (VSEARCH_FILE=PATH: of that regular file instead, arms vram, uring and skip)
 // ARM (only the read phase differs; the self-test is `vsearch_host --selftest`):
 //   vram   all vectors in VRAM, loaded before the run           uring  io_uring O_DIRECT into pinned host RAM + copy
@@ -119,6 +121,7 @@ struct setup {  // what the readers are made from
     std::vector<std::string> dev;         // the drives' block devices (or one regular file)
     std::vector<xmem::namespace_info> ns;  // the same order
     uint64_t first, len, cap;
+    std::vector<uint64_t> firsts;  // each drive's FIRST, the same order (VSEARCH_FIRSTS; else FIRST on every drive)
 };
 
 static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint64_t ntotal)
@@ -134,7 +137,7 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (s.arm == "uring") {
         uring_reader::knobs k{depth, unsigned(xmem::env_u64("VSEARCH_RINGS", 1, 1, 256)), xmem::env_u64("VSEARCH_IOPOLL", 0, 0, 1) == 1,
                               xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1) == 1, xmem::env_u64("VSEARCH_FIXED", 1, 0, 1) == 1};
-        return std::make_unique<uring_reader>(s.dev, s.first, s.cap, k, chunk, how, l);
+        return std::make_unique<uring_reader>(s.dev, s.firsts, s.cap, k, chunk, how, l);
     }
     if (s.arm == "arb" || s.arm == "arbz") {
         const std::vector<std::string> sock = xmem::env_list("ARB_SOCK", xmem::DRIVES);
@@ -197,7 +200,7 @@ static int check(const int64_t* cand, const uint64_t* off, const char* base, pla
         }
         check_rt(cudaMemcpy(got.data(), base + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
         const uint64_t pg = l.page_of(uint64_t(cand[c]));
-        bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
+        bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.firsts[drive_of(pg, from)] + pg * PAGE)) != ssize_t(PAGE) ||
                memcmp(page.get() + uint64_t(cand[c]) % l.per_page * l.record, got.data(), l.record);
     }
     return bad;
@@ -257,7 +260,7 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
             continue;
         }
         const uint64_t id = uint64_t(cand[c]), pg = id / per_page;
-        const uint64_t at = s.first + pg * PAGE + (id % per_page) * record;
+        const uint64_t at = s.firsts[pg % drives] + pg * PAGE + (id % per_page) * record;
         ssize_t n;
         do { n = pread(fd[pg % drives].fd, expected.data(), record, off_t(at)); } while (n < 0 && errno == EINTR);
         if (n < 0) { ++v.failed_reads; continue; }
@@ -398,9 +401,22 @@ static int run(int argc, char** argv)
             s.dev.push_back("/dev/" + parts[d]);
         }
     }
-    for (size_t d = 0; d < s.dev.size(); d++)
-        if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns[d].bytes || s.first + s.len > uint64_t(std::numeric_limits<off_t>::max()))
-            throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev[d]);
+    // VSEARCH_FIRSTS=F0,F1,...: the replicated layout at a different offset on each drive of XMEM_PART (the first must be
+    // FIRST). Only the arms that read every drive at its own offset (uring, xcache) accept offsets that differ.
+    if (const std::vector<std::string> fs = xmem::env_list("VSEARCH_FIRSTS", xmem::DRIVES); !fs.empty()) {
+        for (const std::string& f : fs) s.firsts.push_back(xmem::u64_in(f, "VSEARCH_FIRSTS"));
+        if (s.firsts.size() != s.dev.size()) throw std::runtime_error("VSEARCH_FIRSTS: one offset per drive of XMEM_PART");
+        if (s.firsts[0] != s.first) throw std::runtime_error("VSEARCH_FIRSTS: the first offset must equal FIRST");
+        if (std::any_of(s.firsts.begin(), s.firsts.end(), [&](uint64_t f) { return f != s.first; }) && s.arm != "uring" && s.arm != "xcache")
+            throw std::runtime_error("VSEARCH_FIRSTS with different offsets: arms uring and xcache only");
+    } else {
+        s.firsts.assign(s.dev.size(), s.first);
+    }
+    for (size_t d = 0; d < s.dev.size(); d++) {
+        const uint64_t f = s.firsts[d];
+        if (f % PAGE || s.len % PAGE || f + s.len < f || f + s.len > s.ns[d].bytes || f + s.len > uint64_t(std::numeric_limits<off_t>::max()))
+            throw std::runtime_error("FIRST (VSEARCH_FIRSTS) and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev[d]);
+    }
     const uint64_t synth = xmem::env_u64("VSEARCH_SYNTH", 0, 0, 1u << 18), warm = xmem::env_u64("VSEARCH_WARM", 2, 0, 1u << 20);
     const uint64_t batches = xmem::env_u64("VSEARCH_BATCHES", 10, 1, 1u << 20), nprobe = xmem::env_u64("VSEARCH_NPROBE", 128, 1, 2048);
     const double qps = xmem::env_f64("VSEARCH_QPS", 0, 0), tol = xmem::env_f64("VSEARCH_TOL", 1e-5, 0);

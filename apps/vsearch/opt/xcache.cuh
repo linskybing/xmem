@@ -16,8 +16,8 @@
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
 //      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (2048; 0: one per candidate), VSEARCH_READ_PRIORITY
 //      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh). No L2 (host-RAM tier): payload never
-//      passes through host RAM. XMEM_PART=A,B,...: several drives, each holding the whole range at the same offset
-//      (vsearch's replicated layout); data page p is read from drive p % N (xcache_page).
+//      passes through host RAM. XMEM_PART=A,B,...: several drives, each holding the whole range (vsearch's replicated
+//      layout), at FIRST or at its own offset (VSEARCH_FIRSTS); page r of the range is read from drive r % N (xcache_page).
 // Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
 // barrier and there is no L2 page held in place (Cursor); errors stop the run (a timed-out queue is dead).
 // Stage columns: search as V0; pages 0 (no host plan); read = fetch + flush + exact re-rank (all on the GPU);
@@ -31,28 +31,36 @@
 // Build guard, as opt/pipeline_gpu.cuh: no gpu-hang fix (xmem::mmio_store), no build (~/README.md Safety Rules).
 __device__ inline void xcache_requires_hang_fix(volatile uint32_t* p) { xmem::mmio_store(p, 0); }
 
-// Several drives (XMEM_PART=A,B,...): vsearch's replicated layout, every drive holding the whole range at the same
-// offset (pages.h drive_of). The cache stripes its logical page q over nd drives (drive q % nd, page q / nd of it:
-// nvme_backend.cuh), so data page p (from the partition's start) is cache page q = p * nd + p % nd: drive p % nd, its
-// page p. One drive: q = p.
-__host__ __device__ inline uint64_t xcache_page(uint64_t p, uint32_t nd) { return p * nd + p % nd; }
+// Several drives (XMEM_PART=A,B,...): vsearch's replicated layout, every drive holding the whole range, each at its own
+// offset (VSEARCH_FIRSTS; pages.h drive_of). Page r of the range is read from drive d = r % nd (as uring), at that
+// drive's page page0[d] + r. The cache stripes its logical page q over nd drives (drive q % nd, page q / nd of it:
+// nvme_backend.cuh), so that page is cache page q = (page0[d] + r) * nd + d. One drive: q = page0 + r, as before.
+struct xcache_map {
+    uint64_t page0[xmem::DRIVES];  // FIRST / 4096 of each drive
+    uint32_t nd;
+};
+__host__ __device__ inline uint64_t xcache_page(const xcache_map& m, uint64_t r)
+{
+    const uint32_t d = uint32_t(r % m.nd);
+    return (m.page0[d] + r) * m.nd + d;
+}
 
 // Every candidate's page into the cache (L1); its data are not read here. failed: pages the warp gave up on.
-__global__ void xcache_fetch(xmem::cache c, const int64_t* cand, uint64_t n, uint64_t page0, unsigned per_page,
+__global__ void xcache_fetch(xmem::cache c, const int64_t* cand, uint64_t n, xcache_map m, unsigned per_page,
                              unsigned long long* failed)
 {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += uint64_t(gridDim.x) * blockDim.x) {
         const int64_t v = cand[i];
         if (v < 0) continue;
         xmem::cursor cur(c);
-        if (!cur.page<float>(xcache_page(page0 + uint64_t(v) / per_page, c.dev.nd) * (PAGE / sizeof(float)))) atomicAdd(failed, 1ull);
+        if (!cur.page<float>(xcache_page(m, uint64_t(v) / per_page) * (PAGE / sizeof(float)))) atomicAdd(failed, 1ull);
     }  // each lane's cursor lets its page go here
 }
 
 // rerank (vsearch.cu) with each vector found through the cache. FETCH: cursor::page (reads a missing page); else
 // try_page (L1 only), and a miss is counted in missed. Same arithmetic and selection as rerank, so the same results.
 template <bool FETCH>
-__global__ void xcache_rerank(xmem::cache c, const float* q, unsigned dim, const int64_t* cand, unsigned r, uint64_t page0,
+__global__ void xcache_rerank(xmem::cache c, const float* q, unsigned dim, const int64_t* cand, unsigned r, xcache_map m,
                               unsigned per_page, unsigned record, int64_t* top, float* top_d, unsigned long long* missed)
 {
     extern __shared__ int64_t sm[];  // r ids, r distances, r taken flags
@@ -66,7 +74,7 @@ __global__ void xcache_rerank(xmem::cache c, const float* q, unsigned dim, const
         float s = INFINITY;
         if (v >= 0) {
             xmem::cursor cur(c);
-            const uint64_t idx = xcache_page(page0 + uint64_t(v) / per_page, c.dev.nd) * (PAGE / sizeof(float));
+            const uint64_t idx = xcache_page(m, uint64_t(v) / per_page) * (PAGE / sizeof(float));
             const float* pg = FETCH ? cur.page<float>(idx) : cur.try_page<float>(idx);
             if (pg) {
                 const float* vec = pg + uint64_t(v) % per_page * (record / sizeof(float));
@@ -91,14 +99,14 @@ __global__ void xcache_rerank(xmem::cache c, const float* q, unsigned dim, const
 }
 
 // The end check: up to n vectors copied out of the cache (lane i: id[i]), for a comparison with the drive's bytes.
-__global__ void xcache_gather(xmem::cache c, const int64_t* ids, unsigned n, uint64_t page0, unsigned per_page,
+__global__ void xcache_gather(xmem::cache c, const int64_t* ids, unsigned n, xcache_map m, unsigned per_page,
                               unsigned record, char* out, unsigned long long* missed)
 {
     const unsigned i = threadIdx.x;
     if (i >= n) return;
     xmem::cursor cur(c);
     const uint64_t v = uint64_t(ids[i]);
-    const float* pg = cur.try_page<float>(xcache_page(page0 + v / per_page, c.dev.nd) * (PAGE / sizeof(float)));
+    const float* pg = cur.try_page<float>(xcache_page(m, v / per_page) * (PAGE / sizeof(float)));
     if (!pg) { atomicAdd(missed, 1ull); return; }
     const char* src = reinterpret_cast<const char*>(pg) + v % per_page * record;
     for (unsigned j = 0; j < record; j++) out[size_t(i) * record + j] = src[j];
@@ -111,13 +119,21 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
 {
     if (s.dev.empty()) throw std::runtime_error("xcache: XMEM_PART names no drive");
     if (!verify_mode.empty()) throw std::runtime_error("xcache: VSEARCH_VERIFY is not supported (the end check runs)");
-    const uint64_t page0 = s.first / PAGE, dpages = l.pages(ntotal);
+    const uint64_t dpages = l.pages(ntotal);
     const uint64_t n1 = xmem::env_u64("VSEARCH_CACHE_PAGES", std::min<uint64_t>(dpages, 1ull << 20), 1, UINT32_MAX);
     // docs/design.md, Cursor: L1 needs more slots than the distinct pages that lanes holding cursors keep (up to
     // BATCH x R at once here); twice that leaves the clock room to find free slots.
     if (n1 < 2 * s.cap) throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least 2 x BATCH x R");
-    const uint32_t nd = uint32_t(s.dev.size());  // cache pages: data page p is xcache_page(p, nd) < (page0 + dpages) * nd
-    xmem::device hw(uint32_t(n1), 0, (page0 + dpages) * nd, nullptr, s.o);
+    const uint32_t nd = uint32_t(s.dev.size());
+    if (nd > xmem::DRIVES || s.firsts.size() != nd) throw std::runtime_error("xcache: one FIRST per drive, at most xmem::DRIVES drives");
+    xcache_map xm{};  // each drive's first page; cache pages below max (page0[d] + dpages) * nd (xcache_page)
+    xm.nd = nd;
+    uint64_t cache_pages = 0;
+    for (uint32_t d = 0; d < nd; d++) {
+        xm.page0[d] = s.firsts[d] / PAGE;
+        cache_pages = std::max(cache_pages, (xm.page0[d] + dpages) * nd);
+    }
+    xmem::device hw(uint32_t(n1), 0, cache_pages, nullptr, s.o);
     if (hw.get().dev.nd != nd) throw std::logic_error("xcache: the cache's drive count differs from XMEM_PART's");
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
     const xmem::cache& c = hw.get();
@@ -172,9 +188,9 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         auto fetch = [&](uint64_t k) {  // two_pass: the pages into L1; else the fused re-rank
             check_rt(cudaMemsetAsync(d_cnt.ptr, 0, 2 * sizeof(unsigned long long), xs), "xcache clear counters");
             if (two_pass)
-                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, page0, per_page, d_cnt.ptr);
+                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, xm, per_page, d_cnt.ptr);
             else
-                xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                         per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
             check_rt(cudaGetLastError(), "xcache fetch launch");
         };
@@ -183,7 +199,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                 check_rt(cudaStreamSynchronize(xs), "xcache fetch");
                 xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                    CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
-                xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                          per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
                 check_rt(cudaGetLastError(), "xcache re-rank launch");
             }
@@ -281,9 +297,9 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             unsigned long long* cnt = d_cnt2.ptr + 2 * (k % 2);
             check_rt(cudaMemsetAsync(cnt, 0, 2 * sizeof(unsigned long long), xs), "xcache clear counters");
             if (two_pass)
-                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, page0, per_page, cnt);
+                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, xm, per_page, cnt);
             else
-                xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                         per_page, record, d_top.ptr, d_top_d.ptr, cnt + 1);
             check_rt(cudaGetLastError(), "xcache fetch launch");
             xmem::arbiter::check_cu(cuEventRecord(fetched[k % 2].e, xs_guard.s), "xcache fetch event");
@@ -311,7 +327,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                         xmem::arbiter::check_cu(cuEventSynchronize(fetched[k % 2].e), "xcache fetch");
                         xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                            CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
-                        xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                        xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                                  per_page, record, d_top.ptr, d_top_d.ptr, cnt + 1);
                         check_rt(cudaGetLastError(), "xcache re-rank launch");
                     }
@@ -387,15 +403,15 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             unsigned long long cnt[2] = {0, 0};
             check_rt(cudaMemset(d_cnt.ptr, 0, sizeof cnt), "xcache clear counters");
             if (two_pass) {
-                xcache_fetch<<<fetch_blocks, 128>>>(c, d_cand.ptr, s.cap, page0, per_page, d_cnt.ptr);
+                xcache_fetch<<<fetch_blocks, 128>>>(c, d_cand.ptr, s.cap, xm, per_page, d_cnt.ptr);
                 check_rt(cudaGetLastError(), "xcache fetch launch");
                 check_rt(cudaDeviceSynchronize(), "xcache fetch");
                 xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                    CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
-                xcache_rerank<false><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), page0,
+                xcache_rerank<false><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), xm,
                                                                      per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
             } else {
-                xcache_rerank<true><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), page0,
+                xcache_rerank<true><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), xm,
                                                                     per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
             }
             check_rt(cudaGetLastError(), "xcache re-rank launch");
@@ -447,7 +463,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             auto d_out = device_buffer<char>("xcache check vectors", ids.size() * record);
             check_rt(cudaMemcpy(d_ids.ptr, ids.data(), ids.size() * 8, cudaMemcpyHostToDevice), "xcache check ids");
             check_rt(cudaMemset(d_cnt.ptr, 0, 16), "xcache check counters");
-            xcache_gather<<<1, 32>>>(c, d_ids.ptr, unsigned(ids.size()), page0, per_page, record, d_out.ptr, d_cnt.ptr);
+            xcache_gather<<<1, 32>>>(c, d_ids.ptr, unsigned(ids.size()), xm, per_page, record, d_out.ptr, d_cnt.ptr);
             check_rt(cudaGetLastError(), "xcache gather launch");
             check_rt(cudaDeviceSynchronize(), "xcache gather");
             unsigned long long missed = 0;
@@ -459,7 +475,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             bad += int(missed);  // a vector no longer in the cache counts as not checked: bad
             for (size_t i = 0; i < ids.size(); i++) {
                 const uint64_t pg = l.page_of(uint64_t(ids[i]));
-                bad += pread(fd[(page0 + pg) % nd].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
+                bad += pread(fd[pg % nd].fd, page.get(), PAGE, off_t(s.firsts[pg % nd] + pg * PAGE)) != ssize_t(PAGE) ||
                        memcmp(page.get() + uint64_t(ids[i]) % per_page * record, got.data() + i * record, record);
             }
         }

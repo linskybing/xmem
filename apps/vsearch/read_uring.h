@@ -34,10 +34,12 @@ class uring_reader : public reader {
 public:
     struct knobs { unsigned depth = 256, rings = 1; bool iopoll = false, sqpoll = false, fixed = true; };
     struct read_bytes { uint64_t drive, host; };
-    // devs: the drives (or one regular file); first: the range's first byte on each
-    uring_reader(const std::vector<std::string>& devs, uint64_t first, size_t pages, const knobs& k, uint32_t chunk, place how, const layout& l)
-        : st_(pages, chunk, how, l), first_(first), depth_(k.depth)
+    // devs: the drives (or one regular file); firsts: the range's first byte on each, the same order
+    uring_reader(const std::vector<std::string>& devs, const std::vector<uint64_t>& firsts, size_t pages, const knobs& k, uint32_t chunk,
+                 place how, const layout& l)
+        : st_(pages, chunk, how, l), first_(firsts), depth_(k.depth)
     {
+        if (first_.size() != devs.size()) throw std::invalid_argument("uring: one first byte per drive");
         std::vector<int> fds;  // registered in every ring; fd_ closes them
         fd_.reserve(devs.size());
         fds.reserve(devs.size());
@@ -147,8 +149,8 @@ private:
                     break;
                 }
                 const unsigned d = drive_of(p.page[next], fd_.size());
-                if (g.fixed) io_uring_prep_read_fixed(e, int(d), st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE, 0);
-                else io_uring_prep_read(e, int(d), st_.host() + next * PAGE, PAGE, first_ + p.page[next] * PAGE);
+                if (g.fixed) io_uring_prep_read_fixed(e, int(d), st_.host() + next * PAGE, PAGE, first_[d] + p.page[next] * PAGE, 0);
+                else io_uring_prep_read(e, int(d), st_.host() + next * PAGE, PAGE, first_[d] + p.page[next] * PAGE);
                 e->flags |= IOSQE_FIXED_FILE;
                 io_uring_sqe_set_data64(e, next);
             }
@@ -262,7 +264,7 @@ private:
     std::vector<xmem::arbiter::FdGuard> fd_;
     std::vector<std::unique_ptr<ring>> rings_;  // after st_: unregistered before the buffer goes
     std::unique_ptr<worker_pool> pool_;         // destroyed before rings_ in ~uring_reader()
-    uint64_t first_;
+    std::vector<uint64_t> first_;  // per drive
     unsigned depth_;
 };
 
