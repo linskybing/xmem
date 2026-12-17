@@ -32,13 +32,25 @@ trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
 for f in "$app" "$ssd" "$CMP" "$REF10" "$SRC"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
+fail() { echo "STOP: $*"; exit 1; }
+# Every value must come from a command that succeeded: an empty result never counts as a pass.
+[ -e /dev/disk/by-partlabel/xmem-sn850x ] && [ -e /dev/disk/by-partlabel/xmem ] || fail "partition label missing"
 SN=$(basename "$(readlink -f /dev/disk/by-partlabel/xmem-sn850x)")
 XM=$(basename "$(readlink -f /dev/disk/by-partlabel/xmem)")
-SNK=$(lsblk -no PKNAME "/dev/$SN"); XMK=$(lsblk -no PKNAME "/dev/$XM"); ROOT=$(lsblk -no PKNAME "$(findmnt -n -o SOURCE /)")
-SNMNT=$(lsblk -nro MOUNTPOINTS "/dev/$SNK" | tr -d '[:space:]'); XMMNT=$(findmnt -n -S "/dev/$XM")
-echo "xmem-sn850x=$SN (drive $SNK, mounts [$SNMNT])   xmem=$XM (drive $XMK, partition mounted [$XMMNT])   root drive $ROOT"
-[ -n "$SN" ] && [ -n "$XM" ] && [ "$SNK" != "$XMK" ] && [ "$SNK" != "$ROOT" ] && [ -z "$SNMNT" ] && [ -z "$XMMNT" ] ||
-    { echo "STOP: partition checks failed"; exit 1; }
+SNK=$(lsblk -no PKNAME "/dev/$SN") || fail "lsblk /dev/$SN"
+XMK=$(lsblk -no PKNAME "/dev/$XM") || fail "lsblk /dev/$XM"
+RSRC=$(findmnt -n -o SOURCE /) || fail "findmnt /"
+ROOTS=$(lsblk -s -nro NAME,TYPE "$RSRC" | awk '$2=="disk"{print $1}') || fail "lsblk -s $RSRC"  # every disk under / (LVM, dm too)
+SNMNT=$(lsblk -nro MOUNTPOINT "/dev/$SNK") || fail "lsblk mount points of $SNK"
+XMMNT=$(lsblk -nro MOUNTPOINT "/dev/$XM") || fail "lsblk mount point of $XM"
+SNMNT=$(echo "$SNMNT" | tr -d '[:space:]'); XMMNT=$(echo "$XMMNT" | tr -d '[:space:]')
+echo "xmem-sn850x=$SN (drive $SNK, mounts [$SNMNT])   xmem=$XM (drive $XMK, partition mounted [$XMMNT])   root on [$(echo $ROOTS)]"
+for v in SN XM SNK XMK ROOTS; do [ -n "${!v}" ] || fail "$v is empty"; done
+[ -b "/dev/$SNK" ] && [ -b "/dev/$XMK" ] || fail "drives are not block devices"
+[ "$SNK" != "$XMK" ] || fail "the two partitions are on the same drive"
+echo "$ROOTS" | grep -qx "$SNK" && fail "xmem-sn850x is on the root drive"
+[ -z "$SNMNT" ] || fail "a partition of $SNK is mounted"
+[ -z "$XMMNT" ] || fail "the xmem partition is mounted"
 
 COMMON="OMP_NUM_THREADS=2 VSEARCH_PIPELINE=2 VSEARCH_BATCH=100 VSEARCH_R=60 VSEARCH_NPROBE=128 VSEARCH_QPS=0 VSEARCH_DEPTH=256 VSEARCH_CHUNK=1024 VSEARCH_FIXED=0 XMEM_QUEUES=8"
 M10="VSEARCH_INDEX=$D/deep10M.ivf65536_pq32.faissindex VSEARCH_QUERIES=$D/query.public.10K.fbin VSEARCH_GT=$D/gt10M-top100.bin"
@@ -76,7 +88,8 @@ sudo cmp -n $LEN -i $F_XM:0 "/dev/$XM" "$SRC" || { echo "STOP: xmem copy differs
 echo "both identical"
 
 echo "== A1. GPU-issued reads on the xmem partition (ssd io, batch doorbells, read only, inside the senior's 10M)"
-for cfg in "32 5" "256 10"; do
+# 504 = XMEM_QUEUES (8) x 63 ids: the most reads xcache can keep in flight on one drive, whatever VSEARCH_FETCH_THREADS
+for cfg in "32 5" "256 10" "504 10"; do
     set -- $cfg
     line=$(sudo timeout 60 env XMEM_PART="$XM" XMEM_QUEUES=8 XMEM_IO_BELL=batch "$ssd" io "$1" "$2" $F_XM $LEN 1 2>&1 | tail -1)
     echo "xmem depth $1: $line"

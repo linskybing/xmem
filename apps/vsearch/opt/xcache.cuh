@@ -133,6 +133,13 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         xm.page0[d] = s.firsts[d] / PAGE;
         cache_pages = std::max(cache_pages, (xm.page0[d] + dpages) * nd);
     }
+    // The cache's logical range covers the largest offset on every drive, so xmem::device asks each partition to hold
+    // max(FIRST) + LEN, not only its own FIRST + LEN: say so here, before the device's own, vaguer refusal. (Fine for
+    // DEEP10M at 0 and 8 GiB; a 100M layout with far-apart offsets would need the drives' bases shifted instead.)
+    const uint64_t max_first = *std::max_element(s.firsts.begin(), s.firsts.end());
+    for (uint32_t d = 0; d < nd; d++)
+        if (max_first + s.len > s.ns[d].bytes)
+            throw std::runtime_error("xcache: with VSEARCH_FIRSTS every drive must hold max(FIRST) + LEN; " + s.dev[d] + " is smaller");
     xmem::device hw(uint32_t(n1), 0, cache_pages, nullptr, s.o);
     if (hw.get().dev.nd != nd) throw std::logic_error("xcache: the cache's drive count differs from XMEM_PART's");
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");

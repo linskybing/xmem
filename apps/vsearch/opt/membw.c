@@ -43,10 +43,19 @@ static void* work(void* arg)
         const struct timespec d = {0, 1000000};
         nanosleep(&d, NULL);
     }
+    // Copied in 4 MiB chunks, counted per chunk: a 100 ms sample sees the bytes as they move, not whole 256 MiB copies.
+    const size_t chunk = len < (4u << 20) ? len : (4u << 20);
     while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
-        memcpy(b, a, len);
-        memcpy(a, b, len);
-        atomic_fetch_add_explicit(&bytes, 4ull * len, memory_order_relaxed);  // two copies, each len read + len written
+        for (size_t o = 0; o < len && !atomic_load_explicit(&stop, memory_order_relaxed); o += chunk) {
+            const size_t n = len - o < chunk ? len - o : chunk;
+            memcpy(b + o, a + o, n);
+            atomic_fetch_add_explicit(&bytes, 2ull * n, memory_order_relaxed);  // n read + n written
+        }
+        for (size_t o = 0; o < len && !atomic_load_explicit(&stop, memory_order_relaxed); o += chunk) {
+            const size_t n = len - o < chunk ? len - o : chunk;
+            memcpy(a + o, b + o, n);
+            atomic_fetch_add_explicit(&bytes, 2ull * n, memory_order_relaxed);
+        }
     }
     free(a);
     free(b);

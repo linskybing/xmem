@@ -250,9 +250,10 @@ Ring 透過 `io_uring_queue_init_params()` 與 `io_uring_register_files()` 初�
 `read()` 呼叫 `st_.begin(p)`，再由 `slice()` 依 Queue Depth 提交 4 KiB Reads。
 
 ```cpp
-// Plain-read path (fixed mode uses io_uring_prep_read_fixed)
+// Plain-read path (fixed mode uses io_uring_prep_read_fixed); first_[d]: drive d's
+// offset (FIRST on every drive, or VSEARCH_FIRSTS when the copies sit at different offsets)
 io_uring_prep_read(e, int(d), st_.host() + next * PAGE,
-                   PAGE, first_ + p.page[next] * PAGE);
+                   PAGE, first_[d] + p.page[next] * PAGE);
 e->flags |= IOSQE_FIXED_FILE;
 io_uring_sqe_set_data64(e, next);
 ```
