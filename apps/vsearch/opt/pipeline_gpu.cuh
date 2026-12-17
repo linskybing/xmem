@@ -15,6 +15,26 @@
 // xmem::mmio_store; an unpatched tree has no such function, so this file does not compile against it.
 __device__ inline void gpu_pipe_requires_hang_fix(volatile uint32_t* p) { xmem::mmio_store(p, 0); }
 
+// VSEARCH_READ_PRIORITY: high (default) creates the read stream (gpu V2) and the cache stream (xcache V2) at the
+// context's greatest priority, so their pending blocks reach SMs before FAISS's; normal: the default priority, for A/B.
+// A priority orders blocks waiting for an SM only: running blocks are not preempted and warps within an SM are not.
+inline bool read_priority_high()
+{
+    const std::string p = xmem::env_str("VSEARCH_READ_PRIORITY", "high");
+    if (p != "high" && p != "normal") throw std::runtime_error("VSEARCH_READ_PRIORITY must be high or normal");
+    return p == "high";
+}
+
+inline xmem::arbiter::StreamGuard read_stream(bool high)
+{
+    int least = 0, greatest = 0;
+    xmem::arbiter::check_cu(cuCtxGetStreamPriorityRange(&least, &greatest), "stream priority range");
+    xmem::arbiter::StreamGuard g;
+    xmem::arbiter::check_cu(cuStreamCreateWithPriority(&g.s, CU_STREAM_NON_BLOCKING, high ? greatest : least),
+                            "read stream");
+    return g;
+}
+
 __global__ void gpu_pipe_reads(xmem::cache c, const uint64_t* page, uint64_t n, unsigned depth, uint64_t page0,
                                uint64_t slot0, unsigned long long* failed)
 {
@@ -39,7 +59,7 @@ public:
                   pipeline_pinned<uint64_t>("gpu pipeline host page list 1", cap)},
           d_failed_(device_buffer<unsigned long long>("gpu pipeline device failure count", 1)),
           h_failed_(pipeline_pinned<unsigned long long>("gpu pipeline host failure count", 1)),
-          stream_(CU_STREAM_NON_BLOCKING), done_(CU_EVENT_DISABLE_TIMING)
+          stream_(read_stream(read_priority_high())), done_(CU_EVENT_DISABLE_TIMING)
     {
         if (2 * cap > UINT32_MAX) throw std::runtime_error("gpu pipeline: 2 x BATCH x R slots must fit 32 bits");
         if (xmem::page_bytes(hw_.get()) != PAGE) throw std::runtime_error("gpu: XMEM_PAGE must be 4096");
@@ -133,7 +153,8 @@ public:
 
     int run()
     {
-        fprintf(stderr, "vsearch: pipeline_depth=2 arm=gpu faiss_sync=%s\n", device_sync_ ? "device" : "stream");
+        fprintf(stderr, "vsearch: pipeline_depth=2 arm=gpu faiss_sync=%s read_priority=%s\n", device_sync_ ? "device" : "stream",
+                read_priority_high() ? "high" : "normal");
         pipeline_schedule schedule(2);
         try {
             run_pipeline_phase(schedule, cfg_.warm, 0, 0, *this);

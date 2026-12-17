@@ -14,7 +14,9 @@
 // Each batch checks that the cache's SSD_WRITES counter did not move, and stops otherwise.
 //
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
-//      at least 2 x BATCH x R), XMEM_QUEUES. No L2 (host-RAM tier): payload never passes through host RAM.
+//      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (0: one per candidate), VSEARCH_READ_PRIORITY
+//      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh). No L2 (host-RAM tier): payload never
+//      passes through host RAM.
 // Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
 // barrier and there is no L2 page held in place (Cursor); errors stop the run (a timed-out queue is dead).
 // Stage columns: search as V0; pages 0 (no host plan); read = fetch + flush + exact re-rank (all on the GPU);
@@ -112,8 +114,13 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     const xmem::cache& c = hw.get();
     const bool two_pass = hw.needs_p2p_flush();
     const unsigned per_page = unsigned(l.per_page), record = unsigned(l.record), threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
-    fprintf(stderr, "vsearch: xcache cache_pages=%llu dataset_pages=%llu two_pass=%d\n",
-            (unsigned long long) n1, (unsigned long long) dpages, int(two_pass));
+    // VSEARCH_FETCH_THREADS: threads of the fetch kernel (0: one per candidate). Each keeps one page read in flight, and
+    // the SSD saturates near 256 in flight (ssd io), so a few hundred leave the SMs to FAISS; the kernel strides.
+    const uint64_t fetch_env = xmem::env_u64("VSEARCH_FETCH_THREADS", 0, 0, 1u << 20);
+    const unsigned fetch_blocks = unsigned((std::min<uint64_t>(s.cap, fetch_env ? fetch_env : s.cap) + 127) / 128);
+    fprintf(stderr, "vsearch: xcache cache_pages=%llu dataset_pages=%llu two_pass=%d fetch_threads=%u read_priority=%s\n",
+            (unsigned long long) n1, (unsigned long long) dpages, int(two_pass), fetch_blocks * 128,
+            read_priority_high() ? "high" : "normal");
 
     auto d_cand = device_buffer<int64_t>("xcache d_cand", s.cap);
     auto d_dist = device_buffer<float>("xcache d_dist", s.cap);
@@ -132,7 +139,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     if (pipelined) {  // VSEARCH_PIPELINE=2: batch k+1's FAISS search (FAISS's stream) overlaps batch k's fetch (stream xs)
         if (qps > 0) throw std::runtime_error("xcache: VSEARCH_PIPELINE=2 runs closed loop (VSEARCH_QPS=0)");
         fprintf(stderr, "vsearch: xcache pipeline_depth=2\n");
-        xmem::arbiter::StreamGuard xs_guard(CU_STREAM_NON_BLOCKING);
+        xmem::arbiter::StreamGuard xs_guard = read_stream(read_priority_high());
         const auto xs = reinterpret_cast<cudaStream_t>(xs_guard.s);
         const auto fs = reinterpret_cast<CUstream>(faiss_stream);
         auto d_cand1 = device_buffer<int64_t>("xcache d_cand (second)", s.cap);
@@ -153,7 +160,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         auto fetch = [&](uint64_t k) {  // two_pass: the pages into L1; else the fused re-rank
             check_rt(cudaMemsetAsync(d_cnt.ptr, 0, 2 * sizeof(unsigned long long), xs), "xcache clear counters");
             if (two_pass)
-                xcache_fetch<<<unsigned((s.cap + 127) / 128), 128, 0, xs>>>(c, dc[k % 2], s.cap, page0, per_page, d_cnt.ptr);
+                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, page0, per_page, d_cnt.ptr);
             else
                 xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
                                                                         per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
@@ -240,7 +247,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             unsigned long long cnt[2] = {0, 0};
             check_rt(cudaMemset(d_cnt.ptr, 0, sizeof cnt), "xcache clear counters");
             if (two_pass) {
-                xcache_fetch<<<unsigned((s.cap + 127) / 128), 128>>>(c, d_cand.ptr, s.cap, page0, per_page, d_cnt.ptr);
+                xcache_fetch<<<fetch_blocks, 128>>>(c, d_cand.ptr, s.cap, page0, per_page, d_cnt.ptr);
                 check_rt(cudaGetLastError(), "xcache fetch launch");
                 check_rt(cudaDeviceSynchronize(), "xcache fetch");
                 xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
