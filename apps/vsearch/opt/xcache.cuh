@@ -246,9 +246,119 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                 }
             }
         };
-        phase(0, warm);
-        metrics.start();
-        phase(warm, warm + batches);
+        // VSEARCH_XCACHE_CHAIN=gpu (default): batch k + 1's fetch is queued on the GPU right behind batch k's re-rank and
+        // copies, after an event for search k + 1, so the SSD gets it without waiting for the host (v6/v7 left the
+        // SSD idle about 0.24 ms per batch while the host waited and sent it; uring keeps the SSD busier). Batch k's SSD
+        // counters are snapshotted on the stream between its re-rank and the next fetch, so they count k only. A page
+        // evicted between a fetch and its re-rank cannot be read again here (the next fetch is already queued): the run
+        // stops with an error instead (never seen: a 4 GiB cache never evicted in these runs). host: the v7 loop above.
+        const std::string chain = xmem::env_str("VSEARCH_XCACHE_CHAIN", "gpu");
+        if (chain != "gpu" && chain != "host") throw std::runtime_error("VSEARCH_XCACHE_CHAIN must be gpu or host");
+        auto d_cnt2 = device_buffer<unsigned long long>("xcache counters (two slots)", 4);  // slot k % 2: [fetch gave up, missed]
+        auto h_cnt = pipeline_pinned<unsigned long long>("xcache host counters", 2);
+        auto h_snap = pipeline_pinned<unsigned long long>("xcache counter snapshot", xmem::SHARDS * 4);
+        xmem::arbiter::EventGuard fetched[2] = {xmem::arbiter::EventGuard(CU_EVENT_DISABLE_TIMING),
+                                                xmem::arbiter::EventGuard(CU_EVENT_DISABLE_TIMING)};
+        auto total = [&](int k) {  // a snapshot's sum over the shards of counter k
+            unsigned long long t = 0;
+            for (unsigned h = 0; h < xmem::SHARDS; h++) t += h_snap.ptr[h * 4 + k];
+            return t;
+        };
+        auto snapshot = [&] {  // the cache's counters, in stream order on xs
+            check_rt(cudaMemcpyAsync(h_snap.ptr, c.count, xmem::SHARDS * 4 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, xs),
+                     "xcache counter snapshot");
+        };
+        auto fetch2 = [&](uint64_t k) {  // fetch k (fused re-rank without two_pass), its counters in slot k % 2
+            unsigned long long* cnt = d_cnt2.ptr + 2 * (k % 2);
+            check_rt(cudaMemsetAsync(cnt, 0, 2 * sizeof(unsigned long long), xs), "xcache clear counters");
+            if (two_pass)
+                xcache_fetch<<<fetch_blocks, 128, 0, xs>>>(c, dc[k % 2], s.cap, page0, per_page, cnt);
+            else
+                xcache_rerank<true><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                                                                        per_page, record, d_top.ptr, d_top_d.ptr, cnt + 1);
+            check_rt(cudaGetLastError(), "xcache fetch launch");
+            xmem::arbiter::check_cu(cuEventRecord(fetched[k % 2].e, xs_guard.s), "xcache fetch event");
+        };
+        auto phase_chain = [&](uint64_t a, uint64_t e) {
+            if (a >= e) return;
+            double start[2] = {0, 0}, t_read[2] = {0, 0};
+            unsigned long long prev_reads = 0, prev_writes = 0;
+            try {
+                start[a % 2] = now_ms();
+                search(a);
+                check_rt(cudaStreamSynchronize(faiss_stream), "FAISS search");
+                snapshot();
+                check_rt(cudaStreamSynchronize(xs), "xcache counter snapshot");
+                prev_reads = total(xmem::SSD_READS), prev_writes = total(xmem::SSD_WRITES);
+                t_read[a % 2] = now_ms();
+                fetch2(a);
+                if (a + 1 < e) {
+                    start[(a + 1) % 2] = now_ms();
+                    search(a + 1);
+                }
+                for (uint64_t k = a; k < e; k++) {
+                    unsigned long long* cnt = d_cnt2.ptr + 2 * (k % 2);
+                    if (two_pass) {  // the pages must be in VRAM and visible before the re-rank reads them
+                        xmem::arbiter::check_cu(cuEventSynchronize(fetched[k % 2].e), "xcache fetch");
+                        xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                                           CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
+                        xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), page0,
+                                                                                 per_page, record, d_top.ptr, d_top_d.ptr, cnt + 1);
+                        check_rt(cudaGetLastError(), "xcache re-rank launch");
+                    }
+                    // Batch k's results, candidates, counters and the cache's SSD counters, ahead of fetch k + 1.
+                    check_rt(cudaMemcpyAsync(h_top.ptr, d_top.ptr, b * K * 8, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
+                    check_rt(cudaMemcpyAsync(h_top_d.ptr, d_top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost, xs), "top 10 to the host");
+                    check_rt(cudaMemcpyAsync(h_cand.ptr, dc[k % 2], s.cap * 8, cudaMemcpyDeviceToHost, xs), "candidates (scoring)");
+                    check_rt(cudaMemcpyAsync(h_cnt.ptr, cnt, 2 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, xs), "xcache counters");
+                    snapshot();
+                    xmem::arbiter::check_cu(cuEventRecord(copied.e, xs_guard.s), "xcache copies event");
+                    if (k + 1 < e) {  // queued now: it starts on the GPU as soon as the copies and search k + 1 end
+                        xmem::arbiter::check_cu(cuStreamWaitEvent(xs_guard.s, e1[(k + 1) % 2].e, 0), "xcache wait for search");
+                        t_read[(k + 1) % 2] = now_ms();
+                        fetch2(k + 1);
+                    }
+                    xmem::arbiter::check_cu(cuEventSynchronize(copied.e), "top 10 and candidates to the host");
+                    const double t4 = now_ms();
+                    if (h_cnt.ptr[0]) throw std::runtime_error("xcache: " + std::to_string(h_cnt.ptr[0]) + " pages not read");
+                    if (h_cnt.ptr[1])
+                        throw std::runtime_error("xcache: " + std::to_string(h_cnt.ptr[1]) + " pages evicted before their re-rank; "
+                                                 "use VSEARCH_XCACHE_CHAIN=host (re-reads them) or a larger VSEARCH_CACHE_PAGES");
+                    if (const unsigned err = xmem::error(c)) throw std::runtime_error("xcache: cache error " + std::to_string(err));
+                    const unsigned long long reads_now = total(xmem::SSD_READS), writes_now = total(xmem::SSD_WRITES);
+                    if (writes_now != prev_writes) throw std::runtime_error("xcache: the cache wrote to the SSD (it must only read); stopped");
+                    float search_ms = 0;
+                    xmem::arbiter::check_cu(cuEventElapsedTime(&search_ms, e0[k % 2].e, e1[k % 2].e), "xcache search time");
+                    if (k >= warm || dump) {
+                        const score sum = collect_score(queries, gt, dump, k, k < warm, b, r, tol, h_cand.ptr, h_top.ptr, h_top_d.ptr);
+                        if (k >= warm) {
+                            const uint64_t reads = reads_now - prev_reads;
+                            const double times[4] = {double(search_ms), 0, t4 - t_read[k % 2], 0};
+                            metrics.record(k - warm, start[k % 2], start[k % 2], t4, times, reads, reads * PAGE, 0, sum, b, true);
+                        }
+                    }
+                    std::copy(h_cand.ptr, h_cand.ptr + s.cap, cand.begin());  // the end check reads the last batch's
+                    prev_reads = reads_now, prev_writes = writes_now;
+                    if (k + 2 < e) {  // dc[k % 2] is free: its copy has ended
+                        start[k % 2] = now_ms();
+                        search(k + 2);
+                    }
+                }
+            } catch (...) {  // nothing of ours may run on after an error: the device and its queues go next
+                xmem::arbiter::log_rt_err(cudaStreamSynchronize(xs), "xcache drain after failure");
+                throw;
+            }
+        };
+        fprintf(stderr, "vsearch: xcache chain=%s\n", chain.c_str());
+        if (chain == "gpu") {
+            phase_chain(0, warm);
+            metrics.start();
+            phase_chain(warm, warm + batches);
+        } else {
+            phase(0, warm);
+            metrics.start();
+            phase(warm, warm + batches);
+        }
     }
 
     for (uint64_t k = 0; !pipelined && k < warm + batches; k++) {
