@@ -22,6 +22,11 @@
 | v7 | `3bab41a` | `xmem-opt-v7.bundle`（`bf81f548edfb`） | `VSEARCH_FETCH_THREADS` 預設 2048（0 = 每候選一個） | E16 正式成績用這版 |
 | v8 | `355393e` | `xmem-opt-v8.bundle`（`cb809f8c81c5`） | xcache V2：下一批 fetch 直接排在 GPU 上，緊接在 rerank 之後（`VSEARCH_XCACHE_CHAIN=gpu`，預設；`host` = v7 行為） | 已量測：正確但無增益（10M +0.07%、100M +0.2%） |
 
+| v9 | `63bb0fa` | `xmem-opt-v9.bundle` | xcache 支援多碟（`XMEM_PART=A,B`，同偏移的複製佈局） | 單碟逐筆比對一致 |
+| v10–v11 | `ad29187`、`021caa3` | `xmem-opt-v11.bundle`（`4aa4bcf11483`） | `opt/membw.c`、`opt/mempressure.sh`、`opt/mempressure_report.py`：記憶體壓力實驗 | 已量測（見 100M 段落後的「記憶體壓力實驗」） |
+| v12 | `5987d47` | `xmem-opt-v12.bundle`（`af59cf6396f2`） | `VSEARCH_FIRSTS`：各碟不同偏移（uring、xcache）；`opt/twossd.sh` | code review 前 |
+| v13 | `9af4f5b` | `xmem-opt-v13.bundle`（`93608982d0a3`） | code review 修正：安全檢查遇到空值或指令失敗就停、A1 加 depth 504、記憶體與 membw 存活檢查、membw 分塊計數 | 已推上 GitHub，待跑兩顆 SSD |
+
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
 | | 測量期間讀了幾頁 | 時間 | 實際每秒讀幾頁 |
@@ -401,6 +406,62 @@ smoke（10 批）recall 與 v5 完全相同；正式比較全部 recall 一致�
 - 4 GiB 在 105 批中從不淘汰（總缺頁約 58 萬）；2 GiB 在後段開始淘汰，省下的讀取就少很多。100M 的重用大多來自很早以前碰過的頁，快取要能保留整段時間才有效。
 - 這組的 QPS 受 search／read 一起卡住影響，跳動 ±2%，只看每批頁數。
 - 往上加大快取不會更好：4 GiB 已經沒有淘汰，命中率由查詢本身的重用決定。
+
+### 記憶體壓力實驗（v11 `021caa3`；10M；3 輪中位數；12/18）
+
+方法：`opt/mempressure.sh`。vsearch 用 `taskset` 釘在實體核心 0–3（CPU 0–3、8–11），背景 `membw`（每執行緒在兩塊 256 MiB 間 memcpy）釘在其餘 8 個 CPU，只搶記憶體頻寬、不搶 CPU。每級先用 4 執行緒的 probe 在 vsearch 的核心上量「剩下可用的頻寬」。機器：AMD Ryzen 7 9850X3D、29 GiB。A 段 v11 單碟逐筆比對一致（距離誤差 0）。原始資料：sky-desktop `~/apple/logs/mempressure/`。
+
+membw 單獨跑（邏輯 memcpy 吞吐量）：1 執行緒 38.2、2 執行緒 42.5、4 執行緒 44.6、8 執行緒 44.6 GB/s。
+
+| 背景 membw 執行緒 | vsearch 核心剩下的頻寬（probe） | uring V2 Records | gpu V2 | xcache V2 |
+|---|---|---|---|---|
+| 0 | 44.3 GB/s（100%） | 13,261 | 12,763 | 18,280 |
+| 2 | 30.0 GB/s（68%） | 13,098（−1.2%） | 12,784（+0.2%） | 18,239（−0.2%） |
+| 4 | 22.9 GB/s（52%） | 12,925（−2.5%） | 12,758（−0.0%） | 18,278（−0.0%） |
+| 8 | 14.3 GB/s（32%） | 12,544（−5.4%） | 12,766（+0.0%） | 18,239（−0.2%） |
+
+36 次執行 recall 一致、`bad=0`，10M 資料比對未變。uring 的 read p50 7.50 → 7.89 ms（+5.2%）。
+
+- uring 隨壓力單調下降，xmem 兩條路徑都在 ±0.2% 內：xmem 的資料 SSD → VRAM 不經主機 DRAM，對記憶體競爭不敏感。
+- 壓力下 gpu V2 與 uring V2 的排名對調（無壓力 −3.8%，8 執行緒時 +1.8%）；xcache 對 uring 的領先從 +37.8% 擴大到 +45.4%。
+- 效果有限：一顆 Gen4 SSD 下 uring Records 只需約 314 KB/查詢 × 12,500 QPS ≈ 4 GB/s 的主機記憶體（邏輯值），最大壓力下仍有 14.3 GB/s；變慢主要來自競爭造成的延遲。SSD 更多更快時需求會等比例放大（推論，未量）。
+- 注意：背景在 2 執行緒時就接近飽和（C 段各級背景約 41–46 GB/s），「級別」主要增加競爭強度而非總流量，橫軸用 probe 剩下的頻寬或執行緒數。各 arm 視窗內的背景吞吐量（0.6–0.8 s）太短、雜訊大，不能當證據。第 0 級基準比 E16 高（uring 13,261 對 12,181、xcache 18,280 對 17,031），推測是 `taskset` 固定核心的影響（未驗證），只能跟自己的第 0 級比。只有記憶體競爭，沒有 CPU 競爭；只有 10M。
+
+### 兩顆 SSD 的資料比對（12/18，只讀）
+
+| 比對 | 結果 |
+|---|---|
+| 學長 `xmem` 8–12 GiB 的 10M 對 `deep10M.packed` | 整份相同 |
+| 我們 `xmem-sn850x` 0 GiB 的 10M 對 `deep10M.packed` | 整份相同 |
+| Jessie 100M `packed/data` 的前 10M 對 `deep10M.packed` | 相同（E01 與 E13 的 10M 向量一樣，只差索引） |
+| 學長 `xmem` 16 GiB 的 100M 對 Jessie `packed/data` | 第 1 個位元組就不同 |
+| 學長 16 GiB 開頭的第一個向量 | norm = 1.0000、範圍 −0.35 到 +0.21：是 DEEP 向量 |
+| 學長 16 GiB 對 Jessie `base.fbin`（raw float32） | 第 1 個位元組就不同 |
+
+- 學長的 100M 是 DEEP 向量，但順序或排列與 Jessie 的不同，不能搭配 Jessie 的索引使用；待問學長。
+- 兩顆 SSD 的 10M 不用寫資料：`xmem-sn850x` 0 GiB 加 `xmem` 8 GiB（各碟不同偏移，需改程式）。100M 需要在 `xmem` 寫 41 GB，目前沒有空位。
+
+### 兩顆 SSD（v13 `9af4f5b`；10M；3 輪中位數；12/18）
+
+方法：`opt/twossd.sh`。`xmem-sn850x` 0 GiB（我們的）＋ `xmem` 8 GiB（學長的，只讀），`VSEARCH_FIRSTS=0,8589934592`，沒寫任何資料。兩顆 LBA 都是 512 bytes。原始資料：sky-desktop `~/apple/logs/twossd/`。
+
+安全與正確性：A0 兩份前後都整份一致；A1 `xmem`（系統碟）上 `ssd io` batch 模式 depth 32 / 256 / 504 皆 0 錯誤、全程 `live`；A2 四組逐筆比對（uring、xcache 各一碟與兩碟）全部一致；B 18 次執行 recall 一致、`bad=0`。
+
+`ssd io`（同一次）：`xmem`（SN850 1TB，接晶片組）depth 32 = 290,702、256 = 622,210、504 = 730,372 IOPS；`xmem-sn850x` depth 256 = 709,053 IOPS。
+
+| 版本 | QPS | 相對一顆 | p50 | p99 | read |
+|---|---|---|---|---|---|
+| uring V2 Records，1 顆 | 13,337 | — | 14.95 | 15.96 | 7.44 |
+| uring V2 Records，2 顆、1 ring | 19,602 | +47.0% | 10.02 | 13.06 | 4.92 |
+| uring V2 Records，2 顆、2 ring | 21,332 | +59.9% | 9.22 | 11.12 | 4.58 |
+| gpu V2，1 顆 | 12,834 | — | 15.47 | 17.35 | 7.73 |
+| xcache V2，1 顆 | 18,346 | — | 10.82 | 14.47 | 5.46 |
+| **xcache V2，2 顆** | **28,581** | **+55.8%** | **6.95** | **8.94** | 3.59 |
+
+- 兩顆下 xcache 比 uring 最佳設定（2 ring）快 34.0%，延遲也低；相對差距持平（一顆 +37.6%），絕對差距從 5,009 擴大到 7,249 QPS。
+- uring 兩顆時要第二個 CPU 執行緒才跟得上（1 ring 19,602 → 2 ring 21,332，+8.8%）：總 I/O 約每秒 130 萬次時 CPU 路徑開始成為限制；xcache 由 GPU 發讀取，沒有這個問題。
+- 都不到兩倍：xcache 的批次間隔約 3.5 ms，接近 FAISS search（約 2.9 ms），search 快成為下一個瓶頸。
+- 注意：今天單碟數字高於 E16（uring 13,337 對 12,181、xcache 18,346 對 17,031），可能是不同天的機器狀態（未驗證），只能在本實驗內比較；第二顆是系統碟（執行時 OS 大致閒置）；兩顆型號不同；gpu 沒有兩碟版本；只有 10M、3 輪。
 
 ### L2（主機記憶體層）與預取的討論（12/17）
 
