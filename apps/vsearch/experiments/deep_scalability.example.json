@@ -1,0 +1,80 @@
+[
+  {
+    "name": "DEEP10M",
+    "rows": 10000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-10000000/data",
+    "queries": "queries/data",
+    "truth": "truth-10000000/data",
+    "first": 0,
+    "length": 4096000000,
+    "query_count": 10000,
+    "vram": "fit"
+  },
+  {
+    "name": "DEEP20M",
+    "rows": 20000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-20000000/data",
+    "queries": "queries/data",
+    "truth": "truth-20000000/data",
+    "first": 0,
+    "length": 8192000000,
+    "query_count": 10000,
+    "vram": "fit"
+  },
+  {
+    "name": "DEEP30M",
+    "rows": 30000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-30000000/data",
+    "queries": "queries/data",
+    "truth": "truth-30000000/data",
+    "first": 0,
+    "length": 12288000000,
+    "query_count": 10000,
+    "vram": "auto"
+  },
+  {
+    "name": "DEEP40M",
+    "rows": 40000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-40000000/data",
+    "queries": "queries/data",
+    "truth": "truth-40000000/data",
+    "first": 0,
+    "length": 16384000000,
+    "query_count": 10000,
+    "vram": "oom"
+  },
+  {
+    "name": "DEEP50M",
+    "rows": 50000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-50000000/data",
+    "queries": "queries/data",
+    "truth": "truth-50000000/data",
+    "first": 0,
+    "length": 20480000000,
+    "query_count": 10000,
+    "vram": "oom"
+  },
+  {
+    "name": "DEEP100M",
+    "rows": 100000000,
+    "dimension": 96,
+    "packed": "packed/data",
+    "index": "index-100000000/data",
+    "queries": "queries/data",
+    "truth": "truth-100000000/data",
+    "first": 0,
+    "length": 40960000000,
+    "query_count": 10000,
+    "vram": "oom"
+  }
+]

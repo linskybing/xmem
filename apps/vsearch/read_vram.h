@@ -11,7 +11,7 @@
 #include <memory>
 #include <string>
 
-#include "cuda_raii.h"
+#include "allocation_diagnostics.h"
 #include "reader.h"
 
 namespace vsearch {
@@ -19,13 +19,18 @@ namespace vsearch {
 class vram_reader : public reader {
 public:
     // bytes of dev from byte first, both multiples of PAGE
-    vram_reader(const std::string& dev, uint64_t first, uint64_t bytes) : all_(bytes)
+    vram_reader(const std::string& dev, uint64_t first, uint64_t bytes)
+        : all_(device_buffer<char>("vram_reader::all_ full-vector database allocation", bytes))
     {
         xmem::arbiter::FdGuard fd(open(dev.c_str(), O_RDONLY | O_DIRECT));
         if (fd.fd < 0) throw std::runtime_error("open " + dev + ": " + strerror(errno));
         const size_t chunk = 64 << 20;
         std::unique_ptr<char, decltype(&free)> buf(static_cast<char*>(aligned_alloc(PAGE, chunk)), &free);
-        if (!buf) throw std::runtime_error("host memory for the load");
+        if (!buf) {
+            const int error = errno;
+            throw std::runtime_error("vram_reader host staging allocation requested_bytes=" +
+                                     std::to_string(chunk) + ": " + strerror(error));
+        }
         for (uint64_t at = 0; at < bytes; at += chunk) {
             const size_t n = std::min<uint64_t>(chunk, bytes - at);
             for (size_t got = 0; got < n;) {

@@ -25,6 +25,18 @@ device_rate 32
 window_ns 1000000
 )";
 static const unsigned P = 32;
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define WFQ_SHORT 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) || defined(WFQ_SHORT)
+// Shorter simulated runs (from 1 s and 155 ms to 255 ms and 75 ms of device time): TSan runs this single-threaded test
+// some 50x slower and has nothing to check in it; the shares still converge.
+static const double LONG_NS = 3.05e8, MID_NS = 1.25e8;
+#else
+static const double LONG_NS = 1.05e9, MID_NS = 2.05e8;  // horizons: device time counts from 50 ms
+#endif
 static int fails = 0;
 
 static void check(bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); fails += !ok; }
@@ -32,7 +44,7 @@ static Config conf() { std::istringstream in(kConf); return parse_config(in); }
 static double rel(double share, double want) { return std::fabs(share - want) / want; }
 static double p99(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() * 99 / 100]; }
 // shares of device time; the drive's cost classes are `dev` (default: the arbiter's own)
-static std::vector<double> two(const Config& c, Tenant a, Tenant b, const Opts& o = {}, const std::vector<Class>* dev = nullptr)
+static std::vector<double> two(const Config& c, Tenant a, Tenant b, const Opts& o = Opts{P, LONG_NS, 5e7}, const std::vector<Class>* dev = nullptr)
 {
     return sim::shares(sim::run(c, dev ? *dev : c.classes, {a, b}, o));
 }
@@ -124,7 +136,7 @@ static int run()
     const double rround = sim::service(c.classes, 0x02, 16384);  // cap 32 on 32 channels: a round is one read service
     for (double f : {0.5, 0.8, 1.2, 1.5}) {
         Config m = skew(c32, 2, f);  // class 2: write <= 16 KiB
-        s = two(m, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        s = two(m, rd16, wr16, Opts{P, LONG_NS, 5e7}, &c32.classes);
         Config mc = m; mc.calibrate = true;
         auto rc = sim::run(mc, c32.classes, {rd16, wr16}, Opts{P, 2e7, 0, 1e5});  // 0.1 ms buckets from t = 0
         size_t conv = rc.bucket.size();  // the first bucket after which every bucket stays inside 5%
@@ -132,7 +144,7 @@ static int run()
             if (rel(sim::shares(rc.bucket[k])[0], 0.5) > 0.05) break;
             conv = k;
         }
-        auto s2 = two(mc, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        auto s2 = two(mc, rd16, wr16, Opts{P, LONG_NS, 5e7}, &c32.classes);
         const auto buckets = static_cast<double>(conv);
         printf("  f %.1f: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f (error %.1f%%), inside 5%% "
                "from %.1f ms = %.0f rounds\n", f, s[0], s[1], 100 * rel(s[0], 0.5), s2[0], s2[1], 100 * rel(s2[0], 0.5),
@@ -142,9 +154,9 @@ static int run()
     }
     {
         Config m = skew(skew(c32, 0, 0.8), 2, 1.2);  // read 20% low, write 20% high
-        s = two(m, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        s = two(m, rd16, wr16, Opts{P, LONG_NS, 5e7}, &c32.classes);
         Config mc = m; mc.calibrate = true;
-        auto s2 = two(mc, rd16, wr16, Opts{P, 1.05e9, 5e7}, &c32.classes);
+        auto s2 = two(mc, rd16, wr16, Opts{P, LONG_NS, 5e7}, &c32.classes);
         printf("  read x0.8 and write x1.2: no calibration %.3f / %.3f (error %.1f%%); calibrated %.3f / %.3f\n", s[0], s[1],
                100 * rel(s[0], 0.5), s2[0], s2[1]);
         check(rel(s2[0], 0.5) <= 0.05, "calibration corrects opposite errors on two classes");
@@ -152,7 +164,7 @@ static int run()
 
     puts("C. interference the linear model cannot express: a read takes 2x while any write is in service (cap 32)");
     {
-        Opts o{P, 1.05e9, 5e7, 0, 2.0};
+        Opts o{P, LONG_NS, 5e7, 0, 2.0};
         s = two(c32, rd16, wr16, o);
         Config cc = c32; cc.calibrate = true;
         auto s2 = two(cc, rd16, wr16, o);
@@ -173,7 +185,7 @@ static int run()
         const double wbase = sim::service(c.classes, 0x01, 16384);
         for (const Arm& a : arms) {
             Config k = c32; k.calibrate = true; k.charge_to_cause = a.cause;
-            auto r = sim::run(k, c32.classes, {rd16, late}, Opts{P, 1.05e9, 5e7, 0, a.x});
+            auto r = sim::run(k, c32.classes, {rd16, late}, Opts{P, LONG_NS, 5e7, 0, a.x});
             auto sd = sim::shares(r);
             const double rd = r.commands[0] / 1.0, wr = r.commands[1] / 1.0;  // per second (1 s window)
             printf("  %-28s reads %.0f/s, writes %.0f/s, device time %.3f / %.3f, write charged %.1f us (base %.1f)\n",
@@ -201,7 +213,7 @@ static int run()
         // slot shares are device-time shares here; on a real drive a slot is not a fixed slice of device time
         for (unsigned depth : {32u, 64u}) {
             Config k = sp; k.depth = depth;
-            auto both = two(k, rd4, rd128, Opts{P, 1.05e9, 5e7});
+            auto both = two(k, rd4, rd128, Opts{P, LONG_NS, 5e7});
             printf("  both active, 4K / 128K, static, cap %u: device time %.3f / %.3f\n", depth, both[0], both[1]);
         }
     }
@@ -214,33 +226,33 @@ static int run()
         Config cap = w; cap.depth = 504;
         Config bud = w; bud.inflight_budget_ns = 504 * 321.5;  // B0
         Tenant g4{1, 0x02, 4096}; g4.backlog = 2048;
-        auto rc = sim::run(cap, dev, {g4}, Opts{P, 2.05e8, 5e7});
-        auto rb = sim::run(bud, dev, {g4}, Opts{P, 2.05e8, 5e7});
+        auto rc = sim::run(cap, dev, {g4}, Opts{P, MID_NS, 5e7});
+        auto rb = sim::run(bud, dev, {g4}, Opts{P, MID_NS, 5e7});
         printf("  4K only: count cap 504 -> %.0f cmds/s, %.1f in flight; budget B0 -> %.0f cmds/s, %.1f in flight\n",
                rc.commands[0] / 0.155, rc.inflight_mean[0], rb.commands[0] / 0.155, rb.inflight_mean[0]);
         check(std::fabs(rb.commands[0] / rc.commands[0] - 1) < 0.01 && std::fabs(rb.inflight_mean[0] - rc.inflight_mean[0]) < 1,
               "with 4 KiB-only traffic, budget B0 behaves as the count cap 504");
         Tenant g128{1, 0x02, 131072}; g128.backlog = 2048;
-        auto r128 = sim::run(bud, dev, {g128}, Opts{P, 2.05e8, 5e7});
+        auto r128 = sim::run(bud, dev, {g128}, Opts{P, MID_NS, 5e7});
         const double want = 504 * 321.5 / 9165;
         printf("  greedy 128K under B0: %.1f in flight (B0 / cost = %.1f); under the count cap: 504\n", r128.inflight_mean[0], want);
         check(r128.inflight_mean[0] <= want + 1 && r128.inflight_mean[0] >= want - 1, "a 128 KiB tenant gets ~B0 / cost(128K) commands in flight");
         Tenant light{1, 0x02, 4096}; light.qd = 1;
-        auto rl = sim::run(bud, dev, {light, g128}, Opts{P, 2.05e8, 5e7});
-        auto rlc = sim::run(cap, dev, {light, g128}, Opts{P, 2.05e8, 5e7});
+        auto rl = sim::run(bud, dev, {light, g128}, Opts{P, MID_NS, 5e7});
+        auto rlc = sim::run(cap, dev, {light, g128}, Opts{P, MID_NS, 5e7});
         printf("  light QD1 4K beside greedy 128K: p99 %.2f us under B0, %.2f us under the count cap\n", p99(rl.latency_ns[0]) / 1e3,
                p99(rlc.latency_ns[0]) / 1e3);
         check(p99(rl.latency_ns[0]) < p99(rlc.latency_ns[0]), "the budget shortens the light tenant's wait beside a 128 KiB tenant");
         Config sb = bud; sb.static_partition = true;
         Tenant idle4 = g4; idle4.on = 2e9;  // never active in the run
-        auto rs = sim::run(sb, dev, {g128, idle4}, Opts{P, 2.05e8, 5e7});
-        auto rw = sim::run(bud, dev, {g128, idle4}, Opts{P, 2.05e8, 5e7});
+        auto rs = sim::run(sb, dev, {g128, idle4}, Opts{P, MID_NS, 5e7});
+        auto rw = sim::run(bud, dev, {g128, idle4}, Opts{P, MID_NS, 5e7});
         printf("  greedy 128K beside an idle tenant, 1:1, B0: %.1f in flight shared, %.1f static\n", rw.inflight_mean[0], rs.inflight_mean[0]);
         check(rs.inflight_mean[0] <= want / 2 + 1 && rw.inflight_mean[0] >= want - 1, "static under a budget holds a tenant to its share of B");
         for (unsigned ch : {32u, 8u}) {  // two greedy tenants of different sizes: a head that does not fit waits its turn
-            auto g = sim::shares(sim::run(bud, dev, {g4, g128}, Opts{ch, 2.05e8, 5e7}));
+            auto g = sim::shares(sim::run(bud, dev, {g4, g128}, Opts{ch, MID_NS, 5e7}));
             Config rv = bud; rv.reserve = true;
-            auto gr = sim::shares(sim::run(rv, dev, {g4, g128}, Opts{ch, 2.05e8, 5e7}));
+            auto gr = sim::shares(sim::run(rv, dev, {g4, g128}, Opts{ch, MID_NS, 5e7}));
             printf("  greedy 4K beside greedy 128K, 1:1, B0, %u channels: device time %.3f / %.3f; reserve %.3f / %.3f\n", ch,
                    g[0], g[1], gr[0], gr[1]);
             check(rel(g[0], 0.5) <= 0.05 && rel(gr[0], 0.5) <= 0.05, "shares follow the weights under a budget, with or without reserve");
@@ -257,7 +269,7 @@ static int run()
         Config ri = rs; ri.reserve_inflight = true;
         Tenant light{1, 0x02, 4096}; light.qd = 1;
         Tenant g128{1, 0x02, 131072}; g128.backlog = 2048;
-        const Opts o{P, 2.05e8, 5e7};
+        const Opts o{P, MID_NS, 5e7};
         auto w1 = [&](const Config& k) { return sim::run(k, dev, {light, g128}, o); };
         auto rb = w1(b), rt = w1(st), rr = w1(rs);
         auto gb = [](const sim::Result& r) { return r.commands[1]; };
@@ -269,7 +281,7 @@ static int run()
         // the drive queues behind its channels only when more is in flight than it has channels (the measured drive does at
         // B = 324 us: ~35 x 128 KiB in flight); with 8 channels the sim does too
         for (unsigned ch : {8u, 4u}) {
-            const Opts q8{ch, 2.05e8, 5e7};
+            const Opts q8{ch, MID_NS, 5e7};
             auto b8 = sim::run(b, dev, {light, g128}, q8), t8 = sim::run(st, dev, {light, g128}, q8), r8 = sim::run(rs, dev, {light, g128}, q8);
             auto i8 = sim::run(ri, dev, {light, g128}, q8);
             printf("  %u channels, W1 light p99 / greedy commands: b %.2f us / %.0f, static %.2f us / %.0f, reserve %.2f us / %.0f, "
@@ -297,7 +309,7 @@ static int run()
         check(rel(w3i.device_ns[0] / (w3i.device_ns[0] + w3i.device_ns[1]), 0.75) <= 0.05, "W3: reserve_inflight holds 3:1 within 5%");
         // a returning owner: a QD1 4K tenant off for the first 100 ms (its slice lent to the greedy one), then on
         Tenant back = light; back.on = 1e8;
-        const Opts q8{8, 2.05e8, 5e7};  // a drive that queues behind its channels
+        const Opts q8{8, MID_NS, 5e7};  // a drive that queues behind its channels
         auto rr8 = sim::run(rs, dev, {light, g128}, q8);
         for (const Config* k : {&rs, &ri}) {
             auto r = sim::run(*k, dev, {back, g128}, q8);

@@ -5,8 +5,8 @@
 # only; the library includes only its own headers and system ones (so no plugin's header). Configuration: the
 # environment is read only in options.h; setenv / putenv / unsetenv nowhere; no XMEM_POLICY. Logs: the library prints
 # only on error or warning paths (the allow-list below, each with its reason). Ordering: completions leave the CPU
-# issuers only through flushed(), skipped only through skip_flush_for_timing(), which only arb_server calls (ARB_FLUSH=0,
-# for timing). Doorbells: GPU code picks a queue only in the places below, each with one queue per warp (a tripwire).
+# issuers only through flushed() (WaveIssuer: inside WaveDone::count, before done[w]), skipped only through
+# skip_flush_for_timing(), which only the programs' ARB_FLUSH=0 calls. Doorbells: GPU code picks a queue only in the places below, each with one queue per warp (a tripwire).
 cd "$(dirname "$0")/.." || exit 2
 bad=0
 fail() { echo "rules: $*"; bad=1; }
@@ -77,8 +77,12 @@ code_of arbiter/nvme_p2p_issuer.h | grep -qF 'return drives_[0].issuer->flushed(
   fail "arbiter/nvme_p2p_issuer.h: MultiDriveCpuP2P::reap does not return through flushed()"
 code_of "${code[@]}" | grep -E '\btake_unflushed\(' | grep -vE '^arbiter/(cpu_issuer|nvme_p2p_issuer)\.h:' &&
   fail "take_unflushed() called above (only the CPU issuers' reap may)"
-code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|arb_server\.cu):' &&
-  fail "skip_flush_for_timing() called above (only arb_server may, for ARB_FLUSH=0)"
+code_of "${code[@]}" | grep -E '\btake_each\(' | grep -vE '^arbiter/(cpu_issuer|nvme_p2p_issuer|wave_issuer|test_wave_host)\.h:|^arbiter/test_wave_issuer\.cpp:' &&
+  fail "take_each() called above (only the CPU issuers and WaveIssuer may)"
+code_of arbiter/wave_issuer.h | grep -qF 'wd_.count(taken_, [&] { dev_.flushed(n); });' ||
+  fail "arbiter/wave_issuer.h: completions are not counted behind flushed() (WaveDone::count's flush)"
+code_of "${code[@]}" | grep -E '\bskip_flush_for_timing\(\)' | grep -vE '^arbiter/(cpu_issuer\.h|nvme_p2p_issuer\.h|arb_server\.cu|bench_multireader\.cu|bench_wave\.cu):' &&
+  fail "skip_flush_for_timing() called above (only the programs' ARB_FLUSH=0 may)"
 # Doorbells: the lanes of one warp write the doorbells of one queue per SSD (docs/design.md, NVMe queues). Reviewed:
 # nvme_backend.cuh (queue() per warp; warp_queue() whole warps per queue, for ssd io and apps/vsearch; flush() one
 # thread), the soft-controller tests.

@@ -3,16 +3,17 @@
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
 // hits VRAM, <= L1 + L2 hits host RAM, larger reaches the emulated SSD.
-//   vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]   (page size: XMEM_PAGE)
+//   vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS [DRIVES]]]   (page size: XMEM_PAGE)
 //     same: a warp reads one page (lane = word); lane: every lane reads its own random page;
 //     mix: every lane its own page, 50% from the first WS/128 pages, 30% from the first WS/16, 20% uniform;
 //     mixw: mix with every 5th access a write (of the value already there, so reads stay checkable);
-//     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1)
+//     io: no cache, each thread reads pages into its own slot through the queues (needs THREADS <= L1);
+//         XMEM_IO_BLOCK: threads per block (128, a multiple of 32)
 //     page: each warp reads READS whole pages (mix's distribution) through cursor::page with 16-byte loads
 //     -a (same, lane, mix, mixw): the same accesses through an xmem::array instead of the cache's own calls
-//     IOPS, MBPS: ceilings of the emulated SSD (0: none)
-// One CSV row per repetition:
-//   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error,page
+//     IOPS, MBPS: ceilings of each emulated SSD (0: none); DRIVES: emulated SSDs (default 1), QUEUES each
+// One CSV row per repetition (late_ns: mean time the emulator posted completions after they were due, since it started):
+//   pattern,l1,l2,ws,threads,reads,queues,lat_ns,rep,us,reads_per_s,l1_hits,l2_hits,ssd_reads,ssd_writes,wrong,error,page,drives,late_ns
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -129,7 +130,7 @@ static int run(int argc, char** argv)
         if (!strncmp(argv[1], modes[m], through_array ? len - 2 : len + 1) && strlen(modes[m]) == (through_array ? len - 2 : len))
             mode = m;
     if (argc < 10 || mode < 0 || (through_array && mode > 3)) {
-        fprintf(stderr, "usage: vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS]]\n");
+        fprintf(stderr, "usage: vm same|lane|mix|mixw|io|page[-a] L1 L2 WS THREADS READS QUEUES LAT_NS REPS [IOPS [MBPS [DRIVES]]]\n");
         return 2;
     }
     const bool io = mode == 4;
@@ -137,11 +138,12 @@ static int run(int argc, char** argv)
     const auto n1 = xmem::arg_u32(argc, argv, 2, 0, 1),
                n2 = xmem::arg_u32(argc, argv, 3, 0, 0),
                nq = xmem::arg_u32(argc, argv, 7, 0, 1),
-               reps = xmem::arg_u32(argc, argv, 9, 0, 1);
+               reps = xmem::arg_u32(argc, argv, 9, 0, 1),
+               nd = xmem::arg_u32(argc, argv, 12, 1, 1);
     const uint64_t ws = xmem::arg_u64(argc, argv, 4, 0, 1), lat = xmem::arg_u64(argc, argv, 8, 0);
     const auto threads = xmem::arg_u32(argc, argv, 5, 0, 1),
                reads = xmem::arg_u32(argc, argv, 6, 0, 0);
-    emu_device d(n1, n2, nq, ws, xmem::page_shift());
+    emu_device d(n1, n2, nq, ws, xmem::page_shift(), false, nullptr, nullptr, nd);
     pattern<<<1024, 256>>>(d.c, d.disk, ws);
     unsigned long long* wrong;
     cudaMalloc(&wrong, 8), cudaMemset(wrong, 0, 8);
@@ -158,13 +160,14 @@ static int run(int argc, char** argv)
     }
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0), cudaEventCreate(&t1);
+    const unsigned block = xmem::env_u64("XMEM_IO_BLOCK", 128, 32, 1024) / 32 * 32;
     for (uint32_t rep = 0; rep < reps; rep++) {
         unsigned long long a[4], b[4], bad;
         cudaStreamSynchronize(s);
         xmem::counters(d.c, a);
         cudaEventRecord(t0, s);
         if (io)
-            work_io<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
+            work_io<<<(threads + block - 1) / block, block, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
         else if (mode == 5)
             work_page<<<(threads + 127) / 128, 128, 0, s>>>(d.c, ws, threads, reads, rep + 1, wrong);
         else
@@ -181,10 +184,12 @@ static int run(int argc, char** argv)
         xmem::counters(d.c, b);
         cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost);
         cudaMemcpy(&err, d.c.error, 4, cudaMemcpyDeviceToHost);
-        printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x,%zu\n", argv[1], n1, n2,
+        const auto e = d.totals();
+        const double late = e[1] ? static_cast<double>(e[0]) / e[1] : 0;
+        printf("%s,%u,%u,%llu,%u,%u,%u,%llu,%u,%.0f,%.0f,%llu,%llu,%llu,%llu,%llu,0x%x,%zu,%u,%.0f\n", argv[1], n1, n2,
                (unsigned long long) ws, threads, reads, nq, (unsigned long long) lat, rep, ms * 1e3,
                (double) threads * reads / ms * 1e3, b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3], bad, err,
-               xmem::page_bytes(d.c));
+               xmem::page_bytes(d.c), nd, late);
         fflush(stdout);
     }
     if (!fits)

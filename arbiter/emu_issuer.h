@@ -36,22 +36,23 @@ public:
         double ns_per_byte = 0.0;    // linear byte term matching NVMe drive rate
         bool dma_stamp = true;       // true: H2D DMA checksum stamp; false: pure P2P controller timing (no CUDA calls)
         bool dma_payload = false;    // true: DMA full cmd.bytes H2D/D2H; false: coalesced 8-byte checksum stamps
+        unsigned drives = 1;         // striped as the real issuer (stripe_global_to_local), `channels` each
+        double slow = 1.0;           // service-time factor of the last drive
         CUcontext ctx = nullptr;
     };
 
     EmuP2PIssuer(Config cfg, const std::vector<CUdeviceptr>& tenant_extents)
         : cfg_(cfg), ext_base_(tenant_extents),
           use_dma_(cfg.dma_stamp || cfg.dma_payload),
-          stage_stride_(cfg.dma_payload ? MAX_TRANSFER : 64U)
+          stage_stride_(cfg.dma_payload ? MAX_TRANSFER : 64U),
+          channel_free_(cfg.drives), sent_(cfg.drives, 0), taken_(cfg.drives, 0)
     {
-        if (!cfg_.channels || !cfg_.max_inflight)
-            throw std::invalid_argument("emu_issuer: channels and max_inflight must be > 0");
+        if (!cfg_.channels || !cfg_.max_inflight || !cfg_.drives || !(cfg_.slow >= 1.0))
+            throw std::invalid_argument("emu_issuer: channels, max_inflight and drives must be > 0, slow >= 1");
         if (!use_dma_) return;
 
         if (cfg_.ctx) check_cu(cuCtxSetCurrent(cfg_.ctx), "emu_issuer cuCtxSetCurrent");
-        int prio_lo = 0, prio_hi = 0;
-        check_cu(cuCtxGetStreamPriorityRange(&prio_lo, &prio_hi), "emu_issuer cuCtxGetStreamPriorityRange");
-        dma_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING, prio_hi);
+        dma_stream_ = StreamGuard(CU_STREAM_NON_BLOCKING, greatest_stream_priority());
         dma_done_ = MappedAtomicU64(0);
         staged_.reserve(256);
 
@@ -88,18 +89,22 @@ public:
             return false;
         }
 
-        const double svc = cfg_.base_ns + cfg_.ns_per_byte * static_cast<double>(c.bytes);
+        const size_t d = counted() ? drive_of(c) : 0;
+        double svc = cfg_.base_ns + cfg_.ns_per_byte * static_cast<double>(c.bytes);
+        if (cfg_.slow != 1.0 && d + 1 == cfg_.drives) svc *= cfg_.slow;
+        auto& free_at = channel_free_[d];
         double start_ns = now_ns;
-        if (channel_free_.size() >= cfg_.channels) {
-            const double earliest = channel_free_.top();
+        if (free_at.size() >= cfg_.channels) {
+            const double earliest = free_at.top();
             if (earliest > start_ns) start_ns = earliest;
-            channel_free_.pop();
+            free_at.pop();
         }
         const double ready_ns = start_ns + svc;
-        channel_free_.push(ready_ns);
+        free_at.push(ready_ns);
 
         if (!use_dma_) {
             pending_.push(Entry{ready_ns, now_ns, 0, 0, c});
+            if (counted()) ++sent_[d];
             return true;
         }
 
@@ -108,6 +113,7 @@ public:
             return false;
         }
         staged_.push_back(Staged{ready_ns, now_ns, c});
+        if (counted()) ++sent_[d];
         if (staged_.size() >= 128) flush_staged();
         return true;
     }
@@ -130,14 +136,21 @@ public:
                 else ++stamp_head_;
             }
             out[n++] = Done{e.cmd, std::max(0.0, now_ns - e.submit_ns), 0};
+            if (counted()) ++taken_[drive_of(e.cmd)];
             pending_.pop();
         }
         return n;
     }
 
     unsigned errors() const override { return errors_; }
+    size_t drive_count() const override { return counted() ? cfg_.drives : 0; }
+    unsigned long long drive_taken(size_t d) const override { return taken_.at(d); }
+    unsigned long long drive_inflight(size_t d) const override { return sent_.at(d) - taken_.at(d); }
 
 private:
+    bool counted() const { return cfg_.drives > 1; }  // one drive: no per-drive work per command (main's cost)
+    size_t drive_of(const Cmd& c) const { return stripe_global_to_local(c.lba, STRIPE_4K, cfg_.drives).drive; }
+
     struct Staged {
         double ready_ns = 0.0;
         double submit_ns = 0.0;
@@ -277,8 +290,9 @@ private:
     uint64_t dma_seq_ = 0;
     std::vector<unsigned> free_slots_;
     std::vector<Staged> staged_;
-    std::priority_queue<double, std::vector<double>, std::greater<double>> channel_free_;
+    std::vector<std::priority_queue<double, std::vector<double>, std::greater<double>>> channel_free_;  // per drive
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pending_;
+    std::vector<unsigned long long> sent_, taken_;  // per drive
     unsigned errors_ = 0;
 };
 

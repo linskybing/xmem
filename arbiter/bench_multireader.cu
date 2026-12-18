@@ -8,15 +8,18 @@
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -31,6 +34,7 @@
 #include "cli.h"
 #include "content_check.h"
 #include "cuda_raii.h"
+#include "drive_queues.h"
 #include "emu_issuer.h"
 #include "extent.h"
 #include "nvme_p2p_issuer.h"
@@ -92,6 +96,13 @@ inline uint64_t mono_ns()
 {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+inline double thread_cpu_s(clockid_t c)
+{
+    timespec ts{};
+    if (clock_gettime(c, &ts)) throw std::runtime_error("clock_gettime(thread CPU clock) failed");
+    return static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1e9;
 }
 
 inline uint32_t ctz_pow2_u32(uint32_t v, const char* what)
@@ -504,6 +515,7 @@ struct Options {
     unsigned check_nonzero_pct = 100;   // PASS needs at least this share of pages on non-zero blocks
     unsigned check_ambiguous_pct = 0;   // and at most this share on blocks another drive holds too
     double rate_gbps = 0;               // ARB_RATE_GBPS: zero-SM waves paced to this total rate (0: unpaced)
+    double idle_ns = 0, idle_spin_ns = 0;  // ARB_IDLE_US, ARB_IDLE_SPIN_US: cli::IdleWait of the arbiter and wave threads
     bool co_gemm = false;
     std::vector<unsigned> arb_cpus;  // one per arbiter thread
     std::vector<std::string> parts;
@@ -511,6 +523,11 @@ struct Options {
     std::string max_conn;
     unsigned arb_queues = 6;
     unsigned arb_qdepth = 63;
+    bool flush = true;  // ARB_FLUSH=0: no GPU write flush (for a flush on / off comparison)
+    unsigned emu_drives = 1;   // EMU_DRIVES: drives the emulated issuer stripes over
+    double emu_slow = 1.0;     // EMU_SLOW: service-time factor of its last drive
+    bool reader_drive = false; // ARB_READER_DRIVE: reader r reads drive r mod N only
+    size_t drives() const { return issuer == "emu" ? emu_drives : parts.size(); }
 };
 
 struct BenchCtx {
@@ -542,6 +559,15 @@ struct BenchCtx {
     std::vector<uint64_t> comp_reqs;
     std::vector<std::vector<double>> lats_us;
     std::function<void()> stop_arb;
+    std::vector<clockid_t> arb_clocks;  // CPU clocks of the arbiter threads
+    std::vector<double> cpu_at_meas;    // thread CPU s at the window start: this (wave) thread, then each arbiter thread
+
+    void begin_measure()
+    {
+        if (gemm_measure) gemm_measure->store(true, std::memory_order_release);
+        cpu_at_meas.assign(1, thread_cpu_s(CLOCK_THREAD_CPUTIME_ID));
+        for (clockid_t c : arb_clocks) cpu_at_meas.push_back(thread_cpu_s(c));
+    }
 };
 
 struct StopArbGuard {
@@ -578,6 +604,18 @@ std::vector<Req> build_init_reqs(uint32_t r, uint32_t s, uint32_t batch, uint32_
         batch_reqs[b] = Req{tag, lba, off, r, bytes, 0x02};
     }
     return batch_reqs;
+}
+
+// Slot s of reader r; under ARB_READER_DRIVE its blocks moved into drive r mod N's stripes of the reader's span.
+std::vector<Req> slot_reqs(const BenchCtx& b, uint32_t r, uint32_t s)
+{
+    std::vector<Req> reqs = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes,
+                                            b.r_block_step[r], b.r_block_off[r]);
+    const size_t n = b.opt.drives();
+    if (b.opt.reader_drive)
+        for (Req& q : reqs)
+            q.lba = bind_to_drive(q.lba, r * b.lba_span, b.r_lba_span[r], STRIPE_4K * b.sectors_per_4k, n, r % n);
+    return reqs;
 }
 
 void init_reader_lba_schedule(uint32_t K, bool is_rand, uint64_t eff_lba_span, uint32_t eff_lba_bytes,
@@ -638,9 +676,7 @@ double run_zerosm(BenchCtx& b)
     for (uint32_t r = 0; r < b.K; ++r) {
         chans.push_back(std::make_unique<ZeroSmChannel<RING_CAP>>(b.ring_ptrs[r], b.r_batch[r], b.r_depth[r], false, !b.verify_k));
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
-            const auto init_batch = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes,
-                                                    b.r_block_step[r], b.r_block_off[r]);
-            chans.back()->stage_host_reqs(s, init_batch.data());
+            chans.back()->stage_host_reqs(s, slot_reqs(b, r, s).data());
         }
         chans.back()->sync_all();
     }
@@ -655,32 +691,51 @@ double run_zerosm(BenchCtx& b)
         for (uint32_t r = 0; r < b.K; ++r) wave_ns[r] = double(b.K) * b.r_batch[r] * b.r_bytes[r] / b.opt.rate_gbps;
 
     // Paced (ARB_RATE_GBPS) or not is decided once: the unpaced instantiation has no pacing code.
+    std::vector<uint32_t> oldest(b.K, 0);  // per reader, the slot whose completion is seen next (slots complete in order)
     const auto loop = [&](auto paced, uint64_t t0, uint64_t warm_end, uint64_t end_ns) {
         bool started_meas = false;
+        cli::IdleWait idle(b.opt.idle_ns, b.opt.idle_spin_ns);
+        const auto due = [&] {  // the next time this thread has work for sure
+            double d = double(started_meas ? end_ns : warm_end);
+            if constexpr (decltype(paced)::value)
+                for (uint32_t r = 0; r < b.K; ++r) d = std::min(d, double(t0) + double(waves[r]) * wave_ns[r]);
+            return d;
+        };
         while (mono_ns() < end_ns) {
             if (b.arb_error->load(std::memory_order_acquire)) throw std::runtime_error("arbiter failed");
             if (!started_meas && mono_ns() >= warm_end) {
-                if (b.gemm_measure) b.gemm_measure->store(true, std::memory_order_release);
+                b.begin_measure();
                 started_meas = true;
             }
+            bool worked = false;
             for (uint32_t r = 0; r < b.K; ++r) {
                 auto& ch = *chans[r];
-                for (uint32_t d = 0; d < b.r_depth[r]; ++d) {
-                    const uint32_t s = next_slot[r];
+                // Per slot visit, one clock read: reap the oldest wave if it completed (a paced reader reuses a slot only
+                // depth waves later, so completions are seen as they land), then issue into the next free slot.
+                for (uint32_t d = 0; d < 2 * b.r_depth[r]; ++d) {
+                    const uint32_t so = oldest[r], s = next_slot[r];
+                    const bool done = slots[r][so].active && ch.slot_available(so);
                     SlotState& st = slots[r][s];
-                    if (st.active && !ch.slot_available(s)) break;
+                    if (!done && st.active) break;
                     const uint64_t now = mono_ns();
-                    if (st.active) {
-                        if (st.warm && now >= warm_end) {
+                    if (done) {
+                        SlotState& sd = slots[r][so];
+                        if (sd.warm && now >= warm_end) {
                             b.comp_waves[r]++;
                             b.comp_reqs[r] += b.r_batch[r];
-                            if (r == 0 || b.is_qos) b.lats_us[r].push_back((now - st.t_start) / 1e3);
+                            if (r == 0 || b.is_qos) b.lats_us[r].push_back((now - sd.t_start) / 1e3);
                         }
-                        st.active = false;
+                        sd.active = false;
+                        oldest[r] = (so + 1) % b.r_depth[r];
+                        worked = true;
                     }
+                    if (st.active) continue;  // reaped an older wave; this slot is still in flight
                     if (now >= end_ns) break;
                     if constexpr (decltype(paced)::value) {
-                        if (cli::not_yet(double(now), double(t0), waves[r], wave_ns[r])) break;
+                        if (cli::not_yet(double(now), double(t0), waves[r], wave_ns[r])) {
+                            if (done) continue;  // keep reaping
+                            break;
+                        }
                         ++waves[r];
                     }
                     ch.enqueue_io_wave(s);
@@ -699,8 +754,10 @@ double run_zerosm(BenchCtx& b)
                     st.warm = (now >= warm_end);
                     st.t_start = now;
                     next_slot[r] = (s + 1) % b.r_depth[r];
+                    worked = true;
                 }
             }
+            if (idle.on()) idle.after_poll(worked, double(mono_ns()), due);
         }
         for (uint32_t r = 0; r < b.K; ++r) {
             chans[r]->sync_all();
@@ -731,7 +788,7 @@ ContentCount check_slots(const BenchCtx& b, const MultiDriveCpuP2P& md)
     for (uint32_t r = 0; r < b.K; ++r) {
         std::vector<Req> reqs;
         for (uint32_t s = 0; s < b.r_depth[r]; ++s) {
-            const auto w = build_init_reqs(r, s, b.r_batch[r], b.r_bytes[r], b.r_lba_span[r], b.lba_bytes, b.r_block_step[r], b.r_block_off[r]);
+            const auto w = slot_reqs(b, r, s);
             reqs.insert(reqs.end(), w.begin(), w.end());
         }
         std::vector<uint8_t> got(static_cast<size_t>(b.r_depth[r]) * b.r_batch[r] * b.r_bytes[r]);
@@ -779,7 +836,7 @@ double run_stream_submit(BenchCtx& b)
             static constexpr uint32_t UNBLOCK_DRAIN_MS = 1000;
             for (uint32_t r = 0; r < b.K; ++r) {
                 if (!drain_stream_nothrow(ios[r].s)) {
-                    b.ring_ptrs[r]->cpl.tail.store(UINT64_MAX, std::memory_order_release);
+                    b.ring_ptrs[r]->cpl.tail.store(WAIT_RELEASE_ALL, std::memory_order_release);
                     drain_stream_nothrow(ios[r].s, UNBLOCK_DRAIN_MS);
                 }
                 drain_stream_nothrow(comps[r].s);
@@ -793,7 +850,7 @@ double run_stream_submit(BenchCtx& b)
         while (mono_ns() < end_ns) {
             if (b.arb_error->load(std::memory_order_acquire)) throw std::runtime_error("arbiter failed");
             if (!started_meas && mono_ns() >= warm_end) {
-                if (b.gemm_measure) b.gemm_measure->store(true, std::memory_order_release);
+                b.begin_measure();
                 started_meas = true;
             }
             for (uint32_t r = 0; r < b.K; ++r) {
@@ -885,7 +942,7 @@ double run_cpu_sync(BenchCtx& b)
         while (mono_ns() < end_ns) {
             if (b.arb_error->load(std::memory_order_acquire)) throw std::runtime_error("arbiter failed");
             if (!started_meas && mono_ns() >= warm_end) {
-                if (b.gemm_measure) b.gemm_measure->store(true, std::memory_order_release);
+                b.begin_measure();
                 started_meas = true;
             }
             for (uint32_t r = 0; r < b.K; ++r) {
@@ -1046,7 +1103,7 @@ double run_persistent_2sm(BenchCtx& b)
                     wave_t[r] = now;
                 }
                 captured_warm = true;
-                if (b.gemm_measure) b.gemm_measure->store(true, std::memory_order_release);
+                b.begin_measure();
             }
             if (captured_warm && b.is_qos) {
                 const uint64_t d0 = __atomic_load_n(h_done_arr.ptr, __ATOMIC_ACQUIRE);
@@ -1100,6 +1157,8 @@ int run_readers(const Options& opt)
     if (opt.check && !check_refusal(opt.issuer, opt.method, opt.consumer, opt.workload).empty())
         throw std::invalid_argument(check_refusal(opt.issuer, opt.method, opt.consumer, opt.workload));
     if (opt.rate_gbps > 0 && opt.method != "zerosm") throw std::invalid_argument("ARB_RATE_GBPS paces --method zerosm only");
+    if (opt.reader_drive && (opt.method != "zerosm" || opt.consumer != "none"))
+        throw std::invalid_argument("ARB_READER_DRIVE: --method zerosm --consumer none only (a slot's blocks never change)");
 
     const uint32_t K = opt.readers;
     const bool use_nvme = (opt.issuer == "nvme");
@@ -1111,7 +1170,7 @@ int run_readers(const Options& opt)
 
     if (opt.req_bytes % LBA_BYTES != 0)
         throw std::invalid_argument("req_bytes must be a multiple of 4096");
-    if (opt.parts.size() > 1 && (STRIPE_4K * LBA_BYTES) % opt.req_bytes != 0)
+    if (opt.drives() > 1 && (STRIPE_4K * LBA_BYTES) % opt.req_bytes != 0)
         throw std::invalid_argument("req_bytes must divide 256 KiB stripe for multi-drive");
     const bool verify_k = (opt.consumer == "kernel");
     const MethodSpec spec = method_spec(opt.method, verify_k);
@@ -1202,7 +1261,9 @@ int run_readers(const Options& opt)
     unsigned issuer_errs = 0;
     double busy_ratio = 0.0;
     std::vector<double> busy_time;
-    std::vector<std::vector<std::vector<double>>> timeline;  // per arbiter thread, every TIMELINE_NS: busy ns, completions per drive
+    std::vector<double> arb_cpu_s;  // CPU s of each arbiter thread, and of the wave thread, in the measured window
+    double wave_cpu_s = 0.0;
+    std::vector<std::vector<std::vector<double>>> timeline;  // per arbiter thread, every TIMELINE_NS: busy ns, completions then in flight per drive
     unsigned workers = 0;
     bool arb_failed = false;
 
@@ -1247,6 +1308,7 @@ int run_readers(const Options& opt)
             held = std::make_unique<HeldParts>(opt.parts);
             for (unsigned w = 0; w < W; ++w) {
                 auto is = std::make_unique<MultiDriveCpuP2P>(*held, opt.nvme_bdf, opt.arb_queues, opt.arb_qdepth, w * opt.arb_queues);
+                if (!opt.flush) is->skip_flush_for_timing();
                 nvme_issuers.push_back(is.get());
                 issuers.push_back(std::move(is));
             }
@@ -1288,14 +1350,23 @@ int run_readers(const Options& opt)
             icfg.ns_per_byte = slope;
             icfg.dma_stamp = verify_k || opt.dma_payload;
             icfg.dma_payload = opt.dma_payload;
+            icfg.drives = opt.emu_drives;
+            icfg.slow = opt.emu_slow;
             icfg.ctx = ctx;
             for (unsigned w = 0; w < W; ++w) issuers.push_back(std::make_unique<EmuP2PIssuer>(icfg, ext_bases));
             wcfg.depth = (is_qos || opt.delay_us > 0) ? icfg.channels : std::max<unsigned>(2048U, K * opt.depth * opt.batch);
         }
 
         std::vector<double> weights(K, 1.0);
-        std::vector<std::unique_ptr<Wfq>> wfqs;  // one per arbiter thread; a thread's readers are its only tenants
-        for (unsigned w = 0; w < W; ++w) wfqs.push_back(std::make_unique<Wfq>(wcfg, weights));
+        // Per arbiter thread (its readers are its only tenants): one fair queue, or with several drives one per drive, each
+        // capped at wcfg.depth (one drive's queues for this thread), so no drive holds the others' slots.
+        const size_t nd = opt.drives();
+        const uint64_t stripe_lbas = use_nvme ? nvme_issuers[0]->stripe_lbas() : STRIPE_4K;
+        std::vector<std::unique_ptr<Wfq>> wfqs;
+        std::vector<std::unique_ptr<DriveQueues>> dqs;
+        for (unsigned w = 0; w < W; ++w)
+            if (nd > 1) dqs.push_back(std::make_unique<DriveQueues>(wcfg, weights, nd, stripe_lbas));
+            else wfqs.push_back(std::make_unique<Wfq>(wcfg, weights));
 
         std::atomic<bool> stop_arb{false};
         std::atomic<bool> arb_error{false};
@@ -1303,10 +1374,10 @@ int run_readers(const Options& opt)
         const bool use_ordered = spec.needs_ordered_cpl;
         std::vector<CommitRing<RING_CAP>> commit_rings(use_ordered ? K : 0U);
         // Per thread: polls that moved a ring index (busy_polls / polls), time in polls that moved anything (as serve_live
-        // counts it; these issuers hold no completion), and every TIMELINE_NS its busy ns and completions per drive so far.
-        struct alignas(64) WorkerLog { uint64_t polls = 0, busy_polls = 0; double busy_ns = 0, run_ns = 0; std::vector<std::vector<double>> tl; };
+        // counts it; these issuers hold no completion), and every TIMELINE_NS its busy ns, completions per drive so far and
+        // commands in flight per drive.
+        struct alignas(64) WorkerLog { uint64_t polls = 0, busy_polls = 0; double busy_ns = 0, run_ns = 0, cpu_end_s = 0; std::vector<std::vector<double>> tl; };
         std::vector<WorkerLog> logs(W);
-        const size_t tl_cols = use_nvme ? opt.parts.size() : 0;  // the emulated issuer counts no completions per drive
         const double t_start = cli::now_ns();
         const auto worker = [&](unsigned w) {
             try {
@@ -1324,29 +1395,52 @@ int run_readers(const Options& opt)
             WorkerLog& lg = logs[w];
             lg.tl.reserve(static_cast<size_t>((opt.warm_ms + opt.dur_ms) * 1e6 / TIMELINE_NS) + 16);
             const auto sample = [&] {
+                const Issuer& is = *issuers[w];
                 std::vector<double> row{lg.busy_ns};
-                for (size_t d = 0; d < tl_cols; ++d)
-                    row.push_back(static_cast<double>(nvme_issuers[w]->drive_taken(d)));
+                for (size_t d = 0; d < is.drive_count(); ++d) row.push_back(static_cast<double>(is.drive_taken(d)));
+                for (size_t d = 0; d < is.drive_count(); ++d) row.push_back(static_cast<double>(is.drive_inflight(d)));
                 lg.tl.push_back(std::move(row));
             };
             try {
                 Issuer& is = *issuers[w];
-                Wfq& q = *wfqs[w];
                 check_cu(cuCtxSetCurrent(ctx), "arb set ctx");
-                double now = cli::now_ns(), next_tl = t_start + TIMELINE_NS;
-                const double t0 = now;
-                while (!stop_arb.load(std::memory_order_acquire)) {
-                    const uint64_t sum0 = ring_sum();
-                    const unsigned moved = use_ordered ? serve_ordered(mine, ex, q, is, now, arb_stats[w], commit_rings)
-                                                       : serve(mine, ex, q, is, now, arb_stats[w]);
-                    const double t = cli::now_ns();
-                    ++lg.polls;
-                    if (ring_sum() != sum0) ++lg.busy_polls;
-                    if (moved) lg.busy_ns += t - now;
-                    for (; t >= next_tl; next_tl += TIMELINE_NS) sample();
-                    now = t;
+                cli::IdleWait idle(opt.idle_ns, opt.idle_spin_ns);
+                const auto loop = [&](DriveQueues& q) {
+                    double now = cli::now_ns(), next_tl = t_start + TIMELINE_NS;
+                    const double t0 = now;
+                    while (!stop_arb.load(std::memory_order_acquire)) {
+                        const uint64_t sum0 = ring_sum();
+                        const unsigned moved = use_ordered ? serve_ordered(mine, ex, q, is, now, arb_stats[w], commit_rings)
+                                                           : serve(mine, ex, q, is, now, arb_stats[w]);
+                        const double t = cli::now_ns();
+                        ++lg.polls;
+                        if (ring_sum() != sum0) ++lg.busy_polls;
+                        if (moved) lg.busy_ns += t - now;
+                        for (; t >= next_tl; next_tl += TIMELINE_NS) sample();
+                        now = (idle.on() && idle.after_poll(moved != 0, t, [] { return HUGE_VAL; })) ? cli::now_ns() : t;  // a nap is not busy time
+                    }
+                    lg.run_ns = now - t0;
+                };
+                if (!dqs.empty()) {
+                    loop(*dqs[w]);
+                } else {  // one queue: main's loop as written; through the lambda above it ran 4 % slower at one drive
+                    Wfq& q = *wfqs[w];
+                    double now = cli::now_ns(), next_tl = t_start + TIMELINE_NS;
+                    const double t0 = now;
+                    while (!stop_arb.load(std::memory_order_acquire)) {
+                        const uint64_t sum0 = ring_sum();
+                        const unsigned moved = use_ordered ? serve_ordered(mine, ex, q, is, now, arb_stats[w], commit_rings)
+                                                           : serve(mine, ex, q, is, now, arb_stats[w]);
+                        const double t = cli::now_ns();
+                        ++lg.polls;
+                        if (ring_sum() != sum0) ++lg.busy_polls;
+                        if (moved) lg.busy_ns += t - now;
+                        for (; t >= next_tl; next_tl += TIMELINE_NS) sample();
+                        now = (idle.on() && idle.after_poll(moved != 0, t, [] { return HUGE_VAL; })) ? cli::now_ns() : t;  // a nap is not busy time
+                    }
+                    lg.run_ns = now - t0;
                 }
-                lg.run_ns = now - t0;
+                lg.cpu_end_s = thread_cpu_s(CLOCK_THREAD_CPUTIME_ID);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "xmem::arbiter: arb_thread failed: %s\n", e.what());
                 arb_error.store(true, std::memory_order_release);
@@ -1367,7 +1461,11 @@ int run_readers(const Options& opt)
             ArbJoiner(const ArbJoiner&) = delete;
             ArbJoiner& operator=(const ArbJoiner&) = delete;
         } arb_joiner(stop_arb, arb_threads);
-        for (unsigned w = 0; w < W; ++w) arb_threads.emplace_back(worker, w);
+        std::vector<clockid_t> arb_clocks(W);
+        for (unsigned w = 0; w < W; ++w) {
+            arb_threads.emplace_back(worker, w);
+            if (pthread_getcpuclockid(arb_threads.back().native_handle(), &arb_clocks[w])) throw std::runtime_error("pthread_getcpuclockid failed");
+        }
 
         BenchCtx b{opt, ctx, K, is_qos, verify_k, lba_mode, eff_lba_bytes, sectors_per_4k, sectors_per_4k_shift,
                    eff_lba_span, ring_ptrs, ring_dptrs, ext_bases, r_bytes, r_batch, r_depth,
@@ -1375,13 +1473,14 @@ int run_readers(const Options& opt)
                    d_err.ptr, d_ver.ptr, &arb_error, opt.co_gemm ? &co_runner.measure : nullptr,
                    std::vector<uint64_t>(K, 0), std::vector<uint64_t>(K, 0),
                    std::vector<std::vector<double>>(K),
-                   [&]() { arb_joiner.stop_now(); }};
+                   [&]() { arb_joiner.stop_now(); }, arb_clocks, {}};
         for (uint32_t r = 0; r < K; ++r) b.lats_us[r].reserve(16384);
 
         if (opt.method == "zerosm") meas_s = run_zerosm(b);
         else if (opt.method == "stream_submit") meas_s = run_stream_submit(b);
         else if (opt.method == "cpu_sync") meas_s = run_cpu_sync(b);
         else meas_s = run_persistent_2sm(b);
+        const double wave_cpu_end = thread_cpu_s(CLOCK_THREAD_CPUTIME_ID);
 
         arb_joiner.stop_now();
         co_runner.finish();
@@ -1399,10 +1498,15 @@ int run_readers(const Options& opt)
             issuer_errs += issuers[w]->errors();
             busy_ratio += logs[w].polls ? static_cast<double>(logs[w].busy_polls) / logs[w].polls / W : 0.0;
             busy_time.push_back(logs[w].run_ns > 0 ? logs[w].busy_ns / logs[w].run_ns : 0.0);
+            if (b.cpu_at_meas.size() == W + 1) arb_cpu_s.push_back(logs[w].cpu_end_s - b.cpu_at_meas[w + 1]);
         }
+        if (!b.cpu_at_meas.empty()) wave_cpu_s = wave_cpu_end - b.cpu_at_meas[0];
         std::transform(logs.begin(), logs.end(), std::back_inserter(timeline), [](WorkerLog& lg) { return std::move(lg.tl); });
         workers = W;
         arb_failed = arb_error.load(std::memory_order_acquire);
+        unsigned long long flushes = 0;  // shows which side of an ARB_FLUSH 1 / 0 pair a run was on
+        for (const MultiDriveCpuP2P* is : nvme_issuers) flushes += is->flushes();
+        if (use_nvme) std::fprintf(stderr, "flush,%d,%llu\n", int(opt.flush), flushes);
     }
 
     uint64_t h_err = 0, h_ver = 0;
@@ -1451,7 +1555,10 @@ int run_readers(const Options& opt)
     }
     fprintf(fc.f, ",\"arb_workers\":%u,\"arb_queues\":%u,\"arb_busy_time\":[", workers, opt.arb_queues);
     for (size_t w = 0; w < busy_time.size(); ++w) fprintf(fc.f, "%s%.4f", w ? "," : "", busy_time[w]);
-    fprintf(fc.f, "],\"timeline_ms\":%.0f,\"timeline\":[", TIMELINE_NS / 1e6);
+    fprintf(fc.f, "],\"arb_cpu_s\":[");
+    for (size_t w = 0; w < arb_cpu_s.size(); ++w) fprintf(fc.f, "%s%.4f", w ? "," : "", arb_cpu_s[w]);
+    fprintf(fc.f, "],\"wave_cpu_s\":%.4f,\"idle_us\":%.1f,\"idle_spin_us\":%.1f", wave_cpu_s, opt.idle_ns / 1e3, opt.idle_spin_ns / 1e3);
+    fprintf(fc.f, ",\"timeline_ms\":%.0f,\"timeline\":[", TIMELINE_NS / 1e6);
     for (size_t w = 0; w < timeline.size(); ++w) {
         fprintf(fc.f, "%s[", w ? "," : "");
         for (size_t i = 0; i < timeline[w].size(); ++i) {
@@ -1523,9 +1630,15 @@ int entry(int argc, char** argv)
         }
         opt.nvme_bdf = xmem::env_str("XMEM_NVME");
         opt.rate_gbps = xmem::env_f64("ARB_RATE_GBPS", 0, 0);
+        opt.idle_ns = xmem::env_f64("ARB_IDLE_US", 0, 0) * 1e3;
+        opt.idle_spin_ns = xmem::env_f64("ARB_IDLE_SPIN_US", opt.idle_ns / 1e3, 0) * 1e3;
         opt.max_conn = xmem::env_str("CUDA_DEVICE_MAX_CONNECTIONS");
         opt.arb_queues = static_cast<unsigned>(xmem::env_u64("ARB_QUEUES", 6, 1, 64));
         opt.arb_qdepth = static_cast<unsigned>(xmem::env_u64("ARB_QDEPTH", 63, 1, xmem::IDS));
+        opt.flush = xmem::env_u64("ARB_FLUSH", 1, 0, 1) != 0;
+        opt.emu_drives = static_cast<unsigned>(xmem::env_u64("EMU_DRIVES", 1, 1, xmem::DRIVES));
+        opt.emu_slow = xmem::env_f64("EMU_SLOW", 1, 1);
+        opt.reader_drive = xmem::env_u64("ARB_READER_DRIVE", 0, 0, 1) != 0;
         // one arbiter thread per drive unless set; each serves readers r = w, w + W, ... on its own queues of every drive
         const size_t per_drive = opt.issuer == "nvme" ? std::min<size_t>(opt.parts.size(), opt.readers) : 1;
         const unsigned workers = static_cast<unsigned>(xmem::env_u64("ARB_WORKERS", std::max<size_t>(per_drive, 1), 1, opt.readers));

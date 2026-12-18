@@ -1,9 +1,10 @@
 // CPU-issued P2P issuer: one host thread drives `nq` NVMe queue pairs on reserved queue ids of one drive bound to
-// xmem_nvme. SQ and CQ live in pinned host RAM; the data moves SSD <-> VRAM by P2P, into the tenants' extents (extent.h);
+// xmem_nvme. The SQs live in pinned host RAM, the CQs too, or in VRAM for the relay arm, which reads them on the GPU only
+// (wave_relay.h); the data moves SSD <-> VRAM by P2P, into the tenants' extents (extent.h);
 // per command slot one PRP-list page in pinned host RAM holds the pieces past PRP1. Queue setup as bench/ssd_cpu.cu
 // (XMEM_HOST, XMEM_QUEUE, BAR0 doorbells). The extents' VRAM is pinned under the issuer's own /dev/xmem file too (pin,
 // adopt), so closing it, also at exit or on a crash, deletes the queues before anything they use is unpinned.
-// On a GPU without GPUDirect RDMA write ordering reap flushes the peer writes before it returns completions, so
+// Wherever the GPU offers the host flush, reap flushes the peer writes before it returns completions, so
 // the issuer is made, and reaps, with that GPU's context current; the flushes are counted and timed, and completions are
 // held so that one flush covers several (FlushHold, issuer.h). One SQ doorbell
 // write per queue and kick(). Over Memory::host extents (pin_host) the data land in host RAM instead: no P2P, no flush.
@@ -16,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,24 +30,76 @@
 
 namespace xmem::arbiter {
 
+// Exportable GPUDirect-capable VMM VRAM allocation for direct NVMe P2P DMA.
+struct P2pVramExtent {
+    size_t len = 0;
+    CUdeviceptr ptr = 0;
+    CUmemGenericAllocationHandle handle = 0;
+    bool mapped = false;
+
+    P2pVramExtent() = default;
+    P2pVramExtent(CUdevice dev, size_t req_bytes)
+    {
+        const CUmemAllocationProp prop = xmem::p2p_vram(dev);
+        size_t gran = 0;
+        check_cu(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "alloc gran");
+        len = ((req_bytes + gran - 1) / gran) * gran;
+        try {
+            check_cu(cuMemCreate(&handle, len, &prop, 0), "cuMemCreate");
+            check_cu(cuMemAddressReserve(&ptr, len, 0, 0, 0), "cuMemAddressReserve");
+            check_cu(cuMemMap(ptr, len, 0, handle, 0), "cuMemMap");
+            mapped = true;
+            CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+            check_cu(cuMemSetAccess(ptr, len, &access, 1), "cuMemSetAccess");
+            check_cu(cuMemsetD8(ptr, 0, len), "cuMemsetD8 p2p extent");
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~P2pVramExtent() { release(); }
+    P2pVramExtent(const P2pVramExtent&) = delete;
+    P2pVramExtent& operator=(const P2pVramExtent&) = delete;
+
+    FdGuard export_fd() const
+    {
+        int vfd = -1;
+        check_cu(cuMemExportToShareableHandle(&vfd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
+                 "cuMemExportToShareableHandle");
+        return FdGuard(vfd);
+    }
+
+    void release() noexcept
+    {
+        if (mapped) log_cu_err(cuMemUnmap(ptr, len), "cuMemUnmap");
+        if (ptr) log_cu_err(cuMemAddressFree(ptr, len), "cuMemAddressFree");
+        if (handle) log_cu_err(cuMemRelease(handle), "cuMemRelease");
+        mapped = false;
+        ptr = 0;
+        handle = 0;
+        len = 0;
+    }
+};
+
 class CpuP2P : public Issuer {
 public:
     // bdf: the controller's PCI address; dma: domain << 16 | bus << 8 | devfn; qid0: the first reserved queue id
     // (xmem_first_qid, clear of Linux's doorbells); nq queues of `depth` (<= IDS) commands each; nsid of the namespace.
+    // cq: Memory::vram for the relay arm (cq_device); the host then cannot reap.
     CpuP2P(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth, uint32_t nsid,
-           uint32_t lba_bytes, const Extents& ex)
+           uint32_t lba_bytes, const Extents& ex, Memory cq = Memory::host)
         : ex_(ex), nsid_(nsid), lba_bytes_(lba_bytes), depth_(depth), dma_(dma)
     {
         if (!lba_bytes)
             throw std::invalid_argument("cpu issuer: an LBA size of 0");
         try {
-            setup(bdf, dma, qid0, nq, depth);
+            setup(bdf, dma, qid0, nq, depth, cq);
         } catch (...) {  // the destructor does not run for a constructor that throws
-            release();
+            destroy();
             throw;
         }
     }
-    ~CpuP2P() override { release(); }
+    ~CpuP2P() override { destroy(); }
     CpuP2P(const CpuP2P&) = delete;
     CpuP2P& operator=(const CpuP2P&) = delete;
 
@@ -94,11 +148,135 @@ public:
 
     bool submit(const Cmd& c, double now_ns) override
     {
+        CmdId at;
+        return submit(c, now_ns, at);
+    }
+    // As submit(); at: the queue index and command id it used, for a caller that keys its records by them (WaveIssuer).
+    bool submit(const Cmd& c, double now_ns, CmdId& at)
+    {
+        return take_slot(c, now_ns, at, [](unsigned) { return true; });
+    }
+    // As submit(), on the queues usable(queue index) allows (WaveIssuer's relay arm), the last one used first: a queue
+    // carries one wave at a time, so a wave on few queues leaves the others to the next waves.
+    template <class Usable> bool submit(const Cmd& c, double now_ns, CmdId& at, Usable&& usable)
+    {
+        if (!take_slot(c, now_ns, at, usable)) return false;
+        next_ = at.queue;
+        return true;
+    }
+    void kick() override
+    {
+        for (Q& q : q_) q.kick();
+    }
+
+    unsigned reap(Done* out, unsigned max, double now_ns) override
+    {
+        if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));  // no flush to share: none held
+        return hold_.reap(out, max, now_ns, hold_ns(), in_flight_,
+                          [&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });
+    }
+    // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
+    // (MultiDriveCpuP2P: one flush covers all its drives)
+    unsigned take_unflushed(Done* out, unsigned max, double now_ns)
+    {
+        return take_each(max, now_ns, [&](CmdId, const Done& d) { *out++ = d; });
+    }
+    // f(where, completion) for each completion taken, at most max, before any flush: the caller hands none on before
+    // flushed() (take_unflushed, WaveIssuer). The command id is free again once f returns.
+    template <class F> unsigned take_each(unsigned max, double now_ns, F&& f)
+    {
+        unsigned n = 0;
+        for (unsigned k = 0; k < q_.size(); k++) {
+            Q& q = q_[k];
+            n += q.reap(max - n, [&](unsigned id, uint16_t status) {
+                if (id >= depth_ || !q.busy[id])  // the real command is unknown: its count and budget would leak for good
+                    throw std::runtime_error("cpu issuer: a completion for no command in flight; the controller is not trusted");
+                q.busy[id] = 0;
+                errors_ += status != 0;
+                f(CmdId{k, id}, Done{q.cmd[id], now_ns - q.sent[id], status});
+                q.free.push_back(id);
+            });
+        }
+        in_flight_ -= n, taken_ += n;
+        return n;
+    }
+    // f(where) for each command in flight that was sent before sent_before_ns (a deadline scan; it stays in flight).
+    template <class F> void overdue(double sent_before_ns, F&& f) const
+    {
+        for (unsigned k = 0; k < q_.size(); k++)
+            for (unsigned id = 0; id < depth_; id++)
+                if (q_[k].busy[id] && q_[k].sent[id] < sent_before_ns) f(CmdId{k, id});
+    }
+    unsigned queues() const { return unsigned(q_.size()); }
+    unsigned depth() const { return depth_; }
+    // The relay arm (WaveIssuer): no CQ entry is read, so errors() counts nothing and nothing is taken by take_each().
+    // free_ids(q, n, f): the n oldest commands on queue q are done; f(where) for each, then its id is free.
+    // release(q, n): the CQ head passes n entries.
+    static constexpr unsigned cq_entries() { return QD; }
+    unsigned reach() const { return queues(); }  // the queues one command may go to
+    uint64_t cq_head(unsigned q) const { return q_[q].position(); }
+    template <class F> void free_ids(unsigned q, unsigned n, F&& f)
+    {
+        Q& x = q_[q];
+        x.oldest(n, [&](unsigned id) {
+            x.busy[id] = 0;
+            f(CmdId{q, id});
+            x.free.push_back(id);
+        });
+        in_flight_ -= n;
+    }
+    void release(unsigned q, unsigned n) { q_[q].release(n), taken_ += n; }
+    // The CQs in VRAM, one per queue, for the relay arm's stream waits and its consumers (RelayOps).
+    std::vector<CUdeviceptr> cq_device() const
+    {
+        if (!cq_) throw std::logic_error("cpu issuer: the CQs are in host memory");
+        std::vector<CUdeviceptr> d;
+        for (size_t k = 0; k < q_.size(); k++) d.push_back(cq_->ptr + k * NVME_PAGE);
+        return d;
+    }
+    unsigned long long cq_reads() const  // CQ entries the host loaded (QueuePair::reads)
+    {
+        unsigned long long n = 0;
+        for (const Q& q : q_) n += q.reads;
+        return n;
+    }
+    // n completions just taken, returned once their data are visible to the GPU
+    unsigned flushed(unsigned n)
+    {
+        if (n && flush_ && !timing_only_) {  // else a GPU consumer could see a completion before its data
+            const auto t0 = std::chrono::steady_clock::now();
+            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                     "cuFlushGPUDirectRDMAWrites");
+            flush_ns_ += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+            flushes_++;
+        }
+        return n;
+    }
+    unsigned errors() const override { return errors_; }
+    unsigned long long taken() const override { return taken_; }
+    unsigned in_flight() const { return in_flight_; }
+
+    // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
+    // completion before its data have landed.
+    void skip_flush_for_timing() { timing_only_ = true; }
+    // How long the oldest held completion may wait for others to share its flush (default: one mean flush time).
+    void hold_for(double ns) { hold_ns_ = ns; }
+    void hold_min_qd(unsigned qd) { hold_min_qd_ = qd; }
+    double hold_ns() const { return in_flight_ < hold_min_qd_ ? 0.0 : hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0; }
+    bool needs_flush() const { return flush_; }
+    unsigned long long flushes() const { return flushes_; }
+    double flush_ns() const { return flush_ns_; }
+
+private:
+    template <class Usable> bool take_slot(const Cmd& c, double now_ns, CmdId& at, Usable&& usable)
+    {
         Q* q = nullptr;
         for (unsigned i = 0; i < q_.size() && !q; i++) {  // round robin over queues with a free id
+            at.queue = next_;
             Q& t = q_[next_];
             if (++next_ == q_.size()) next_ = 0;
-            if (!t.free.empty()) q = &t;
+            if (!t.free.empty() && usable(at.queue)) q = &t;
         }
         if (!q)
             return false;
@@ -121,6 +299,7 @@ public:
         }
         q->free.pop_back();
         q->busy[id] = 1;
+        at.cid = id;
         uint32_t* e = q->entry();
         e[0] = uint32_t(c.op) | id << 16;
         e[1] = nsid_;
@@ -133,79 +312,25 @@ public:
         in_flight_++;
         return true;
     }
-    void kick() override
-    {
-        for (Q& q : q_) q.kick();
-    }
-
-    unsigned reap(Done* out, unsigned max, double now_ns) override
-    {
-        if (!flush_ || timing_only_) return flushed(take_unflushed(out, max, now_ns));  // no flush to share: none held
-        return hold_.reap(out, max, now_ns, hold_ns(), in_flight_,
-                          [&](Done* d, unsigned m) { return take_unflushed(d, m, now_ns); }, [&](unsigned n) { flushed(n); });
-    }
-    // reap without the flush, for a caller that passes the count to flushed() before it hands any completion on
-    // (MultiDriveCpuP2P: one flush covers all its drives)
-    unsigned take_unflushed(Done* out, unsigned max, double now_ns)
-    {
-        unsigned n = 0;
-        for (Q& q : q_)
-            q.reap(max - n, [&](unsigned id, uint16_t status) {
-                if (id >= depth_ || !q.busy[id])  // the real command is unknown: its count and budget would leak for good
-                    throw std::runtime_error("cpu issuer: a completion for no command in flight; the controller is not trusted");
-                q.busy[id] = 0;
-                errors_ += status != 0;
-                out[n++] = Done{q.cmd[id], now_ns - q.sent[id], status};
-                q.free.push_back(id);
-            });
-        in_flight_ -= n, taken_ += n;
-        return n;
-    }
-    // n completions just taken, returned once their data are visible to the GPU
-    unsigned flushed(unsigned n)
-    {
-        if (n && flush_ && !timing_only_) {  // else a GPU consumer could see a completion before its data
-            const auto t0 = std::chrono::steady_clock::now();
-            check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
-                     "cuFlushGPUDirectRDMAWrites");
-            flush_ns_ += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-            flushes_++;
-        }
-        return n;
-    }
-    unsigned errors() const override { return errors_; }
-    unsigned long long taken() const override { return taken_; }
-
-    // Measurement only, to time the flush by its absence: reap no longer flushes, so a GPU consumer may see a
-    // completion before its data have landed.
-    void skip_flush_for_timing() { timing_only_ = true; }
-    // How long the oldest held completion may wait for others to share its flush (default: one mean flush time).
-    void hold_for(double ns) { hold_ns_ = ns; }
-    void hold_min_qd(unsigned qd) { hold_min_qd_ = qd; }
-    double hold_ns() const { return in_flight_ < hold_min_qd_ ? 0.0 : hold_ns_ >= 0 ? hold_ns_ : flushes_ ? flush_ns_ / flushes_ : 0; }
-    bool needs_flush() const { return flush_; }
-    unsigned long long flushes() const { return flushes_; }
-    double flush_ns() const { return flush_ns_; }
-
-private:
-    void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth)
+    void setup(const std::string& bdf, uint32_t dma, uint16_t qid0, unsigned nq, unsigned depth, Memory cq)
     {
         if (!nq || !depth || depth > IDS)
             throw std::invalid_argument("cpu issuer: 1 <= depth <= 63 and at least one queue");
         CUdevice dev = 0;
-        int order = 0;
+        int order = 0, flush_opts = 0;
         check_cu(cuCtxGetDevice(&dev), "cpu issuer: current CUDA device");
         check_cu(cuDeviceGetAttribute(&order, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WRITES_ORDERING, dev),
                  "gpu direct rdma ordering");
-        flush_ = ex_.vram() && order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER;  // host extents: no peer write to the GPU
-        if (flush_) {
-            int flush_opts = 0;
-            check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),
-                     "gpu direct rdma flush opts");
-            if (!(flush_opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST))
-                throw std::runtime_error("cpu issuer: GPU lacks GPUDirect RDMA ordering and host flush");
-        }
+        check_cu(cuDeviceGetAttribute(&flush_opts, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_FLUSH_WRITES_OPTIONS, dev),
+                 "gpu direct rdma flush opts");
+        // Flush wherever the GPU offers it: the ordering attribute orders peer writes into the GPU, not a data write
+        // against its completion, which goes to host memory. Host extents: no peer write to the GPU.
+        flush_ = ex_.vram() && (flush_opts & CU_FLUSH_GPU_DIRECT_RDMA_WRITES_OPTION_HOST);
+        if (ex_.vram() && !flush_ && order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER)
+            throw std::runtime_error("cpu issuer: GPU lacks GPUDirect RDMA ordering and host flush");
+        // CQs in VRAM: no host flush runs, so the GPU orders peer writes itself or behind a stream wait.
+        if (cq == Memory::vram && order < CU_GPU_DIRECT_RDMA_WRITES_ORDERING_OWNER && !device_can(CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES))
+            throw std::runtime_error("cpu issuer: CQs in VRAM need GPUDirect RDMA write ordering or a stream wait that flushes");
         xm_ = open("/dev/xmem", O_RDWR);
         if (xm_ < 0)
             throw std::runtime_error("cpu issuer: open /dev/xmem");
@@ -236,11 +361,12 @@ private:
         if (ioctl(xm_, XMEM_HOST, &hp))
             throw std::runtime_error("cpu issuer: pin host memory");
         host_pinned_ = true;
+        const std::vector<uint64_t> cq_bus = cq == Memory::vram ? vram_cqs(dev, nq) : std::vector<uint64_t>();
         for (unsigned k = 0; k < nq; k++) {
             Q q{};
             q.qid = uint16_t(qid0 + k);
             q.sq = reinterpret_cast<uint32_t*>(host_ + k * per);
-            q.cq = reinterpret_cast<const volatile uint32_t*>(host_ + k * per + 4096);
+            q.cq = cq_ ? nullptr : reinterpret_cast<const volatile uint32_t*>(host_ + k * per + 4096);
             q.sq_db = reinterpret_cast<volatile uint32_t*>(db_ + 2ul * q.qid * stride);
             q.cq_db = reinterpret_cast<volatile uint32_t*>(db_ + (2 * q.qid + 1) * stride);
             for (unsigned b = 0; b < depth; b++) {
@@ -251,15 +377,29 @@ private:
             q.cmd.resize(depth);
             q.sent.resize(depth);
             q.busy.resize(depth);
-            xmem_queue x{dma, q.qid, (uint16_t) QD, bus[(k * per) / 4096], bus[(k * per) / 4096 + 1]};
+            xmem_queue x{dma, q.qid, (uint16_t) QD, bus[(k * per) / 4096], cq_ ? cq_bus[k] : bus[(k * per) / 4096 + 1]};
             if (ioctl(xm_, XMEM_QUEUE, &x))
                 throw std::runtime_error("cpu issuer: create queue " + std::to_string(q.qid) + ": " + strerror(errno));
             q_.push_back(std::move(q));
         }
     }
-    void release()
+    // A page of VRAM per CQ, zeroed (phase 0: nothing posted) and pinned for the drive; returns their bus addresses.
+    // Ordering: an entry and its command's payload are then posted writes of one PCIe function to one BAR, so the payload
+    // arrives first and no host flush is needed (a drive that writes entries with Relaxed Ordering breaks this). With the
+    // CQ in host RAM nothing would order the two. bench_wave's content check is the test of it.
+    std::vector<uint64_t> vram_cqs(CUdevice dev, unsigned nq)
+    {
+        cq_ = std::make_unique<P2pVramExtent>(dev, size_t{nq} * NVME_PAGE);
+        check_cu(cuStreamSynchronize(nullptr), "cpu issuer: clear the CQs");  // before the drive can post
+        const std::vector<uint64_t> pages = pin(cq_->export_fd().get(), cq_->ptr, cq_->len);
+        std::vector<uint64_t> bus;
+        for (size_t at = 0; at < size_t{nq} * NVME_PAGE; at += NVME_PAGE) bus.push_back(pages[at / GPU_PAGE] + at % GPU_PAGE);
+        return bus;
+    }
+    void destroy()
     {
         if (xm_ >= 0) close(xm_), xm_ = -1;  // deletes the queues first, then unpins (kernel/xmem.c)
+        if (in_flight_) (void) cq_.release();  // a stream may still wait on an entry that never comes: kept until exit
         if (db_ && db_ != MAP_FAILED) munmap(db_, db_len_);
         db_ = nullptr;
         // host_ is freed only if it was never pinned: if a queue could not be deleted, xmem keeps its pages pinned and
@@ -289,6 +429,7 @@ private:
     uint8_t* db_ = nullptr;
     size_t db_len_ = 0, host_len_ = 0;
     uint8_t* host_ = nullptr;
+    std::unique_ptr<P2pVramExtent> cq_;  // the CQs, a page per queue, when they are in VRAM
     bool host_pinned_ = false, flush_ = false, timing_only_ = false;
     unsigned long long flushes_ = 0;
     double flush_ns_ = 0;

@@ -79,6 +79,24 @@ inline bool drain_stream_nothrow(CUstream s, uint64_t timeout_ms = 2000) noexcep
     }
 }
 
+// Whether the current device has an optional feature (CU_DEVICE_ATTRIBUTE_CAN_*).
+inline bool device_can(CUdevice_attribute a)
+{
+    CUdevice d = 0;
+    int can = 0;
+    check_cu(cuCtxGetDevice(&d), "current device");
+    check_cu(cuDeviceGetAttribute(&can, a, d), "device attribute");
+    return can != 0;
+}
+
+// The current context's most urgent stream priority.
+inline int greatest_stream_priority()
+{
+    int least = 0, greatest = 0;
+    check_cu(cuCtxGetStreamPriorityRange(&least, &greatest), "cuCtxGetStreamPriorityRange");
+    return greatest;
+}
+
 struct StreamGuard {
     CUstream s = nullptr;
     StreamGuard() = default;

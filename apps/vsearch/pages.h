@@ -73,14 +73,19 @@ inline uint64_t in_slots(const plan& p, const layout& l, size_t k)
 }
 
 // Per candidate, the byte of its vector in the reader's VRAM (NONE for none).
-inline void offsets(const plan& p, const layout& l, place w, std::vector<uint64_t>& off)
+inline void offsets(const plan& p, const layout& l, place w, uint64_t* off)
 {
-    off.resize(p.rank.size());
-    for (size_t c = 0; c < off.size(); c++) {
+    for (size_t c = 0; c < p.rank.size(); c++) {
         const int32_t k = p.rank[c];
         off[c] = k < 0 ? NONE : w == place::pages ? in_slots(p, l, k) : w == place::records ? uint64_t(k) * l.record
                                                                                               : l.offset(uint64_t(p.id[k]));
     }
+}
+
+inline void offsets(const plan& p, const layout& l, place w, std::vector<uint64_t>& off)
+{
+    off.resize(p.rank.size());
+    offsets(p, l, w, off.data());
 }
 
 // first[c]: the first distinct id whose page is in chunk c (slots [c * chunk, (c + 1) * chunk)); first[chunks] = ids.

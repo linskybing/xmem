@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "xmem/cq_mark.h"
 #include "xmem/default_cache.cuh"
 #include "xmem/doorbell.h"
 #include "xmem/options.h"
@@ -47,10 +48,9 @@ inline CUresult nvme_wait(CUstream s, CUdeviceptr cq, uint64_t done, unsigned n)
 {
     if (!n)
         return CUDA_SUCCESS;
-    const uint64_t last = done + n - 1;
-    const bool one = !(last / QD & 1);  // the phase a new entry carries on this pass of the ring
-    return cuStreamWaitValue32(s, cq + last % QD * 16 + 12, one ? 1u << 16 : ~(1u << 16),
-                               one ? CU_STREAM_WAIT_VALUE_AND : CU_STREAM_WAIT_VALUE_NOR);
+    const cq_mark m = cq_mark_at(done + n - 1, QD);
+    return cuStreamWaitValue32(s, cq + m.dw3_offset(), m.wait_value(),
+                               m.phase ? CU_STREAM_WAIT_VALUE_AND : CU_STREAM_WAIT_VALUE_NOR);
 }
 
 struct xmem_pin { int32_t fd; uint32_t entries; uint64_t len, out; uint32_t pci, pad; uint64_t va; };  // pci: DMA device; va: for a stock nvidia.ko
@@ -291,10 +291,13 @@ private:
         };
 
         if (cache_used) {
-            // VRAM: 64 KiB of completion queues, then L1; pinned through BAR1, once for each drive that will DMA there.
-            vram_ = detail::alloc_p2p_vram((64 << 10) + static_cast<size_t>(n1) * page);
+            // VRAM: the completion queues, then L1; pinned through BAR1 in 64 KiB pages, once for each drive that will DMA there.
+            constexpr uint64_t CQS = uint64_t{QUEUES} * MPS;
+            static_assert(CQS % (64 << 10) == 0, "L1 starts on a VRAM page");
+            vram_ = detail::alloc_p2p_vram(CQS + static_cast<size_t>(n1) * page);
             std::vector<std::vector<uint64_t>> vbus = pin_vram(vram_.ptr, vram_.handle, vram_.len);
-            cuck(cuMemsetD8(vram_.ptr, 0, 64 << 10), "clear completion queues");
+            const auto vram_bus = [&](uint32_t d, uint64_t off) { return vbus[d][off >> 16] + (off & 0xffff); };
+            cuck(cuMemsetD8(vram_.ptr, 0, CQS), "clear completion queues");
 
             // Host RAM: one submission queue page per GPU queue, then L2 (unless the caller gave it), then the PRP lists.
             const uint32_t queues = drv.nd * drv.nq;
@@ -323,7 +326,7 @@ private:
                 for (uint32_t k = 0; k < drv.nq; k++) {
                     const uint16_t qid = dr.qid0 + k;
                     const size_t n = size_t{d} * drv.nq + k;
-                    xmem_queue x{dr.pci, qid, QD, hbus[d][n], vbus[d][0] + n * MPS};  // NVMe: queue bases page-aligned
+                    xmem_queue x{dr.pci, qid, QD, hbus[d][n], vram_bus(d, n * MPS)};  // NVMe: queue bases page-aligned
                     if (ioctl(fd_, XMEM_QUEUE, &x)) {
                         const int e = errno;
                         fail_sys("create queue " + std::to_string(qid), e, queue_hint(e));
@@ -335,10 +338,8 @@ private:
                     q[n].cq_db = reinterpret_cast<uint32_t*>(dr.bar_dev + dr.db(qid) + dr.stride);
                 }
                 uint64_t* mine = piece.data() + d * (p1 + p2);
-                for (size_t k = 0; k < p1; k++) {
-                    const uint64_t off = (64 << 10) + k * MPS;
-                    mine[k] = vbus[d][off >> 16] + (off & 0xffff);
-                }
+                for (size_t k = 0; k < p1; k++)
+                    mine[k] = vram_bus(d, CQS + k * MPS);
                 if (l2)
                     std::copy(l2bus[d].begin(), l2bus[d].end(), mine + p1);
                 else
@@ -348,7 +349,7 @@ private:
             ck(set_slots(drv, c_.shift, n1, n2, piece, reinterpret_cast<uint64_t*>(host + lists_at), lists_bus.data()), "slot addresses");
             ck(cudaMalloc(&drv.q, queues * sizeof(nvme_queue)), "queues");
             ck(cudaMemcpy(drv.q, q.data(), queues * sizeof(nvme_queue), cudaMemcpyHostToDevice), "queues");
-            c_.l1 = reinterpret_cast<uint8_t*>(vram_.ptr + (64 << 10));
+            c_.l1 = reinterpret_cast<uint8_t*>(vram_.ptr + CQS);
             if (l2)
                 ck(cudaHostGetDevicePointer(&c_.l2, l2, 0), "L2 device pointer");
             else

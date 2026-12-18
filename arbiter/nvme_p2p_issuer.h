@@ -1,4 +1,4 @@
-// Multi-drive kernel-bypass NVMe P2P issuer and VMM extent helper for arbiter benchmarks.
+// Multi-drive kernel-bypass NVMe P2P issuer for arbiter benchmarks.
 // Uses xmem/drives.h probe + xmem::p2p_vram + CpuP2P (zero Linux block layer or host bounce buffer).
 #pragma once
 #include <cuda.h>
@@ -27,57 +27,6 @@
 #include "xmem/options.h"
 
 namespace xmem::arbiter {
-
-// Exportable GPUDirect-capable VMM VRAM allocation for direct NVMe P2P DMA.
-struct P2pVramExtent {
-    size_t len = 0;
-    CUdeviceptr ptr = 0;
-    CUmemGenericAllocationHandle handle = 0;
-    bool mapped = false;
-
-    P2pVramExtent() = default;
-    P2pVramExtent(CUdevice dev, size_t req_bytes)
-    {
-        const CUmemAllocationProp prop = xmem::p2p_vram(dev);
-        size_t gran = 0;
-        check_cu(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "alloc gran");
-        len = ((req_bytes + gran - 1) / gran) * gran;
-        try {
-            check_cu(cuMemCreate(&handle, len, &prop, 0), "cuMemCreate");
-            check_cu(cuMemAddressReserve(&ptr, len, 0, 0, 0), "cuMemAddressReserve");
-            check_cu(cuMemMap(ptr, len, 0, handle, 0), "cuMemMap");
-            mapped = true;
-            CUmemAccessDesc access{{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
-            check_cu(cuMemSetAccess(ptr, len, &access, 1), "cuMemSetAccess");
-            check_cu(cuMemsetD8(ptr, 0, len), "cuMemsetD8 p2p extent");
-        } catch (...) {
-            release();
-            throw;
-        }
-    }
-    ~P2pVramExtent() { release(); }
-    P2pVramExtent(const P2pVramExtent&) = delete;
-    P2pVramExtent& operator=(const P2pVramExtent&) = delete;
-
-    FdGuard export_fd() const
-    {
-        int vfd = -1;
-        check_cu(cuMemExportToShareableHandle(&vfd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
-                 "cuMemExportToShareableHandle");
-        return FdGuard(vfd);
-    }
-
-    void release() noexcept
-    {
-        if (mapped) log_cu_err(cuMemUnmap(ptr, len), "cuMemUnmap");
-        if (ptr) log_cu_err(cuMemAddressFree(ptr, len), "cuMemAddressFree");
-        if (handle) log_cu_err(cuMemRelease(handle), "cuMemRelease");
-        mapped = false;
-        ptr = 0;
-        handle = 0;
-        len = 0;
-    }
-};
 
 // Writes lba_magic(global_blk_idx) across the first seed_bytes of raw unmounted partition `/dev/<part>` via O_DIRECT.
 inline void seed_nvme_pattern(const std::string& part, uint64_t seed_bytes, size_t drive_idx = 0, size_t num_drives = 1)
@@ -137,11 +86,12 @@ private:
 // Striped multi-drive CpuP2P issuer over 1..DRIVES NVMe partitions bound to reserved GPU/arbiter queue ids: queues
 // first_queue .. first_queue + nq - 1 past the first isolated id of each drive, so several issuers (one per arbiter thread,
 // as SPDK's one queue pair per thread) drive the same drives on disjoint queues. Drives may differ in LBA size: commands
-// count in the largest one.
+// count in the largest one. cq: where the CQs live (CpuP2P).
 class MultiDriveCpuP2P : public Issuer {
 public:
-    MultiDriveCpuP2P(const HeldParts& held, const std::string& nvme_given, unsigned nq, unsigned qd, unsigned first_queue = 0)
-        : min_drive_qd_(nq * qd)
+    MultiDriveCpuP2P(const HeldParts& held, const std::string& nvme_given, unsigned nq, unsigned qd, unsigned first_queue = 0,
+                     Memory cq = Memory::host)
+        : min_drive_qd_(nq * qd), nq_(nq), qd_(qd)
     {
         const std::vector<std::string>& parts = held.parts();
         drives_.resize(parts.size());
@@ -161,7 +111,7 @@ public:
             lba_bytes_ = std::max(lba_bytes_, dr.ns.lba_bytes);
             dr.ex = std::make_unique<Extents>(dr.ns.lba_bytes, max_xfer_);
             dr.issuer = std::make_unique<CpuP2P>(dr.ns.bdf, dr.ns.pci, static_cast<uint16_t>(qid0), nq, qd,
-                                                 dr.ns.nsid, dr.ns.lba_bytes, *dr.ex);
+                                                 dr.ns.nsid, dr.ns.lba_bytes, *dr.ex, cq);
             total_qd_ += nq * qd;
         }
         stripe_lbas_ = STRIPE_4K * (NVME_PAGE / lba_bytes_);
@@ -186,12 +136,26 @@ public:
 
     bool submit(const Cmd& c, double now_ns) override
     {
+        CmdId at;
+        return submit(c, now_ns, at);
+    }
+    // As submit(); at: queue drive x queues + the drive's queue index, and the command id (WaveIssuer's keys).
+    bool submit(const Cmd& c, double now_ns, CmdId& at)
+    {
+        return submit(c, now_ns, at, [](unsigned) { return true; });
+    }
+    // As submit(), on the queues usable(queue) allows (WaveIssuer's relay arm).
+    template <class Usable> bool submit(const Cmd& c, double now_ns, CmdId& at, Usable&& usable)
+    {
         if (drives_.size() > 1 && (c.lba % stripe_lbas_) + (c.bytes / lba_bytes()) > stripe_lbas_)
             throw std::invalid_argument("nvme_p2p: request crosses stripe boundary");
         const DriveLba p = drive_lba(c.lba, *this);
         Cmd dc = c;
         dc.lba = p.lba;
-        return drives_[p.drive].issuer->submit(dc, now_ns);
+        const unsigned base = unsigned(p.drive) * nq_;
+        if (!drives_[p.drive].issuer->submit(dc, now_ns, at, [&](unsigned q) { return usable(base + q); })) return false;
+        at.queue += base;
+        return true;
     }
 
     void kick() override
@@ -209,6 +173,54 @@ public:
         return drives_[0].issuer->flushed(total);  // one flush for all drives: they all write into the current context's GPU
     }
 
+    // CpuP2P::take_each over every drive, ids as submit() gave them; then flushed() once for all (one GPU).
+    template <class F> unsigned take_each(unsigned max, double now_ns, F&& f)
+    {
+        unsigned total = 0;
+        for (unsigned d = 0; d < drives_.size() && total < max; ++d)
+            total += drives_[d].issuer->take_each(max - total, now_ns, [&](CmdId at, const Done& dn) {
+                f(CmdId{d * nq_ + at.queue, at.cid}, dn);
+            });
+        return total;
+    }
+    template <class F> void overdue(double sent_before_ns, F&& f) const
+    {
+        for (unsigned d = 0; d < drives_.size(); ++d)
+            drives_[d].issuer->overdue(sent_before_ns, [&](CmdId at) { f(CmdId{d * nq_ + at.queue, at.cid}); });
+    }
+    unsigned flushed(unsigned n) { return drives_[0].issuer->flushed(n); }  // one flush: every drive writes into this GPU
+    // Flush off on every drive (ARB_FLUSH=0): for the flush on / off comparison.
+    void skip_flush_for_timing()
+    {
+        for (Drive& dr : drives_) dr.issuer->skip_flush_for_timing();
+    }
+    unsigned long long flushes() const { return drives_[0].issuer->flushes(); }
+    double flush_ns() const { return drives_[0].issuer->flush_ns(); }
+    unsigned queues() const { return unsigned(drives_.size()) * nq_; }
+    unsigned depth() const { return qd_; }
+    // CpuP2P's relay arm over every drive, queues numbered as submit() gives them; a command goes to its LBA's drive.
+    static constexpr unsigned cq_entries() { return CpuP2P::cq_entries(); }
+    unsigned reach() const { return nq_; }
+    uint64_t cq_head(unsigned q) const { return drives_[q / nq_].issuer->cq_head(q % nq_); }
+    template <class F> void free_ids(unsigned q, unsigned n, F&& f)
+    {
+        drives_[q / nq_].issuer->free_ids(q % nq_, n, [&](CmdId at) { f(CmdId{q, at.cid}); });
+    }
+    void release(unsigned q, unsigned n) { drives_[q / nq_].issuer->release(q % nq_, n); }
+    std::vector<CUdeviceptr> cq_device() const
+    {
+        std::vector<CUdeviceptr> d;
+        for (const Drive& dr : drives_)
+            for (const CUdeviceptr cq : dr.issuer->cq_device()) d.push_back(cq);
+        return d;
+    }
+    unsigned long long cq_reads() const
+    {
+        unsigned long long n = 0;
+        for (const Drive& dr : drives_) n += dr.issuer->cq_reads();
+        return n;
+    }
+
     unsigned errors() const override
     {
         unsigned errs = 0;
@@ -223,7 +235,9 @@ public:
     unsigned min_drive_qd() const { return min_drive_qd_; }
     size_t num_drives() const { return drives_.size(); }
     const xmem::namespace_info& drive_ns(size_t i) const { return drives_.at(i).ns; }
-    unsigned long long drive_taken(size_t i) const { return drives_.at(i).issuer->taken(); }
+    size_t drive_count() const override { return drives_.size(); }
+    unsigned long long drive_taken(size_t i) const override { return drives_.at(i).issuer->taken(); }
+    unsigned long long drive_inflight(size_t i) const override { return drives_.at(i).issuer->in_flight(); }
 
 private:
     struct Drive {
@@ -238,7 +252,7 @@ private:
     uint32_t max_xfer_ = MAX_TRANSFER;
     uint32_t lba_bytes_ = 0;
     unsigned total_qd_ = 0;
-    unsigned min_drive_qd_ = 0;
+    unsigned min_drive_qd_ = 0, nq_ = 0, qd_ = 0;
     size_t reap_next_ = 0;
     std::vector<Drive> drives_;
 };

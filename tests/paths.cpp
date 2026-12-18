@@ -44,8 +44,9 @@ static int run()
     CK(xmem::items("XMEM_QID", "9,9", 2).size() == 2);
     CK(throws<std::runtime_error>([] { xmem::items("XMEM_QID", "9,9", 1); }, "XMEM_QID"));
     CK(xmem::checked_queues(std::nullopt, 1) == 8 && xmem::checked_queues(std::nullopt, 2) == 8 &&
-       xmem::checked_queues(std::nullopt, 3) == 5);
-    for (const char* bad : {"0", "9", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "010", "18446744073709551616"})
+       xmem::checked_queues(std::nullopt, 3) == 5 && xmem::checked_queues(32, 1) == 32 && xmem::checked_queues(4, 8) == 4);
+    CK(throws<std::runtime_error>([] { xmem::checked_queues(33, 1); }, "1 to 32"));
+    for (const char* bad : {"0", "17", "2147483652", "x", "", " 4", "+4", "-1", "4x", "0x", "017", "18446744073709551616"})
         CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", bad}}); }, "XMEM_QUEUES"));
     CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "8"}}).drives.queues == 8u);
     CK(!parsed({}).drives.stream_queues);
@@ -56,7 +57,7 @@ static int run()
                                       "XMEM_STREAM_QUEUES"));
     uint64_t x = 0;
     CK(xmem::to_u64("0X10", x) && x == 16 && xmem::to_u64("18446744073709551615", x) && x == ~0ull);
-    CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "0x4"}}).drives.queues == 4u);  // decimal or 0x; 010 above is ten
+    CK(parsed({{"XMEM_PART", "a,b"}, {"XMEM_QUEUES", "0x4"}}).drives.queues == 4u);  // decimal or 0x; 017 above is seventeen
     for (const char* bad : {"a/b", "..", ".", "../nvme0n1"})  // names leave /sys/class/block and /dev
         CK(throws<std::runtime_error>([&] { parsed({{"XMEM_PART", bad}}); }, "XMEM_PART"));
     CK(throws<std::runtime_error>([] { parsed({{"XMEM_PART", "a"}, {"XMEM_EMU", "1"}}); }, "not both"));

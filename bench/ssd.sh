@@ -6,7 +6,7 @@
 # Environment: XMEM_PART (required, e.g. nvme0n1p3; several, comma-separated, stripe the array), XMEM_QUEUES
 # (docs/configuration.md), PAGES ("4096 8192 16384"), SIZE_MIB (4096, the array), L1_MIB (128) and L2_MIB (512; equal
 # bytes at every page size; keep L1_MIB at >= 8192 slots of the largest page, two per fill/check warp), REPS (3),
-# NVCC (nvcc).
+# NVCC (nvcc), XMEM_ROOT_DRIVE (0; 1 allows a partition on the drive that holds /).
 set -euo pipefail
 export CUDA_MODULE_LOADING=EAGER  # the programs refuse lazy loading (a kernel first loaded beside a running one stalls)
 trap 'echo "ssd.sh: failed at line $LINENO" >&2' ERR
@@ -18,10 +18,19 @@ l1=$((${L1_MIB:-128} << 20)) l2=$((${L2_MIB:-512} << 20))
 
 parts=${XMEM_PART//,/ } drives=$(wc -w <<< "${XMEM_PART//,/ }")
 [ "$(id -u)" = 0 ] || fail "run as root (sudo -E)"
+drive_pci() {  # the PCI functions of the drives under block device $1 (also through LVM, md or dm); none if unknown
+    local d
+    for d in $(lsblk -snro NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" {print $1}'); do
+        readlink -f "/sys/class/block/$d/device/device" || true
+    done
+}
+root_pci=$(drive_pci "$(findmnt -nvo SOURCE / || true)")
 for part in $parts; do
     sys=/sys/class/block/$part
     [ -e "$sys" ] || fail "no block device $part"
     ! grep -q "^/dev/$part " /proc/mounts || fail "$part is mounted"
+    [ "${XMEM_ROOT_DRIVE:-0}" = 1 ] || ! grep -qxFf <(drive_pci "/dev/$part") <<< "$root_pci" ||
+        fail "$part is on the drive that holds /: a hung controller would take the system down (XMEM_ROOT_DRIVE=1 runs anyway)"
     [ $(($(cat "$sys/size") * 512 * drives)) -ge "$size" ] || fail "$part is smaller than its share of SIZE_MIB"
 done
 [ -e /dev/xmem ] || fail "/dev/xmem missing: insmod kernel/xmem.ko"

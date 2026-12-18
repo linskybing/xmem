@@ -47,7 +47,7 @@ make check-model TLA2TOOLS=path/to/tla2tools.jar
 ```
 
 A plugin is compiled into the conformance kit with `make KIT_PLUGINS=its.h host`. `make check-host` also runs
-`tools/rules.sh` (layering, configuration and logging rules) and the arbiter host tests (`arbiter/test_wfq`, `test_extent`, `test_zerosm_ring`); `make check` adds the compile-fail cases (needs nvcc). On
+`tools/rules.sh` (layering, configuration and logging rules) and the arbiter host tests (`arbiter/test_wfq`, `test_extent`, `test_zerosm_ring`, `test_wave_done`, `test_wave_issuer` and their mutants, `tools/wave_mutants.sh`); `make check` adds the compile-fail cases (needs nvcc). On
 a CUDA host, `tools/regs.sh A B` compares the registers of every kernel in two trees and `tools/sass.py` their SASS.
 
 Memory and race checks before a merge: `compute-sanitizer --target-processes application-only --tool T` with T =
@@ -81,7 +81,8 @@ sudo -E build/bench/ssd_cpu ... host          # the same queue into pinned host 
                                               # (neither mode flushes GPUDirect RDMA writes; see its header)
 ```
 
-`XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe).
+`XMEM_PART` is one partition or a comma-separated list on different SSDs (a stripe). `bench/ssd.sh` refuses a partition on
+the drive that holds `/` unless `XMEM_ROOT_DRIVE=1`: a hung controller there takes the whole system down.
 
 Per-request latency (`ssd io`, `ssd_cpu`, and the other programs that name `bench/latency.h`) is printed as p50 / p99 / p99.9 in
 microseconds; `XMEM_LAT_DUMP=FILE` also writes every sample (float32, in completion order) and `XMEM_LAT_SAMPLES` sizes

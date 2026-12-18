@@ -1,8 +1,10 @@
 // Tests of the tenant rings, the extent checks, the arbiter <-> issuer loop (ring.h, extent.h, issuer.h, xproc.h) with
 // the null issuer, and the CPU issuer's queue pair with fake doorbells (queue_pair.h). No GPU, no drive.   c++ -std=c++17 -O2 -Wall arbiter/test_extent.cpp -o /tmp/test_extent && /tmp/test_extent
 #include <cstdio>
+#include <sstream>
 #include <memory>
 #include "config.h"
+#include "drive_queues.h"
 #include "extent.h"
 #include "issuer.h"
 #include "queue_pair.h"
@@ -285,6 +287,99 @@ static int run()
         test_stager_k(1, "CplStager K=1 single-tenant fast path preserves all completions in order");
         test_stager_k(16, "CplStager K=16 O(n + popcnt) scatter preserves all completions in order");
         test_stager_k(70, "CplStager K=70 overflow_tid fallback preserves all completions in order");
+    }
+    puts("bind_to_drive");
+    {
+        bool ok = true;
+        for (uint64_t stripe : {64ull, 512ull})
+            for (size_t n : {size_t{2}, size_t{3}, size_t{5}})
+                for (uint64_t base : {0ull, 1000000ull, 77ull * 64 + 13})  // aligned and not
+                    for (uint64_t span : {uint64_t{2 * n * stripe + stripe + 5}, uint64_t{(1ull << 20) + 3}})
+                        for (size_t d = 0; d < n; ++d)
+                            for (uint64_t lba = 0; lba < span; lba += 1 + span / 997) {
+                                const uint64_t b = bind_to_drive(lba, base, span, stripe, n, d);
+                                const uint64_t g = base + b;
+                                ok = ok && b < span && g / stripe * stripe >= base && (g / stripe + 1) * stripe <= base + span &&
+                                     stripe_global_to_local(g, stripe, n).drive == d && g % stripe == (base + lba) % stripe;
+                            }
+        check(ok, "every block lands on its drive, in a whole stripe of the span, offset in the stripe kept");
+        check(bind_to_drive(123, 0, 1 << 20, 64, 1, 0) == 123, "one drive: unchanged");
+        bool threw = false;
+        try {
+            bind_to_drive(0, 0, 3 * 64, 64, 2, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "a span under 2 x drives stripes is refused");
+    }
+    puts("drive queues");
+    {
+        Config c;
+        c.depth = 2;
+        c.classes = {{0x02, 131072, 1000, 0}};
+        DriveQueues dq(c, {1.0, 1.0}, 2, 64);
+        const auto cmd = [](uint32_t t, uint64_t lba, uint64_t tag) { return Cmd{t, 0x02, lba, 4096, t, 0, tag}; };
+        bool ok = true;
+        for (uint64_t i = 0; i < 4; ++i) ok = ok && dq.enqueue(cmd(0, i, i));  // drive 0 (stripe 0)
+        ok = ok && dq.enqueue(cmd(1, 64, 10)) && dq.enqueue(cmd(1, 65, 11));    // drive 1 (stripe 1)
+        std::vector<Cmd> out;
+        for (Cmd x; dq.pick(0, x);) out.push_back(x);
+        unsigned d0 = 0, d1 = 0;
+        for (const Cmd& x : out) (x.lba < 64 ? d0 : d1)++;
+        check(ok && out.size() == 4 && d0 == 2 && d1 == 2, "each drive fills its own depth; drive 0's backlog leaves drive 1 its slots");
+        check(dq.queued(0) == 2 && dq.inflight(0) == 2 && dq.inflight(1) == 2, "queued and in flight summed over drives");
+        dq.done(0, out[0].lba < 64 ? out[0] : out[2], 0);
+        Cmd x;
+        check(dq.pick(0, x) && x.lba < 64 && !dq.pick(0, x), "a completion frees a slot on its own drive only");
+    }
+    puts("drive queues behind serve_ordered, drive-local LBAs, completions out of order");
+    {
+        // As MultiDriveCpuP2P: a command comes back with its drive-local LBA. Completions are returned last drive
+        // first, newest first, so the commit ring must reorder across drives.
+        struct LocalLba : Issuer {
+            std::vector<Cmd> held[2];
+            bool submit(const Cmd& c, double) override
+            {
+                const StripeAddr p = stripe_global_to_local(c.lba, 64, 2);
+                Cmd d = c;
+                d.lba = p.lba;
+                held[p.drive].push_back(d);
+                return true;
+            }
+            unsigned reap(Done* out, unsigned max, double) override
+            {
+                unsigned n = 0;
+                for (int k = 1; k >= 0; --k)
+                    for (; n < max && !held[k].empty(); held[k].pop_back()) out[n++] = Done{held[k].back(), 0, 0};
+                return n;
+            }
+            unsigned errors() const override { return 0; }
+        };
+        constexpr unsigned N = 128;
+        Extents mx(4096, 65536);
+        auto ring = std::make_unique<TenantRings<N>>();
+        std::vector<TenantRings<N>*> tv{ring.get()};
+        const uint32_t e = mx.add({0, GPU_PAGE, {0x100000ull}});
+        mx.drive(0, {0, 1 << 20});
+        std::istringstream cfg_in("depth 2\nclass read 65536 50000 0.05\n");
+        DriveQueues dq(parse_config(cfg_in), {1.0}, 2, 64);
+        LocalLba is;
+        std::vector<TenantStats> st(1);
+        std::vector<CommitRing<N>> cr(1);
+        bool order = true;
+        uint64_t next = 0;
+        for (int round = 0; round < 3; ++round) {  // later rounds reuse ring indices and queue slots
+            for (uint64_t i = 0; i < 12; ++i, ++next)  // alternate drives: drive 0 then drive 1 (stripes 0 and 1)
+                ring->req.push(Req{next, (next % 2) * 64 + next % 64, (i % 16) * 4096, e, 4096, 0x02});
+            for (int poll = 0; poll < 40; ++poll) serve_ordered(tv, mx, dq, is, poll * 1e4, st, cr);
+            for (uint64_t want = next - 12; want < next; ++want) {
+                Cpl c{};
+                order = order && ring->cpl.pop(c) && c.tag == want && c.status == 0;
+            }
+        }
+        check(order && st[0].completed == 36 && st[0].lost == 0 && st[0].rejected == 0,
+              "every completion committed in submission order across drives, three rounds");
+        check(dq.inflight(0) == 0 && dq.queued(0) == 0, "each drive's slots released on its own queue");
     }
     printf("%s (%d failed)\n", fails ? "FAILED" : "ok", fails);
     return fails != 0;

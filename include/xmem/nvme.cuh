@@ -116,7 +116,8 @@ __device__ inline unsigned long long nvme_claim(nvme_queue& q)
             timed_out(q);  // its ring entry is never written: nothing after it is published
             return NO_POS;
         }
-        nvme_try_reap(q);
+        if (!nvme_try_reap(q))
+            __nanosleep(BACKOFF_NS);  // as nvme_take: unpaused, lanes waiting here slowed their warp's lanes in submit and take
     }
     return pos;
 }

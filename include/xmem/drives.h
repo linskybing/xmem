@@ -22,7 +22,7 @@
 namespace xmem {
 
 constexpr unsigned DRIVES = 8;   // SSDs one array can be striped over
-constexpr unsigned QUEUES = 16;  // GPU queues over all SSDs: one 64 KiB VRAM page of page-aligned completion queues
+constexpr unsigned QUEUES = 32;  // GPU queues over all SSDs; each takes 4 KiB of pinned VRAM for its completion queue
 constexpr unsigned DEFAULT_QUEUES = 8;  // per SSD, when XMEM_QUEUES is unset
 
 // Partition LBA bounds for one drive: whole pages in [0, pages) map to [lba0, lba0 + pages * lbas).
@@ -184,12 +184,12 @@ inline namespace_info probe(const std::string& sys, const std::string& part, con
     return n;
 }
 
-// GPU queues on each of nd SSDs: 1 to QUEUES / nd; unset: DEFAULT_QUEUES, or QUEUES / nd if that is fewer.
+// GPU queues on each of nd SSDs: 1 to QUEUES / nd; unset: DEFAULT_QUEUES, or its double shared by the SSDs if that is fewer.
 inline uint32_t checked_queues(std::optional<uint64_t> n, size_t nd)
 {
     const uint64_t most = QUEUES / nd;
     if (!n)
-        return std::min<uint64_t>(DEFAULT_QUEUES, most);
+        return std::min<uint64_t>(DEFAULT_QUEUES, 2 * DEFAULT_QUEUES / nd);
     if (!*n || *n > most)  // none: the device side would divide by zero choosing a queue
         throw std::runtime_error("xmem: XMEM_QUEUES must be 1 to " + std::to_string(most) + " with " + std::to_string(nd) +
                                  " SSDs (" + std::to_string(QUEUES) + " queues over all)");

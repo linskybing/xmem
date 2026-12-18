@@ -32,6 +32,20 @@ inline constexpr uint64_t stripe_local_to_global_4k(uint64_t local_4k, size_t dr
     return ((local_4k / STRIPE_4K) * num_drives + drive_idx) * STRIPE_4K + (local_4k % STRIPE_4K);
 }
 
+// lba moved into the nearest stripe of drive d among the whole stripes of [base, base + span), offset in the stripe kept:
+// a reader bound to one drive. Needs at least 2 x num_drives whole stripes in the span.
+inline constexpr uint64_t bind_to_drive(uint64_t lba, uint64_t base, uint64_t span, uint64_t stripe_lbas, size_t num_drives, size_t d)
+{
+    if (num_drives <= 1) return lba;
+    const uint64_t g = base + lba, s = g / stripe_lbas, n = num_drives;
+    const uint64_t first = (base + stripe_lbas - 1) / stripe_lbas, last = (base + span) / stripe_lbas;
+    if (last < first + 2 * n || d >= n) throw std::invalid_argument("bind_to_drive: span too small or drive out of range");
+    uint64_t t = s + (d + n - s % n) % n;
+    if (t < first) t += n;
+    if (t >= last) t -= n;
+    return t * stripe_lbas + g % stripe_lbas - base;
+}
+
 struct DriveMap { uint64_t lba0, scale; uint32_t lba_bytes; };  // partition start (drive LBAs), drive LBAs per command LBA, LBA size
 struct DriveLba { size_t drive; uint64_t lba; };
 

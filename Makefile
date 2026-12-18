@@ -12,7 +12,7 @@ PROGS := tests/pins tests/claim_node tests/nvme_soft tests/cache_soft tests/cach
 # Host-only (no CUDA): the repository's rules (tools/rules.sh), the claim limits of xmem.ko, the split policies, the path registry, the conformance kit,
 # topology, the resource model and the benchmarks' latency summary; KIT_PLUGINS: plugin headers compiled into the kit.
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -pthread
-HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency tests/verify arbiter/test_zerosm_ring arbiter/test_extent arbiter/test_wfq arbiter/test_client arbiter/test_stress arbiter/test_content_check arbiter/pattern_fill arbiter/bench_serve apps/vsearch/vsearch_host
+HOST := tests/claim tests/split tests/paths tests/conformance tests/rdma_core tests/topology tests/model tests/ring_pump tests/latency tests/verify arbiter/test_zerosm_ring arbiter/test_wave_done arbiter/test_wave_issuer arbiter/test_extent arbiter/test_wfq arbiter/test_client arbiter/test_stress arbiter/test_content_check arbiter/pattern_fill arbiter/bench_serve apps/vsearch/vsearch_host
 KIT_PLUGINS ?=
 
 all: $(PROGS:%=build/%)
@@ -31,6 +31,9 @@ check-host: host
 	build/tests/latency
 	build/tests/verify
 	build/arbiter/test_zerosm_ring
+	build/arbiter/test_wave_done
+	CXX="$(CXX)" CXXFLAGS="$(CXXFLAGS)" tools/wave_mutants.sh
+	build/arbiter/test_wave_issuer
 	build/arbiter/test_extent
 	build/arbiter/test_wfq
 	build/arbiter/test_client
@@ -68,11 +71,12 @@ check-gpu: all
 	CUDA_MODULE_LOADING=EAGER build/tests/io_verify
 	$(MAKE) check-gpu-arbiter
 
-# The arbiter's GPU-side tests: completion-time check, stream client ordering, scatter by drive (no SSD needed).
-GPU_ARB := arbiter/test_verify_now arbiter/test_stream_client apps/vsearch/test_scatter
+# The arbiter's GPU-side tests: completion-time check, stream client ordering, per-wave done word, scatter by drive (no SSD needed).
+GPU_ARB := arbiter/test_verify_now arbiter/test_stream_client arbiter/test_wave_channel apps/vsearch/test_scatter
 check-gpu-arbiter: $(GPU_ARB:%=build/%)
 	build/arbiter/test_verify_now
 	build/arbiter/test_stream_client
+	build/arbiter/test_wave_channel
 	build/apps/vsearch/test_scatter
 
 # The NVMe queue and Level A ring TLA+ models with TLC: TLA2TOOLS=path/to/tla2tools.jar.

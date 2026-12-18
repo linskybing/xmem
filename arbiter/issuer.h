@@ -23,6 +23,7 @@ namespace xmem::arbiter {
 
 struct Done { Cmd c; double observed_ns = 0; uint16_t status = 0; };  // a completion: the command, dispatch -> completion, NVMe status
 static_assert(std::is_trivially_copyable_v<Done> && std::is_trivially_destructible_v<Done>, "step() keeps Done in raw storage");
+struct CmdId { unsigned queue = 0, cid = 0; };  // where a command was issued: the issuer's queue index and its command id
 
 struct Issuer {
     virtual ~Issuer() = default;
@@ -34,6 +35,10 @@ struct Issuer {
     virtual unsigned errors() const = 0;
     // Completions taken from the device so far, returned or held; serve_live counts a poll that took one as busy.
     virtual unsigned long long taken() const { return 0; }
+    // Per drive of a multi-drive issuer (0 drives: not counted): completions taken so far, commands sent and not taken.
+    virtual size_t drive_count() const { return 0; }
+    virtual unsigned long long drive_taken(size_t) const { return 0; }
+    virtual unsigned long long drive_inflight(size_t) const { return 0; }
 };
 
 // Completions taken from a drive, held until one GPU write flush covers them all, then returned (CpuP2P on a GPU without
@@ -96,7 +101,8 @@ inline Kind choose(double idle_cores, double rate)
 
 // Moves commands from the arbiter to the issuer and completions back; one call per poll of the issue loop.
 // `notify` hands each completion back to its tenant (the tenant ring's completion side).
-template <class Notify> void step(Wfq& q, Issuer& is, double now_ns, Notify&& notify)
+// Q: a Wfq, or DriveQueues (one Wfq per drive) for an issuer of several drives.
+template <class Q, class Notify> void step(Q& q, Issuer& is, double now_ns, Notify&& notify)
 {
     // Not initialised: reap writes every entry it returns. `Done d[64]` zeroed 4.6 KiB on every poll, idle ones included.
     union Buf { Buf() {} Done d[64]; } buf;
@@ -177,8 +183,8 @@ template <unsigned N> struct CommitRing {
 namespace detail {
 
 // owed(i): requests taken from tenant i whose completion is not in its ring yet.
-template <unsigned N, class OwedFn, class AssignFn, class CommitFn, class FlushFn>
-unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
+template <unsigned N, class Q, class OwedFn, class AssignFn, class CommitFn, class FlushFn>
+unsigned serve_loop(const std::vector<TenantRings<N>*>& t, const Extents& ex, Q& q, Issuer& is, double now_ns,
                     OwedFn&& owed, AssignFn&& assign, CommitFn&& commit, FlushFn&& flush)
 {
     unsigned moved = 0;
@@ -312,8 +318,8 @@ private:
 // read from a tenant per poll and fewer than N are owed to it, so one that floods its ring (or writes a bogus tail)
 // cannot hold the loop or grow the server's memory. Returns the requests taken plus the completions handed back (0: an
 // idle poll).
-template <unsigned N>
-unsigned serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
+template <unsigned N, class Q>
+unsigned serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Q& q, Issuer& is, double now_ns, std::vector<TenantStats>& st)
 {
     detail::CplStager<N> cs;
     return detail::serve_loop(
@@ -328,8 +334,8 @@ unsigned serve(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q,
 }
 
 // Variant of serve() that commits completions into t[i]->cpl strictly in submission order via CommitRing<N>.
-template <unsigned N>
-unsigned serve_ordered(const std::vector<TenantRings<N>*>& t, const Extents& ex, Wfq& q, Issuer& is, double now_ns,
+template <unsigned N, class Q>
+unsigned serve_ordered(const std::vector<TenantRings<N>*>& t, const Extents& ex, Q& q, Issuer& is, double now_ns,
                        std::vector<TenantStats>& st, std::vector<CommitRing<N>>& cr)
 {
     if (cr.size() < t.size()) throw std::invalid_argument("serve_ordered: CommitRing count < tenant count");

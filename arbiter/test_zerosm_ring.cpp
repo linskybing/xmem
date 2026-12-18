@@ -715,6 +715,24 @@ static void check_pacing()
     CK(allowed == 1000);
 }
 
+// bench_multireader's ARB_IDLE_US: no nap while working or within the spin, then at most the nap, never past the deadline.
+static void check_idle_wait()
+{
+    const auto never = [] { return 1e300; };
+    cli::IdleWait off(0, 0);
+    CK(off.nap(false, 1e18, never) == 0);
+    cli::IdleWait w(20e3, 5e3);
+    const double t = 1e6;  // small times keep the differences exact
+    CK(w.nap(true, t, never) == 0);
+    CK(w.nap(false, t + 4e3, never) == 0);                            // still spinning
+    CK(w.nap(false, t + 6e3, never) == 20e3);                         // spin over: one full nap
+    CK(w.nap(false, t + 6e3, [&] { return t + 16e3; }) == 10e3);     // cut at the deadline
+    CK(w.nap(false, t + 6e3, [&] { return t + 1e3; }) == 0);          // deadline passed: no nap
+    CK(w.nap(true, t + 7e3, never) == 0 && w.nap(false, t + 8e3, never) == 0);  // work restarts the spin
+    int calls = 0;
+    CK(w.nap(false, t + 9e3, [&] { return double(++calls); }) == 0 && calls == 0);  // deadline unread while spinning
+}
+
 static int run_test(int, char**)
 {
     check_multireader_concurrency(1, false);
@@ -728,9 +746,10 @@ static int run_test(int, char**)
     check_sleep_beside_full_ring();
     check_death_while_asleep();
     check_pacing();
+    check_idle_wait();
     printf("test_zerosm_ring: PASS (8 readers x 20000 tagged requests, 1 and 3 arbiter threads + 3:1 WFQ fairness + striping bijection + ordered commit"
            " + one kick per batch, completions after their flush, flush hold"
-           " + idle path: no lost wakeup, sleep beside a full ring, death while asleep + pacing)\n");
+           " + idle path: no lost wakeup, sleep beside a full ring, death while asleep + pacing + idle wait)\n");
     return 0;
 }
 

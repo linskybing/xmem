@@ -33,7 +33,9 @@ struct Cmd {
     double charged = 0;    // set by the arbiter at dispatch: the cost it counts against the in-flight budget
     uint64_t seq = 0;      // optional per-tenant submission sequence for in-order completion commit
     int16_t cls = -1;      // cached cost-class index set by enqueue(), -1 if uncached
+    uint8_t drive = 0;     // set by DriveQueues::enqueue: the issuer may rewrite lba to the drive's own
 };
+static_assert(sizeof(Cmd) <= 64, "Cmd stays within one cache line");
 
 // One cost class: commands with this op and bytes <= max_bytes cost c0_ns + ns_per_byte x bytes. The first match wins.
 struct Class { uint8_t op; uint32_t max_bytes; double c0_ns, ns_per_byte; };

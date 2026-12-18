@@ -1,6 +1,6 @@
 // Vector search with the full vectors on a drive: FAISS GPU IVF-PQ gives each query's top R candidates, the pages that
 // hold them are read into VRAM by one read path (the arm), and an exact float32 re-rank keeps the 10 nearest. Batches
-// run one at a time, each stage after the previous one (no overlap between stages, no cache), each timed on its own.
+// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring batches in flight.
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
 //                            several drives, each holding the same range (replicated layout, pages.h drive_of): arms
@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -61,7 +62,9 @@
 #include <vector>
 
 #include "../../bench/latency.h"
+#include "allocation_diagnostics.h"
 #include "data.h"
+#include "diagnostics.h"
 #include "pages.h"
 #include "read_arb.cuh"
 #include "read_cpuq.h"
@@ -69,6 +72,7 @@
 #include "read_uring.h"
 #include "read_vram.h"
 #include "recall.h"
+#include "uring_coordinator.h"
 #include "xmem/doorbell.h"
 #include "xmem/main.h"
 
@@ -107,8 +111,6 @@ __global__ void rerank(const float* q, unsigned dim, const int64_t* cand, const 
         if (b < r) taken[b] = 1;
     }
 }
-
-static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct setup {  // what the readers are made from
     std::string arm;
@@ -153,27 +155,46 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     throw std::runtime_error("unknown ARM " + s.arm);
 }
 
+static uint64_t used_vector_bytes(place where, const layout& l, uint64_t ntotal, const plan& p)
+{
+    if (where == place::packed) return l.pages(ntotal) * PAGE;
+    if (where == place::pages) return p.page.size() * PAGE;
+    return p.id.size() * uint64_t(l.record);
+}
+
+static bool verification_address_valid(uint64_t id, uint64_t offset, uint64_t ntotal, uint64_t used, size_t record)
+{
+    return id < ntotal && used >= record && offset <= used - record && offset % sizeof(float) == 0;
+}
+
 // Up to 8 candidates spread over the batch: their vectors where the re-rank read them, against the drive; -1 when this
 // process may not read the partition (an unprivileged arb tenant).
-static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& off, const reader& rd, const setup& s, const layout& l)
+static int check(const int64_t* cand, const uint64_t* off, const char* base, place where,
+                 const setup& s, const layout& l, uint64_t ntotal, const plan& p)
 {
     std::vector<xmem::arbiter::FdGuard> fd;
+    fd.reserve(s.dev.size());
     for (const std::string& d : s.dev) {
         const int f = open(d.c_str(), O_RDONLY | O_DIRECT), e = errno;
         if (f < 0 && (e == EACCES || e == EPERM)) return -1;
         if (f < 0) throw std::runtime_error("check: open " + d + ": " + strerror(e));
         fd.emplace_back(f);
     }
-    const size_t from = rd.where() == place::packed ? 1 : s.dev.size();  // vram loaded from the first drive
+    const size_t from = where == place::packed ? 1 : s.dev.size();  // vram loaded from the first drive
     std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
     if (!page) throw std::runtime_error("check: host memory");
     std::vector<char> got(l.record);
+    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
     int bad = 0;
     unsigned seen = 0;
-    for (size_t c = 0; c < cand.size() && seen < 8; c += std::max<size_t>(1, cand.size() / 8)) {
+    for (size_t c = 0; c < s.cap && seen < 8; c += std::max<uint64_t>(1, s.cap / 8)) {
         if (cand[c] < 0) continue;
         seen++;
-        check_rt(cudaMemcpy(got.data(), rd.base() + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
+        if (!verification_address_valid(uint64_t(cand[c]), off[c], ntotal, used, l.record)) {
+            ++bad;
+            continue;
+        }
+        check_rt(cudaMemcpy(got.data(), base + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
         const uint64_t pg = l.page_of(uint64_t(cand[c]));
         bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
                memcmp(page.get() + uint64_t(cand[c]) % l.per_page * l.record, got.data(), l.record);
@@ -181,10 +202,186 @@ static int check(const std::vector<int64_t>& cand, const std::vector<uint64_t>& 
     return bad;
 }
 
+struct verification {
+    uint64_t attempted = 0, valid = 0, compared = 0, failed_reads = 0, short_reads = 0, mismatches = 0, invalid_offsets = 0;
+    const char* skipped = nullptr;
+
+    bool passed() const
+    {
+        return compared && !skipped && !failed_reads && !short_reads && !mismatches && !invalid_offsets;
+    }
+
+    void report(const std::string& mode) const
+    {
+        const char* status = skipped ? "skipped" : compared == 0 ? "zero_compared" : passed() ? "pass" : "fail";
+        fprintf(stderr, "vsearch: verify mode=%s status=%s reason=%s attempted=%llu valid=%llu compared=%llu"
+                        " failed_reference_reads=%llu short_reference_reads=%llu byte_mismatches=%llu invalid_offsets=%llu\n",
+                mode.c_str(), status, skipped ? skipped : "-", (unsigned long long) attempted, (unsigned long long) valid,
+                (unsigned long long) compared, (unsigned long long) failed_reads, (unsigned long long) short_reads,
+                (unsigned long long) mismatches, (unsigned long long) invalid_offsets);
+    }
+};
+
+static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, const uint64_t* off,
+                         const char* base, place where, const setup& s, const layout& l, uint64_t ntotal, const plan& p)
+{
+    if (s.arm == "skip") { v.skipped = "reader_does_not_load_vectors"; return; }
+    if (v.skipped) return;
+    const bool packed = where == place::packed;
+    const size_t drives = packed ? 1 : s.dev.size();
+    std::vector<xmem::arbiter::FdGuard> fd;
+    fd.reserve(drives);
+    for (size_t d = 0; d < drives; ++d) {
+        const int f = open(s.dev[d].c_str(), O_RDONLY);
+        if (f < 0) {
+            const int error = errno;
+            fprintf(stderr, "vsearch: verify reference open %s: %s\n", s.dev[d].c_str(), strerror(error));
+            v.skipped = "reference_open_failed";
+            return;
+        }
+        fd.emplace_back(f);
+    }
+    // Derive the reference address from the packed file format and the original ID.
+    // Use the actual rerank offset for the VRAM side, including each duplicate occurrence.
+    const size_t record = size_t(l.dim) * sizeof(float), per_page = PAGE / record;
+    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
+    std::vector<char> expected(record), actual(record);
+    const size_t stride = exhaustive ? 1 : std::max<uint64_t>(1, s.cap / 8);
+    for (size_t c = 0, checks = 0; c < s.cap && (exhaustive || checks < 8); c += stride, ++checks) {
+        ++v.attempted;
+        if (cand[c] < 0) continue;
+        ++v.valid;
+        if (!verification_address_valid(uint64_t(cand[c]), off[c], ntotal, used, record)) {
+            ++v.invalid_offsets;
+            continue;
+        }
+        const uint64_t id = uint64_t(cand[c]), pg = id / per_page;
+        const uint64_t at = s.first + pg * PAGE + (id % per_page) * record;
+        ssize_t n;
+        do { n = pread(fd[pg % drives].fd, expected.data(), record, off_t(at)); } while (n < 0 && errno == EINTR);
+        if (n < 0) { ++v.failed_reads; continue; }
+        if (size_t(n) != record) { ++v.short_reads; continue; }
+        check_rt(cudaMemcpy(actual.data(), base + off[c], record, cudaMemcpyDeviceToHost), "verify: copy from VRAM");
+        ++v.compared;
+        v.mismatches += memcmp(expected.data(), actual.data(), record) != 0;
+    }
+}
+
+static score collect_score(const matrix& queries, const truth& gt, result_dump& dump, uint64_t id, bool warm,
+                           uint64_t b, uint64_t r, double tol, const int64_t* cand,
+                           const int64_t* top, const float* distances)
+{
+    const uint64_t qb = id % (queries.n / b);
+    score sum;
+    for (uint64_t i = 0; i < b; ++i) {
+        const uint64_t q = qb * b + i;
+        const score sc = recall_at(top + i * K, distances + i * K, &gt.id[q * gt.k], gt.dist[q * gt.k + K - 1], K, tol);
+        sum.by_id += sc.by_id;
+        sum.with_ties += sc.with_ties;
+        if (dump) dump.query(id, qb, q, warm, cand + i * r, r, top + i * K, distances + i * K, K, sc);
+    }
+    return sum;
+}
+
+struct run_measurements {
+    xmem::bench::samples latency, stages[4];
+    uint64_t completed = 0, pages = 0, drive = 0, host = 0;
+    double start_ms = 0, recall_id = 0, recall_tie = 0;
+
+    explicit run_measurements(uint64_t count)
+        : latency(count), stages{xmem::bench::samples(count), xmem::bench::samples(count),
+                                 xmem::bench::samples(count), xmem::bench::samples(count)}
+    {
+        printf("batch\tarrival_ms\tstart_ms\tsearch_ms\tpages_ms\tread_ms\trerank_ms\ttotal_ms\tlatency_ms\tpages\tdrive_bytes\thost_bytes\trecall_id\trecall_tie\n");
+    }
+
+    void start()
+    {
+        start_ms = now_ms();
+        fprintf(stderr, "window_start_epoch %.6f\n",
+                std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+
+    void record(uint64_t id, double arrival, double begin, double end, const double (&times)[4],
+                size_t page_count, uint64_t drive_bytes, uint64_t host_bytes, score sum, uint64_t b, bool scored)
+    {
+        ++completed;
+        recall_id += sum.by_id;
+        recall_tie += sum.with_ties;
+        pages += page_count;
+        drive += drive_bytes;
+        host += host_bytes;
+        for (int i = 0; i < 4; ++i) stages[i].add(float(times[i] * 1e3));
+        latency.add(float((end - arrival) * 1e3));
+        printf("%llu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%zu\t%llu\t%llu\t%.4f\t%.4f\n",
+               (unsigned long long) id, arrival - start_ms, begin - start_ms,
+               times[0], times[1], times[2], times[3], end - begin, end - arrival, page_count,
+               (unsigned long long) drive_bytes, (unsigned long long) host_bytes,
+               scored ? sum.by_id / b : NAN, scored ? sum.with_ties / b : NAN);
+    }
+
+    int finish(double secs, const setup& s, place where, uint64_t b, uint64_t r, uint64_t nprobe,
+               bool scored, const std::string& verify_mode, const verification& verified, int bad, result_dump& dump)
+    {
+        if (!verify_mode.empty()) {
+            verified.report(verify_mode);
+            bad = verified.skipped || !verified.valid ? -1 :
+                  int(std::min<uint64_t>(INT32_MAX, verified.failed_reads + verified.short_reads + verified.mismatches + verified.invalid_offsets));
+        }
+        const double nq = double(completed * b);
+        const xmem::bench::pct pl = xmem::bench::summarize(latency, xmem::env_str("XMEM_LAT_DUMP"));
+        printf("summary\t%s\t%s\t%llu\t%llu\t%llu\t%llu\t%.0f\t%.3f\t%.1f\t%.3f\t%.3f\t%.3f",
+               s.arm.c_str(), where == place::records ? "records" : where == place::packed ? "packed" : "pages",
+               (unsigned long long) b, (unsigned long long) r, (unsigned long long) nprobe, (unsigned long long) completed,
+               nq, secs, nq / secs, pl.p50 / 1e3, pl.p99 / 1e3, pl.p999 / 1e3);
+        for (auto& stage : stages) {
+            const auto pc = xmem::bench::summarize(stage, "");
+            printf("\t%.3f\t%.3f", pc.p50 / 1e3, pc.p99 / 1e3);
+        }
+        printf("\t%.1f\t%.0f\t%.0f\t%.4f\t%.4f\t%d\n", double(pages) / completed, drive / nq, host / nq,
+               scored ? recall_id / nq : NAN, scored ? recall_tie / nq : NAN, bad);
+        const bool failed = bad > 0 || (!verify_mode.empty() && !verified.passed());
+        if (dump && !failed) {
+            if (fflush(stdout) || ferror(stdout)) throw std::runtime_error("benchmark output write failed");
+            dump.finish();
+        }
+        return failed ? 1 : 0;
+    }
+};
+
+#include "pipeline_cuda.cuh"
+
+struct primary_context {
+    CUdevice device{};
+    CUcontext context = nullptr;
+
+    primary_context()
+    {
+        using xmem::arbiter::check_cu;
+        check_cu(cuInit(0), "initialize CUDA");
+        check_cu(cuDeviceGet(&device, 0), "get CUDA device");
+        check_cu(cuDevicePrimaryCtxRetain(&context, device), "retain CUDA primary context");
+        const auto status = cuCtxSetCurrent(context);
+        if (status != CUDA_SUCCESS) {
+            xmem::arbiter::log_cu_err(cuDevicePrimaryCtxRelease(device), "release CUDA primary context");
+            check_cu(status, "bind CUDA primary context");
+        }
+    }
+
+    ~primary_context()
+    {
+        xmem::arbiter::log_cu_err(cuDevicePrimaryCtxRelease(device), "release CUDA primary context");
+    }
+};
+
 static int run(int argc, char** argv)
 {
     if (argc != 4) throw std::runtime_error("usage: vsearch vram|uring|cpuq|gpu|arb|arbz|skip FIRST LEN");
     setup s{argv[1], xmem::drive_options::from_env(), {}, {}, xmem::u64_in(argv[2], "FIRST"), xmem::u64_in(argv[3], "LEN", PAGE), 0};
+    const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
+    if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
+    const bool pipelined = depth == "2";
+    if (pipelined && s.arm != "uring") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring arm");
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
@@ -198,21 +395,29 @@ static int run(int argc, char** argv)
         }
     }
     for (size_t d = 0; d < s.dev.size(); d++)
-        if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns[d].bytes)
+        if (s.first % PAGE || s.len % PAGE || s.first + s.len < s.first || s.first + s.len > s.ns[d].bytes || s.first + s.len > uint64_t(std::numeric_limits<off_t>::max()))
             throw std::runtime_error("FIRST and LEN multiples of 4096, [FIRST, FIRST + LEN) inside " + s.dev[d]);
     const uint64_t synth = xmem::env_u64("VSEARCH_SYNTH", 0, 0, 1u << 18), warm = xmem::env_u64("VSEARCH_WARM", 2, 0, 1u << 20);
     const uint64_t batches = xmem::env_u64("VSEARCH_BATCHES", 10, 1, 1u << 20), nprobe = xmem::env_u64("VSEARCH_NPROBE", 128, 1, 2048);
     const double qps = xmem::env_f64("VSEARCH_QPS", 0, 0), tol = xmem::env_f64("VSEARCH_TOL", 1e-5, 0);
+    const std::string dump_path = xmem::env_str("VSEARCH_RESULT_DUMP"), verify_mode = xmem::env_str("VSEARCH_VERIFY");
+    if (!verify_mode.empty() && verify_mode != "sampled" && verify_mode != "exhaustive")
+        throw std::runtime_error("VSEARCH_VERIFY must be empty, sampled, or exhaustive");
+    if (!dump_path.empty() && (synth || s.arm == "skip"))
+        throw std::runtime_error("VSEARCH_RESULT_DUMP requires a scored run");
 
-    CUdevice cd; CUcontext ctx;  // the primary context, shared with the runtime and FAISS
-    if (cuInit(0) || cuDeviceGet(&cd, 0) || cuDevicePrimaryCtxRetain(&ctx, cd) || cuCtxSetCurrent(ctx)) throw std::runtime_error("CUDA context");
+    if (pipelined && synth) throw std::runtime_error("VSEARCH_PIPELINE=2 requires scored search");
+    const primary_context ctx;
     std::unique_ptr<faiss::Index> cpu;
-    if (!synth) cpu.reset(faiss::read_index(xmem::env_str("VSEARCH_INDEX").c_str()));
+    if (!synth) cpu.reset(allocation_stage("CPU FAISS index loading", 0, false,
+                                          [&] { return faiss::read_index(xmem::env_str("VSEARCH_INDEX").c_str()); }));
+    if (!synth && (!cpu || cpu->d <= 0 || cpu->d > int(PAGE / 4) || cpu->ntotal <= 0))
+        throw std::runtime_error("FAISS index must have a valid dimension and at least one row");
     const layout l(synth ? xmem::env_u64("VSEARCH_DIM", 96, 1, PAGE / 4) : uint64_t(cpu->d));
     const uint64_t ntotal = synth ? s.len / PAGE * l.per_page : uint64_t(cpu->ntotal);
     const uint64_t b = synth ? synth : xmem::env_u64("VSEARCH_BATCH", 1000, 1, 1u << 18), r = synth ? 1 : xmem::env_u64("VSEARCH_R", 60, K, 1024);
     s.cap = b * r;
-    if (l.pages(ntotal) * PAGE > s.len) throw std::runtime_error("the index holds more vectors than the range");
+    if (l.pages(ntotal) > s.len / PAGE) throw std::runtime_error("the index holds more vectors than the range");
     if (s.cap * PAGE > (1ull << 30)) throw std::runtime_error("BATCH x R x 4 KiB must fit 1 GiB (one io_uring buffer, one arbiter extent)");
 
     matrix queries;
@@ -224,42 +429,56 @@ static int run(int argc, char** argv)
         queries = read_fbin(xmem::env_str("VSEARCH_QUERIES")), gt = read_truth(xmem::env_str("VSEARCH_GT"));
         if (queries.dim != l.dim || gt.nq != queries.n || gt.k < K || !queries.n || queries.n % b)
             throw std::runtime_error("queries of the index's dimension, a multiple of BATCH, each with at least 10 true neighbours");
-        res = std::make_unique<faiss::gpu::StandardGpuResources>();
-        index.reset(faiss::gpu::index_cpu_to_gpu(res.get(), 0, cpu.get()));
+        index.reset(allocation_stage("FAISS GPU index cloning", 0, true, [&] {
+            res = std::make_unique<faiss::gpu::StandardGpuResources>();
+            return faiss::gpu::index_cpu_to_gpu(res.get(), 0, cpu.get());
+        }));
         faiss::gpu::GpuParameterSpace().set_index_parameter(index.get(), "nprobe", double(nprobe));
         cpu.reset();
-        d_q = xmem::arbiter::RtDeviceMem<float>(queries.v.size());
+        d_q = device_buffer<float>("query buffer allocation", queries.v.size());
         check_rt(cudaMemcpy(d_q.ptr, queries.v.data(), queries.v.size() * 4, cudaMemcpyHostToDevice), "queries to VRAM");
     }
-    xmem::arbiter::RtDeviceMem<int64_t> d_cand(s.cap), d_top(b * K);
-    xmem::arbiter::RtDeviceMem<float> d_dist(s.cap), d_top_d(b * K);
-    xmem::arbiter::RtDeviceMem<uint64_t> d_off(s.cap), d_page(s.cap);
+    if (pipelined) {
+        const double interval = qps > 0 ? double(b) * 1e3 / qps : 0;
+        if (!std::isfinite(interval * batches)) throw std::runtime_error("pipeline arrival interval is too large");
+        check_rt(cudaDeviceSynchronize(), "pipeline FAISS and query initialization");
+        const pipeline_parameters cfg{b, r, warm, batches, nprobe, interval, tol, verify_mode, dump_path};
+        const auto reader = make_reader(s, l, ntotal);
+        cuda_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, ctx.context,
+                               static_cast<uring_reader&>(*reader), cfg);
+        return pipeline.run();
+    }
+    auto d_cand = device_buffer<int64_t>("batch buffer allocation d_cand", s.cap);
+    auto d_top = device_buffer<int64_t>("batch buffer allocation d_top", b * K);
+    auto d_dist = device_buffer<float>("batch buffer allocation d_dist", s.cap);
+    auto d_top_d = device_buffer<float>("batch buffer allocation d_top_d", b * K);
+    auto d_off = device_buffer<uint64_t>("batch buffer allocation d_off", s.cap);
+    auto d_page = device_buffer<uint64_t>("batch buffer allocation d_page", s.cap);
     std::vector<int64_t> cand(s.cap), top(b * K);
     std::vector<float> top_d(b * K);
     std::vector<uint64_t> off;
     plan p;
     const std::unique_ptr<reader> rd = make_reader(s, l, ntotal);
     const bool scored = !synth && s.arm != "skip";
+    result_dump dump;
+    if (!dump_path.empty()) dump.open(dump_path, warm, batches, b, queries.n / b, r, K);
+    const bool exhaustive = verify_mode == "exhaustive";
+    verification verified;
 
     std::mt19937_64 rng(1);  // NOLINT(cert-msc32-c,cert-msc51-cpp): fixed seed, so runs read the same pages
-    xmem::bench::samples lat(batches), st[4] = {xmem::bench::samples(batches), xmem::bench::samples(batches),
-                                                xmem::bench::samples(batches), xmem::bench::samples(batches)};
-    double rec_id = 0, rec_tie = 0, t0 = 0;
-    uint64_t pages = 0, drive = 0, host = 0;
-    printf("batch\tarrival_ms\tstart_ms\tsearch_ms\tpages_ms\tread_ms\trerank_ms\ttotal_ms\tlatency_ms\tpages\tdrive_bytes\thost_bytes\trecall_id\trecall_tie\n");
+    run_measurements metrics(batches);
     for (uint64_t k = 0; k < warm + batches; k++) {
-        if (k == warm) {  // the window's start on the wall clock: the harness aligns its 100 ms GPU / CPU / DRAM ticks with it
-            t0 = now_ms();
-            fprintf(stderr, "window_start_epoch %.6f\n", std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
-        }
+        if (k == warm) metrics.start();
         const uint64_t qb = synth ? 0 : k % (queries.n / b);  // the batch's block of queries
         if (synth) for (int64_t& c : cand) c = int64_t(rng() % ntotal);
-        const double arrival = k >= warm && qps > 0 ? t0 + double(k - warm) * b * 1e3 / qps : now_ms();
+        const double arrival = k >= warm && qps > 0 ? metrics.start_ms + double(k - warm) * b * 1e3 / qps : now_ms();
         while (now_ms() < arrival) std::this_thread::yield();
         const double t_start = now_ms();
         if (!synth) {
-            index->search(int64_t(b), d_q.ptr + qb * b * l.dim, int64_t(r), d_dist.ptr, d_cand.ptr);
-            check_rt(cudaDeviceSynchronize(), "search");
+            allocation_stage("FAISS search (including GPU workspace)", 0, true, [&] {
+                index->search(int64_t(b), d_q.ptr + qb * b * l.dim, int64_t(r), d_dist.ptr, d_cand.ptr);
+                check_rt(cudaDeviceSynchronize(), "search");
+            });
         }
         const double t1 = now_ms();
         if (!synth) check_rt(cudaMemcpy(cand.data(), d_cand.ptr, s.cap * 8, cudaMemcpyDeviceToHost), "candidates to the host");
@@ -281,35 +500,22 @@ static int run(int argc, char** argv)
             check_rt(cudaMemcpy(top_d.data(), d_top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost), "top 10 to the host");
         }
         const double t4 = now_ms();
+        if (exhaustive)
+            verify_batch(verified, true, cand.data(), off.data(), rd->base(), rd->where(), s, l, ntotal, p);
+        if (k < warm && !dump) continue;
+        const score sum = scored ? collect_score(queries, gt, dump, k, k < warm, b, r, tol,
+                                                 cand.data(), top.data(), top_d.data()) : score{};
         if (k < warm) continue;
-        score sum;
-        for (uint64_t i = 0; scored && i < b; i++) {
-            const uint64_t q = qb * b + i;
-            const score sc = recall_at(&top[i * K], &top_d[i * K], &gt.id[q * gt.k], gt.dist[q * gt.k + K - 1], K, tol);
-            sum.by_id += sc.by_id, sum.with_ties += sc.with_ties;
-        }
-        rec_id += sum.by_id, rec_tie += sum.with_ties;
-        pages += p.page.size(), drive += rd->drive_bytes, host += rd->host_bytes;
         const double times[4] = {t1 - t_start, t2 - t1, t3 - t2, t4 - t3};
-        for (int i = 0; i < 4; i++) st[i].add(float(times[i] * 1e3));
-        lat.add(float((t4 - arrival) * 1e3));
-        printf("%llu\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%zu\t%llu\t%llu\t%.4f\t%.4f\n", (unsigned long long) (k - warm), arrival - t0,
-               t_start - t0, times[0], times[1], times[2], times[3], t4 - t_start, t4 - arrival, p.page.size(),
-               (unsigned long long) rd->drive_bytes, (unsigned long long) rd->host_bytes, scored ? sum.by_id / b : NAN, scored ? sum.with_ties / b : NAN);
+        metrics.record(k - warm, arrival, t_start, t4, times, p.page.size(), rd->drive_bytes, rd->host_bytes, sum, b, scored);
     }
-    const double secs = (now_ms() - t0) / 1e3, nq = double(batches * b);
-    const int bad = s.arm == "skip" ? -1 : check(cand, off, *rd, s, l);
-    const xmem::bench::pct pl = xmem::bench::summarize(lat, xmem::env_str("XMEM_LAT_DUMP"));
-    printf("summary\t%s\t%s\t%llu\t%llu\t%llu\t%llu\t%.0f\t%.3f\t%.1f\t%.3f\t%.3f\t%.3f", s.arm.c_str(), rd->where() == place::records ? "records" : rd->where() == place::packed ? "packed" : "pages",
-           (unsigned long long) b, (unsigned long long) r, (unsigned long long) (synth ? 0 : nprobe), (unsigned long long) batches, nq, secs, nq / secs,
-           pl.p50 / 1e3, pl.p99 / 1e3, pl.p999 / 1e3);
-    for (xmem::bench::samples& x : st) {
-        const xmem::bench::pct pc = xmem::bench::summarize(x, "");
-        printf("\t%.3f\t%.3f", pc.p50 / 1e3, pc.p99 / 1e3);
-    }
-    printf("\t%.1f\t%.0f\t%.0f\t%.4f\t%.4f\t%d\n", double(pages) / batches, drive / nq, host / nq, scored ? rec_id / nq : NAN,
-           scored ? rec_tie / nq : NAN, bad);
-    return bad > 0 ? 1 : 0;
+    const double secs = (now_ms() - metrics.start_ms) / 1e3;
+    int bad = -1;
+    if (verify_mode.empty() && s.arm != "skip")
+        bad = check(cand.data(), off.data(), rd->base(), rd->where(), s, l, ntotal, p);
+    if (verify_mode == "sampled")
+        verify_batch(verified, false, cand.data(), off.data(), rd->base(), rd->where(), s, l, ntotal, p);
+    return metrics.finish(secs, s, rd->where(), b, r, synth ? 0 : nprobe, scored, verify_mode, verified, bad, dump);
 }
 
 int main(int argc, char** argv) { return xmem::guarded("vsearch", run, argc, argv); }

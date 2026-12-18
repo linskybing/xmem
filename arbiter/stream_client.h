@@ -52,8 +52,7 @@ public:
         if (!max_batch_ || max_batch_ > XRING / 4)
             throw std::invalid_argument("ArbStreamClient: max_batch must be in [1, XRING/4]");
 
-        int least_prio = 0, greatest_prio = 0;
-        check_cu(cuCtxGetStreamPriorityRange(&least_prio, &greatest_prio), "ArbStreamClient: priority range");
+        const int greatest_prio = greatest_stream_priority();
         const uint64_t amort = std::max<uint64_t>(max_batch_, XRING / 8);
 
         drives_.reserve(drives.size());
