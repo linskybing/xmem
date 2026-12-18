@@ -72,7 +72,7 @@
 #include "read/read_uring.h"
 #include "read/read_vram.h"
 #include "recall.h"
-#include "pipeline/uring_coordinator.h"
+#include "pipeline/read_coordinator.h"
 #include "xmem/nvme/doorbell.h"
 #include "xmem/main.h"
 #include "xmem/core/unique_fd.h"
