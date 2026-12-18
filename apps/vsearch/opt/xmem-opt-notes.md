@@ -25,7 +25,10 @@
 | v9 | `63bb0fa` | `xmem-opt-v9.bundle` | xcache 支援多碟（`XMEM_PART=A,B`，同偏移的複製佈局） | 單碟逐筆比對一致 |
 | v10–v11 | `ad29187`、`021caa3` | `xmem-opt-v11.bundle`（`4aa4bcf11483`） | `opt/membw.c`、`opt/mempressure.sh`、`opt/mempressure_report.py`：記憶體壓力實驗 | 已量測（見 100M 段落後的「記憶體壓力實驗」） |
 | v12 | `5987d47` | `xmem-opt-v12.bundle`（`af59cf6396f2`） | `VSEARCH_FIRSTS`：各碟不同偏移（uring、xcache）；`opt/twossd.sh` | code review 前 |
-| v13 | `9af4f5b` | `xmem-opt-v13.bundle`（`93608982d0a3`） | code review 修正：安全檢查遇到空值或指令失敗就停、A1 加 depth 504、記憶體與 membw 存活檢查、membw 分塊計數 | 已推上 GitHub，待跑兩顆 SSD |
+| v13 | `9af4f5b` | `xmem-opt-v13.bundle`（`93608982d0a3`） | code review 修正：安全檢查遇到空值或指令失敗就停、A1 加 depth 504、記憶體與 membw 存活檢查、membw 分塊計數 | 已量測（兩顆 SSD，10M） |
+| v14 | `ba12f0a` | `xmem-opt-v14.bundle`（`9fff0833286d`） | `twossd.sh` 可設定 `CFGS`（每組含深度）、`SKIP_A2` | 已量測（uring 深度與 ring 數） |
+| v15 | `e295218` | `xmem-opt-v15.bundle`（`8c63ba27e9d7`） | `mempressure.sh` 加 `DATASET=100M` | 已量測（100M 記憶體壓力） |
+| v16–v17 | `c6a19dd`、`1564b78` | `xmem-opt-v17.bundle`（`9ccf7a4c0ad4`） | `copy100m_xmem.sh`（有保護的 100M 複製到 `xmem` 16 GiB）、`twossd.sh` 加 `DATASET=100M`；v17 修正護欄雜湊檢查 | 已量測（100M 兩顆 SSD） |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
@@ -409,7 +412,7 @@ smoke（10 批）recall 與 v5 完全相同；正式比較全部 recall 一致�
 
 ### 記憶體壓力實驗（v11 `021caa3`；10M；3 輪中位數；12/18）
 
-方法：`opt/mempressure.sh`。vsearch 用 `taskset` 釘在實體核心 0–3（CPU 0–3、8–11），背景 `membw`（每執行緒在兩塊 256 MiB 間 memcpy）釘在其餘 8 個 CPU，只搶記憶體頻寬、不搶 CPU。每級先用 4 執行緒的 probe 在 vsearch 的核心上量「剩下可用的頻寬」。機器：AMD Ryzen 7 9850X3D、29 GiB。A 段 v11 單碟逐筆比對一致（距離誤差 0）。原始資料：sky-desktop `~/apple/logs/mempressure/`。
+方法：`opt/mempressure.sh`。vsearch 用 `taskset` 釘在實體核心 0–3（CPU 0–3、8–11），背景 `membw`（每執行緒在兩塊 256 MiB 間 memcpy）釘在其餘 8 個 CPU，只搶記憶體頻寬、不搶 CPU。每級先用 4 執行緒的 probe 在 vsearch 的核心上量「剩下可用的頻寬」。機器：AMD Ryzen 7 9850X3D、29 GiB。A 段 v11 單碟逐筆比對一致（距離誤差 0）。原始資料：sky-desktop `~/apple/logs/mempressure-10M-1218/`（12/19 從 `mempressure/` 改名保存）。
 
 membw 單獨跑（邏輯 memcpy 吞吐量）：1 執行緒 38.2、2 執行緒 42.5、4 執行緒 44.6、8 執行緒 44.6 GB/s。
 
@@ -426,6 +429,40 @@ membw 單獨跑（邏輯 memcpy 吞吐量）：1 執行緒 38.2、2 執行緒 42
 - 壓力下 gpu V2 與 uring V2 的排名對調（無壓力 −3.8%，8 執行緒時 +1.8%）；xcache 對 uring 的領先從 +37.8% 擴大到 +45.4%。
 - 效果有限：一顆 Gen4 SSD 下 uring Records 只需約 314 KB/查詢 × 12,500 QPS ≈ 4 GB/s 的主機記憶體（邏輯值），最大壓力下仍有 14.3 GB/s；變慢主要來自競爭造成的延遲。SSD 更多更快時需求會等比例放大（推論，未量）。
 - 注意：背景在 2 執行緒時就接近飽和（C 段各級背景約 41–46 GB/s），「級別」主要增加競爭強度而非總流量，橫軸用 probe 剩下的頻寬或執行緒數。各 arm 視窗內的背景吞吐量（0.6–0.8 s）太短、雜訊大，不能當證據。第 0 級基準比 E16 高（uring 13,261 對 12,181、xcache 18,280 對 17,031），推測是 `taskset` 固定核心的影響（未驗證），只能跟自己的第 0 級比。只有記憶體競爭，沒有 CPU 競爭；只有 10M。
+- 12/19 更正：同樣條件重跑，10M 在 8 執行緒時只有 −2.5%（見下一節），−5.4% 沒有重現；不同天之間會飄 2–4%。
+
+### 記憶體壓力實驗：100M（v15 `e295218`；3 輪中位數；12/19）
+
+方法同上，`DATASET=100M bash opt/mempressure.sh`：`xmem-sn850x` 8 GiB 起的 100M，參考檔 `e16-dump-100M-uring-V1-pages.tsv`。A 段逐筆比對一致（距離誤差 0）；36 次執行 recall 0.9725/0.9732、`bad=0`；結束時 100M 整份比對未變。原始資料：sky-desktop `~/apple/logs/mempressure-100M-1219/`。
+
+membw 單獨跑：1 / 2 / 4 / 8 執行緒 = 39.9 / 38.2 / 38.8 / 38.2 GB/s。
+
+| 背景 membw 執行緒 | probe | uring V2 Records | gpu V2 | xcache V2 |
+|---|---|---|---|---|
+| 0 | 38.7 GB/s（100%） | 13,581 | 12,207 | 14,009 |
+| 2 | 25.8 GB/s（67%） | 13,310（−2.0%） | 12,160（−0.4%） | 14,012（+0.0%） |
+| 4 | 19.3 GB/s（50%） | 13,367（−1.6%） | 12,153（−0.4%） | 14,002（−0.1%） |
+| 8 | 13.8 GB/s（36%） | 13,305（−2.0%） | 12,189（−0.2%） | 14,024（+0.1%） |
+
+- uring 受影響、xmem 兩條路徑不受影響，跟 10M 一樣；xcache 對 uring 的領先從 +3.2% 擴大到 +5.4%。
+- 跟 10M 不同：100M 時 gpu 在壓力下仍比 uring 慢（12,189 對 13,305）。
+
+### 記憶體壓力實驗：10M 與 100M 同一次連續執行（v15；3 輪中位數；12/19）
+
+為了排除不同天的影響，同一次連續跑 `DATASET=10M LEVELS="0 8"` 和 `DATASET=100M LEVELS="0 8"`。兩段的 A 段逐筆比對都一致；各 18 次執行 recall 一致、`bad=0`；結束時資料整份比對未變。原始資料：sky-desktop `~/apple/logs/mempressure/`（10M）、`~/apple/logs/mempressure-100M/`（100M）。
+
+probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 35%）。
+
+| arm | 10M 無負載 | 10M 8 執行緒 | 變化 | 100M 無負載 | 100M 8 執行緒 | 變化 |
+|---|---|---|---|---|---|---|
+| uring V2 Records | 13,355 | 13,018 | **−2.5%** | 13,570 | 13,287 | **−2.1%** |
+| gpu V2 | 12,937 | 12,857 | −0.6% | 12,188 | 12,195 | +0.1% |
+| xcache V2 | 18,442 | 18,428 | −0.1% | 14,052 | 14,010 | −0.3% |
+
+- 同一次執行下，10M 和 100M 的 uring 都掉約 2–2.5%，gpu、xcache 都在 ±0.6% 內。之前「100M 掉得比 10M 少」主要是不同天的差異。
+- 同一次執行內各輪很穩定（例：100M uring 加壓 13,287 / 13,316 / 13,277，差距 < 1%），所以約 2% 的下降是真的，只是幅度不大。
+- 跨天比較會飄 2–4%（12/18 的 10M −5.4% 沒重現），只能在同一次執行內比較。
+- uring 的 read p50：10M 7.44 → 7.61 ms，100M 7.29 → 7.44 ms。
 
 ### 兩顆 SSD 的資料比對（12/18，只讀）
 
@@ -504,6 +541,35 @@ membw 單獨跑（邏輯 memcpy 吞吐量）：1 執行緒 38.2、2 執行緒 42
 - 一句話：兩顆 Gen4 上，uring 用 4 條 CPU 執行緒到約 21.9K QPS，已接近 SSD 上限；xcache 不用這些執行緒，靠快取少讀 31% 的頁，做到 28.2K（+28.8%）。
 - 注意：同一個設定 2 ring × 256，上一節是 22,061，這次是 21,215（−3.8%），不同次執行之間會飄，只能在同一次執行內比較；只有 10M、3 輪。
 
+### 100M 放到 `xmem` 分割區（12/19，寫入）
+
+學長同意可以覆蓋 `xmem` 分割區後，用 `opt/copy100m_xmem.sh` 把 Jessie 的 100M（`deep-scalability-v1/packed/data`，40,960,000,000 B）寫到 `xmem`（當次為 `nvme1n1p4`，系統碟）的 [16 GiB, 54.15 GiB)，覆蓋 README 上 16–55 GiB 那段 `~/sky` 自己的 100M。
+
+- 寫入前：確認目標是 label `xmem` 的分割區（128 GiB、未掛載、非 swap、無 holder、無檔案系統簽章、不是 `/`）；來源跟 `xmem-sn850x` 8 GiB 的副本整份相同；學長的 10M 整份正確；記下三段護欄的雜湊值（16 GiB 前 64 MiB、結尾後 64 MiB、60 GiB 起 256 MiB）。
+- 寫入：`dd oflag=direct`，40.7 s（約 1.0 GB/s），NVMe 全程 `live`。
+- 寫入後：整份逐 byte 比對一致；三段護欄雜湊不變；10M 不變。
+- v16 的護欄檢查有 bug（量錯變數長度，第一次檢查就停下來，未寫入）；v17 修正，並在 dd 失敗或讀不足時拒絕產生雜湊。
+- README 那一行尚未更新。
+
+### 兩顆 SSD：100M（v17 `1564b78`；3 輪中位數；12/19）
+
+方法：`CFGS="uring records 1 1 256;uring records 2 4 256;xcache pages 1 1 256;xcache pages 2 1 256" DATASET=100M bash opt/twossd.sh`。`xmem-sn850x` 8 GiB 起 ＋ `xmem` 16 GiB 起，`VSEARCH_FIRSTS=8589934592,17179869184`。原始資料：sky-desktop `~/apple/logs/twossd-100M/`。
+
+安全與正確性：A0 兩份 100M 前後都整份一致；A1 `xmem` 100M 範圍上 `ssd io` depth 32 / 256 / 504 = 302,909 / 722,524 / 847,033 IOPS，0 錯誤；`xmem-sn850x` depth 256 = 716,957；A2 四組（uring、xcache 各一碟與兩碟）逐筆比對 E16 100M 參考檔全部一致；12 次執行 recall 0.9725/0.9732、`bad=0`。
+
+| 設定 | QPS | 相對一顆 | p50 | p99 | read | pages/批 | host B/查詢 |
+|---|---|---|---|---|---|---|---|
+| uring Records，1 顆、1 ring | 13,595 | — | 14.54 | 15.65 | 7.27 | 5,998 | 314,790 |
+| uring Records，2 顆、4 ring | 20,324 | +49.5% | 9.74 | 9.96 | 4.03 | 5,998 | 314,790 |
+| xcache，1 顆 | 14,046 | — | 14.42 | 15.95 | 7.27 | 5,506 | 0 |
+| xcache，2 顆 | 20,410 | +45.3% | 9.77 | 10.21 | 5.58 | 5,506 | 0 |
+
+- 一顆碟時 xcache +3.3%，兩顆碟時只剩 **+0.4%**，兩邊打平。
+- 原因：瓶頸換到 FAISS search。兩顆碟時每批約 4.9 ms，100M 的 search 約 4.7 ms（E16）；uring 的 read 只要 4.03 ms，每秒讀約 122 萬頁，只用到兩顆碟上限（約 156 萬頁/s）的約 78%。xcache 少讀的 8% 頁在這裡用不上。各次執行的 `search_p50` 尚未從 log 取出確認。
+- 10M 兩顆碟時 search 約 2.9 ms，仍受讀取限制，所以 xcache 領先 28.8%（上一節）；100M 的 search 比較重。
+- QPS 相同，但成本不同：uring 用 4 條 CPU 執行緒，主機記憶體流量約 20,324 × 314,790 ≈ 6.4 GB/s（邏輯值）；xcache 兩者都是 0。
+- 這次 `xmem` 在 100M 範圍上的 IOPS（depth 504 = 847K）比 10M 範圍（744K）高，原因未查。
+
 ### L2（主機記憶體層）與預取的討論（12/17）
 
 - xmem 有 L2（`xmem::device` 的 `n2`）和 warm start（`xmem::adopt_l2`，`cache.cuh:1000`），可以把頁面先放進主機記憶體，GPU 再透過 PCIe 直接讀，不經 CPU。
@@ -539,6 +605,12 @@ membw 單獨跑（邏輯 memcpy 吞吐量）：1 執行緒 38.2、2 執行緒 42
 | `~/apple/logs/v7.txt` | **最終成績（v7）** |
 | `~/apple/logs/*.log` | 每次執行的完整輸出（含每批的資料列） |
 | `~/apple/prof/*.nsys-rep` | nsys 錄影（v5 fetch 約 6,000 / 2048、v6 fetch 2048） |
+| `~/apple/logs/mempressure-10M-1218/` | 記憶體壓力 10M（12/18） |
+| `~/apple/logs/mempressure-100M-1219/` | 記憶體壓力 100M（12/19 第一次） |
+| `~/apple/logs/mempressure/`、`mempressure-100M/` | 記憶體壓力 10M、100M 同一次連續執行（12/19） |
+| `~/apple/logs/twossd/`、`twossd-sep/`、`twossd-sep2/` | 兩顆 SSD 10M（12/18） |
+| `~/apple/logs/twossd-100M/` | 兩顆 SSD 100M（12/19） |
+| `~/apple/copy100m-check.txt`、`copy100m-write.txt` | 100M 寫入 `xmem` 的檢查與寫入輸出 |
 
 ### 建議 profile 的重點
 
