@@ -3,7 +3,9 @@
 # (VSEARCH_FIRSTS), with no data written: xmem-sn850x at 0 GiB (our copy) and xmem at 8 GiB (the senior's copy), both
 # checked against deep10M.packed here first.
 #   cd <repo root> && make -j"$(nproc)" vsearch build/bench/ssd && bash apps/vsearch/opt/twossd.sh
-# env: REF10 (E16 reference dump), OUT (/dev/shm/two), REPS (3)
+# env: REF10 (E16 reference dump), OUT (/dev/shm/two), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd),
+#      CFGS (B's configurations, ";"-separated "arm copy drives rings depth"; depth is VSEARCH_DEPTH, per ring for uring,
+#      unused by xcache), SKIP_A2 (1: no exact comparison). A1 runs whenever a GPU-issued read will touch the xmem drive.
 #
 # The xmem partition shares its drive with /. ~/README.md: "never on xmem" for GPU-issued I/O (a hung controller takes
 # the system down). The senior allowed two SSDs on 12/18; this script runs GPU-issued reads there only after the
@@ -21,6 +23,9 @@ SRC=$D/deep10M.packed
 REF10=${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}
 OUT=${OUT:-/dev/shm/two}
 REPS=${REPS:-3}
+LOGS=${LOGS:-twossd}
+SKIP_A2=${SKIP_A2:-0}
+CFGS=${CFGS:-"uring records 1 1 256;uring records 2 1 256;uring records 2 2 256;gpu pages 1 1 256;xcache pages 1 1 256;xcache pages 2 1 256"}
 LEN=4096000000
 F_SN=0           # xmem-sn850x: our copy at 0 GiB (README: apple, 0 - 4)
 F_XM=8589934592  # xmem: the senior's copy at 8 GiB (README: ~/sky, 8 - 12), read only
@@ -52,16 +57,27 @@ echo "$ROOTS" | grep -qx "$SNK" && fail "xmem-sn850x is on the root drive"
 [ -z "$SNMNT" ] || fail "a partition of $SNK is mounted"
 [ -z "$XMMNT" ] || fail "the xmem partition is mounted"
 
-COMMON="OMP_NUM_THREADS=2 VSEARCH_PIPELINE=2 VSEARCH_BATCH=100 VSEARCH_R=60 VSEARCH_NPROBE=128 VSEARCH_QPS=0 VSEARCH_DEPTH=256 VSEARCH_CHUNK=1024 VSEARCH_FIXED=0 XMEM_QUEUES=8"
+COMMON="OMP_NUM_THREADS=2 VSEARCH_PIPELINE=2 VSEARCH_BATCH=100 VSEARCH_R=60 VSEARCH_NPROBE=128 VSEARCH_QPS=0 VSEARCH_CHUNK=1024 VSEARCH_FIXED=0 XMEM_QUEUES=8"
 M10="VSEARCH_INDEX=$D/deep10M.ivf65536_pq32.faissindex VSEARCH_QUERIES=$D/query.public.10K.fbin VSEARCH_GT=$D/gt10M-top100.bin"
-run() {  # $1 arm  $2 copy  $3 drives (1|2)  $4 rings  $5 warm  $6 batches  $7 log  $8... extra env
-    local arm=$1 cp=$2 nd=$3 rings=$4 w=$5 n=$6 log=$7
-    shift 7
+run() {  # $1 arm  $2 copy  $3 drives (1|2)  $4 rings  $5 depth  $6 warm  $7 batches  $8 log  $9... extra env
+    local arm=$1 cp=$2 nd=$3 rings=$4 depth=$5 w=$6 n=$7 log=$8
+    shift 8
     local parts=$SN firsts=$F_SN
     [ "$nd" = 2 ] && parts=$SN,$XM firsts=$F_SN,$F_XM
-    sudo timeout 600 env $COMMON $M10 VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_WARM="$w" VSEARCH_BATCHES="$n" "$@" \
-        XMEM_PART="$parts" VSEARCH_FIRSTS="$firsts" stdbuf -oL "$app" "$arm" "$F_SN" "$LEN" > "$log" 2>&1
+    sudo timeout 600 env $COMMON $M10 VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_DEPTH="$depth" VSEARCH_WARM="$w" \
+        VSEARCH_BATCHES="$n" "$@" XMEM_PART="$parts" VSEARCH_FIRSTS="$firsts" stdbuf -oL "$app" "$arm" "$F_SN" "$LEN" > "$log" 2>&1
 }
+IFS=';' read -r -a CFGA <<< "$CFGS"
+for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth"
+    set -- $c
+    [ $# = 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
+        { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth)"; exit 1; }
+    [ "$1" = gpu ] && [ "$3" = 2 ] && { echo "STOP: the gpu arm reads one drive"; exit 1; }
+done
+# A1 guards every GPU-issued read on the xmem drive (the root drive): A2's two-drive xcache, or any such entry in CFGS
+NEED_A1=0
+[ "$SKIP_A2" = 1 ] || NEED_A1=1
+for c in "${CFGA[@]}"; do set -- $c; [ "$1" != uring ] && [ "$3" = 2 ] && NEED_A1=1; done
 live() {
     local st
     st="$(for f in /sys/class/nvme/nvme*/state; do echo -n "$(<"$f") "; done)"
@@ -87,39 +103,44 @@ sudo cmp -n $LEN -i $F_SN:0 "/dev/$SN" "$SRC" || { echo "STOP: xmem-sn850x copy 
 sudo cmp -n $LEN -i $F_XM:0 "/dev/$XM" "$SRC" || { echo "STOP: xmem copy differs"; exit 1; }
 echo "both identical"
 
-echo "== A1. GPU-issued reads on the xmem partition (ssd io, batch doorbells, read only, inside the senior's 10M)"
-# 504 = XMEM_QUEUES (8) x 63 ids: the most reads xcache can keep in flight on one drive, whatever VSEARCH_FETCH_THREADS
-for cfg in "32 5" "256 10" "504 10"; do
-    set -- $cfg
-    line=$(sudo timeout 60 env XMEM_PART="$XM" XMEM_QUEUES=8 XMEM_IO_BELL=batch "$ssd" io "$1" "$2" $F_XM $LEN 1 2>&1 | tail -1)
-    echo "xmem depth $1: $line"
+if [ "$NEED_A1" = 1 ]; then
+    echo "== A1. GPU-issued reads on the xmem partition (ssd io, batch doorbells, read only, inside the senior's 10M)"
+    # 504 = XMEM_QUEUES (8) x 63 ids: the most reads xcache can keep in flight on one drive, whatever VSEARCH_FETCH_THREADS
+    for cfg in "32 5" "256 10" "504 10"; do
+        set -- $cfg
+        line=$(sudo timeout 60 env XMEM_PART="$XM" XMEM_QUEUES=8 XMEM_IO_BELL=batch "$ssd" io "$1" "$2" $F_XM $LEN 1 2>&1 | tail -1)
+        echo "xmem depth $1: $line"
+        live || exit 1
+        [ "${line##*,}" = 0 ] || { echo "STOP: ssd io errors on xmem"; exit 1; }
+    done
+    line=$(sudo timeout 60 env XMEM_PART="$SN" XMEM_QUEUES=8 XMEM_IO_BELL=batch "$ssd" io 256 10 $F_SN $LEN 1 2>&1 | tail -1)
+    echo "xmem-sn850x depth 256 (same session, for comparison): $line"
     live || exit 1
-    [ "${line##*,}" = 0 ] || { echo "STOP: ssd io errors on xmem"; exit 1; }
-done
-line=$(sudo timeout 60 env XMEM_PART="$SN" XMEM_QUEUES=8 XMEM_IO_BELL=batch "$ssd" io 256 10 $F_SN $LEN 1 2>&1 | tail -1)
-echo "xmem-sn850x depth 256 (same session, for comparison): $line"
-live || exit 1
+else
+    echo "== A1 skipped: no GPU-issued read on the xmem drive in this run"
+fi
 
-echo "== A2. exact comparison against $REF10 (one drive: this build unchanged; two drives: VSEARCH_FIRSTS)"
-for cfg in "uring records 1" "xcache pages 1" "uring records 2" "xcache pages 2"; do
-    set -- $cfg
-    T="$OUT/a-$1-$3.tsv"
-    run "$1" "$2" "$3" 1 2 10 "${T%.tsv}.log" VSEARCH_RESULT_DUMP="$T"
-    ok "${T%.tsv}.log" || exit 1
-    sudo chown "$USER:$USER" "$T"
-    python3 "$CMP" "$REF10" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $1 on $3 drive(s) differs, see ${T%.tsv}.cmp"; exit 1; }
-    echo "$1 on $3 drive(s): identical ($(tail -1 "${T%.tsv}.cmp"))"
-done
+if [ "$SKIP_A2" != 1 ]; then
+    echo "== A2. exact comparison against $REF10 (one drive: this build unchanged; two drives: VSEARCH_FIRSTS)"
+    for cfg in "uring records 1" "xcache pages 1" "uring records 2" "xcache pages 2"; do
+        set -- $cfg
+        T="$OUT/a-$1-$3.tsv"
+        run "$1" "$2" "$3" 1 256 2 10 "${T%.tsv}.log" VSEARCH_RESULT_DUMP="$T"
+        ok "${T%.tsv}.log" || exit 1
+        sudo chown "$USER:$USER" "$T"
+        python3 "$CMP" "$REF10" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $1 on $3 drive(s) differs, see ${T%.tsv}.cmp"; exit 1; }
+        echo "$1 on $3 drive(s): identical ($(tail -1 "${T%.tsv}.cmp"))"
+    done
+fi
 
-echo "== B. one drive against two, $REPS reps interleaved"
-CFGS=("uring records 1 1" "uring records 2 1" "uring records 2 2" "gpu pages 1 1" "xcache pages 1 1" "xcache pages 2 1")
+echo "== B. ${#CFGA[@]} configurations, $REPS reps interleaved"
 for rep in $(seq 1 "$REPS"); do
-    for c in "${CFGS[@]}"; do
+    for c in "${CFGA[@]}"; do
         set -- $c
-        L="$OUT/run-$1-$2-d$3-r$4-$rep.log"
-        run "$1" "$2" "$3" "$4" 5 100 "$L"
+        L="$OUT/run-$1-$2-d$3-r$4-q$5-$rep.log"
+        run "$1" "$2" "$3" "$4" "$5" 5 100 "$L"
         ok "$L" || exit 1
-        grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4" '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27}' |
+        grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4 depth=$5" '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27}' |
             tee -a "$OUT/b.txt"
     done
 done
@@ -130,16 +151,16 @@ import sys, statistics as st
 rows, order = {}, []
 for line in open(sys.argv[1]):
     f = line.split()
-    key = " ".join(f[:4])
+    key = " ".join(f[:5])
     if key not in rows: rows[key] = []; order.append(key)
-    rows[key].append(f[4:])
-print("%-38s %8s %7s %7s %6s %6s %8s %-13s %s" % ("version", "QPS", "p50", "p99", "read", "pages", "hostB/q", "recall", "bad(n)"))
+    rows[key].append(f[5:])
+print("%-48s %8s %7s %7s %6s %6s %8s %-13s %s" % ("version", "QPS", "p50", "p99", "read", "pages", "hostB/q", "recall", "bad(n)"))
 for k in order:
     r = rows[k]; m = lambda i: st.median(float(x[i]) for x in r)
-    print("%-38s %8.0f %7.2f %7.2f %6.2f %6.0f %8.0f %-13s %d(%d)" % (k, m(0), m(1), m(2), m(3), m(4), m(5), r[0][6], sum(int(x[7]) for x in r), len(r)))
+    print("%-48s %8.0f %7.2f %7.2f %6.2f %6.0f %8.0f %-13s %d(%d)" % (k, m(0), m(1), m(2), m(3), m(4), m(5), r[0][6], sum(int(x[7]) for x in r), len(r)))
 PY
 
 echo "== both copies again (nothing was written)"
 sudo cmp -n $LEN -i $F_SN:0 "/dev/$SN" "$SRC" && sudo cmp -n $LEN -i $F_XM:0 "/dev/$XM" "$SRC" && echo "both unchanged"
 sudo chown -R "$USER:$USER" "$OUT"
-mkdir -p "$HOME/apple/logs/twossd" && cp -r "$OUT"/. "$HOME/apple/logs/twossd/" && echo "copied to ~/apple/logs/twossd"
+mkdir -p "$HOME/apple/logs/$LOGS" && cp -r "$OUT"/. "$HOME/apple/logs/$LOGS/" && echo "copied to ~/apple/logs/$LOGS"
