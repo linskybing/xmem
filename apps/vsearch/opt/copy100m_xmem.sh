@@ -29,8 +29,9 @@ LEN_10M=4096000000
 LOCK=/tmp/sky-box-lock
 LOCKED=0
 WRITE=${WRITE:-0}
+HT=$(mktemp -d) || { echo "STOP: mktemp"; exit 1; }  # dd's messages for hash_at
 
-cleanup() { [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0; }
+cleanup() { rm -rf "$HT"; [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0; }
 trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 fail() { echo "STOP: $*"; exit 1; }
@@ -42,7 +43,16 @@ live() {
     [ -n "$st" ]
 }
 hash_at() {  # $1 device  $2 byte offset (multiple of 4096)  $3 bytes (multiple of 4096): sha256 of that range
-    sudo dd if="$1" bs=4096 skip=$(($2 / 4096)) count=$(($3 / 4096)) iflag=direct status=none | sha256sum | cut -c1-64
+    # Fails (empty output, status 1) if dd fails or reads fewer bytes: a failed read must never yield a hash
+    # (sha256 of nothing is a valid-looking 64-digit hash).
+    local out n
+    out=$(set -o pipefail; sudo env LC_ALL=C dd if="$1" bs=4096 skip=$(($2 / 4096)) count=$(($3 / 4096)) iflag=direct \
+          2> "$HT/err" | sha256sum) || return 1
+    n=$(awk '/bytes/ {print $1; exit}' "$HT/err")  # dd's own count of bytes copied (C locale: "N bytes ... copied")
+    [ "$n" = "$3" ] || return 1
+    out=${out:0:64}
+    [[ "$out" =~ ^[0-9a-f]{64}$ ]] || return 1
+    echo "$out"
 }
 
 echo "== checks (read only)"
@@ -85,10 +95,9 @@ echo "== the senior's 10M at 8 GiB (whole, read only)"
 sudo cmp -n "$LEN_10M" -i "$F_10M:0" "/dev/$XM" "$SRC10" || fail "the 10M on xmem differs before any write"
 echo "identical"
 echo "== guards before"
-G1=$(hash_at "/dev/$XM" $((OFF - 67108864)) 67108864)
-G2=$(hash_at "/dev/$XM" "$END" 67108864)
-G3=$(hash_at "/dev/$XM" $((60 * 1073741824)) 268435456)
-for g in G1 G2 G3; do [ ${#g} = 64 ] || fail "guard hash failed"; done
+G1=$(hash_at "/dev/$XM" $((OFF - 67108864)) 67108864) || fail "guard hash failed (64 MiB before 16 GiB)"
+G2=$(hash_at "/dev/$XM" "$END" 67108864) || fail "guard hash failed (64 MiB after the end)"
+G3=$(hash_at "/dev/$XM" $((60 * 1073741824)) 268435456) || fail "guard hash failed (256 MiB at 60 GiB)"
 echo "64 MiB before 16 GiB: $G1"; echo "64 MiB after the end: $G2"; echo "256 MiB at 60 GiB:    $G3"
 echo "== already there?"
 if sudo cmp -s -n "$LEN" -i "$OFF:0" "/dev/$XM" "$SRC"; then echo "the copy is already in place: nothing to write"; exit 0; fi
