@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Memory-pressure experiment (opt/xmem-opt-notes.md): QPS of uring V2 Records, gpu V2 and xcache V2 on DEEP10M while
-# membw (opt/membw.c) loads host memory bandwidth from CPU cores vsearch does not use.
-#   cd <repo root> && bash apps/vsearch/opt/mempressure.sh
-# env: MBW (membw binary, ~/apple/membw), REF10 (E16 reference dump), OUT (/dev/shm/mp), REPS (3), LEVELS (membw threads,
+# Memory-pressure experiment (opt/xmem-opt-notes.md): QPS of uring V2 Records, gpu V2 and xcache V2 on DEEP10M or
+# DEEP100M (one drive, xmem-sn850x) while membw (opt/membw.c) loads host memory bandwidth from CPU cores vsearch does
+# not use.
+#   cd <repo root> && bash apps/vsearch/opt/mempressure.sh                 (DEEP10M)
+#   cd <repo root> && DATASET=100M bash apps/vsearch/opt/mempressure.sh    (DEEP100M)
+# env: DATASET (10M | 100M), MBW (membw binary, ~/apple/membw), REF (E16 reference dump of that dataset; REF10 is the
+#      old name for 10M), OUT (/dev/shm/mp, /dev/shm/mp100), REPS (3), LEVELS (membw threads,
 #      default "0 2 4 8 <all background CPUs>")
-# Stages: A exact comparison of xcache V2 against REF10 (stops on a mismatch); B membw alone (ceiling) and the
+# Data on xmem-sn850x (~/README.md, registered by apple): 10M at 0 (4,096,000,000 B), 100M at 8 GiB (40,960,000,000 B).
+# Stages: A exact comparison of xcache V2 against REF (stops on a mismatch); B membw alone (ceiling) and the
 # calibration: at each background level, a 4-thread probe on vsearch's cores measures the bandwidth left to them;
 # C the pressure runs, each background level with its own membw samples (100 ms, wall clock) for alignment.
 # Safety (~/README.md): xmem-sn850x only, resolved by label; not on the root drive; no mount point on that drive;
@@ -17,9 +21,21 @@ CMP=$REPO/apps/vsearch/compare_results.py
 REPORT=$REPO/apps/vsearch/opt/mempressure_report.py
 MBW=${MBW:-$HOME/apple/membw}
 D=$HOME/deps/data
-SRC=$D/deep10M.packed
-REF10=${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}
-OUT=${OUT:-/dev/shm/mp}
+R=$HOME/vsearch-baseline/datasets/deep-scalability-v1
+DATASET=${DATASET:-10M}
+case "$DATASET" in
+10M)  FIRST=0; LEN=4096000000; SRC=$D/deep10M.packed; VSMEM=2048
+      REF=${REF:-${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}}
+      MDATA="VSEARCH_INDEX=$D/deep10M.ivf65536_pq32.faissindex VSEARCH_QUERIES=$D/query.public.10K.fbin VSEARCH_GT=$D/gt10M-top100.bin"
+      IDX=$D/deep10M.ivf65536_pq32.faissindex; Q=$D/query.public.10K.fbin; GT=$D/gt10M-top100.bin
+      OUT=${OUT:-/dev/shm/mp}; LOGDIR=mempressure;;
+100M) FIRST=8589934592; LEN=40960000000; SRC=$R/packed/data; VSMEM=8192
+      REF=${REF:-$HOME/apple/logs/e16-dump-100M-uring-V1-pages.tsv}
+      IDX=$R/index-100000000/data; Q=$R/queries/data; GT=$R/truth-100000000/data
+      MDATA="VSEARCH_INDEX=$IDX VSEARCH_QUERIES=$Q VSEARCH_GT=$GT"
+      OUT=${OUT:-/dev/shm/mp100}; LOGDIR=mempressure-100M;;
+*)    echo "STOP: DATASET must be 10M or 100M"; exit 1;;
+esac
 REPS=${REPS:-3}
 LOCK=/tmp/sky-box-lock
 LOCKED=0
@@ -34,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
-for f in "$app" "$MBW" "$CMP" "$REPORT" "$REF10" "$SRC"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
+for f in "$app" "$MBW" "$CMP" "$REPORT" "$REF" "$SRC" "$IDX" "$Q" "$GT"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
 
 # vsearch: every logical CPU of physical cores 0-3; membw: the rest
 VS=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '$2<4{print $1}' | paste -sd,)
@@ -44,11 +60,13 @@ NST=$(echo "$ST" | tr ',' '\n' | grep -c .)
 LEVELS=${LEVELS:-$(echo 0 2 4 8 "$NST" | tr ' ' '\n' | awk -v m="$NST" '$1<=m' | sort -nu | xargs)}
 echo "CPU: $(lscpu | grep 'Model name' | cut -d: -f2 | xargs)"
 echo "memory: $(free -g | awk '/Mem:/{print $2" GiB, available "$7" GiB"}')"
+echo "dataset: $DATASET (xmem-sn850x bytes $FIRST + $LEN)   reference: $REF"
 echo "vsearch CPUs: $VS   membw CPUs: $ST ($NST)   levels: $LEVELS   reps: $REPS"
-# membw holds 2 x 256 MiB per thread: the largest level plus the 4-thread probe, with 4 GiB to spare, must fit in
-# MemAvailable (a shared machine: never push other users' processes toward the OOM killer)
+# membw holds 2 x 256 MiB per thread: the largest level plus the 4-thread probe, vsearch's own host memory (VSMEM MiB:
+# the index on its way to the GPU, pinned staging) and 4 GiB to spare must fit in MemAvailable (a shared machine: never
+# push other users' processes toward the OOM killer)
 MAXT=$(echo $LEVELS | tr ' ' '\n' | sort -n | tail -1)
-NEED=$(( (MAXT + 4) * 512 + 4096 ))
+NEED=$(( (MAXT + 4) * 512 + VSMEM + 4096 ))
 AVAIL=$(awk '/MemAvailable/{print int($2 / 1024)}' /proc/meminfo)
 [ -n "$AVAIL" ] && [ "$AVAIL" -ge "$NEED" ] || { echo "STOP: membw needs ${NEED} MiB, MemAvailable is ${AVAIL:-?} MiB"; exit 1; }
 
@@ -68,12 +86,11 @@ echo "$ROOTS" | grep -qx "$PK" && fail "xmem-sn850x is on the root drive"
 [ -z "$MNT" ] || fail "a partition of $PK is mounted"
 
 COMMON="OMP_NUM_THREADS=2 VSEARCH_PIPELINE=2 VSEARCH_BATCH=100 VSEARCH_R=60 VSEARCH_NPROBE=128 VSEARCH_QPS=0 VSEARCH_DEPTH=256 VSEARCH_RINGS=1 VSEARCH_CHUNK=1024 VSEARCH_FIXED=0 XMEM_QUEUES=8"
-M10="VSEARCH_INDEX=$D/deep10M.ivf65536_pq32.faissindex VSEARCH_QUERIES=$D/query.public.10K.fbin VSEARCH_GT=$D/gt10M-top100.bin"
 run() {  # $1 arm  $2 copy  $3 warm  $4 batches  $5 log  $6... extra env
     local arm=$1 cp=$2 w=$3 n=$4 log=$5
     shift 5
-    sudo timeout 600 taskset -c "$VS" env $COMMON $M10 VSEARCH_COPY="$cp" VSEARCH_WARM="$w" VSEARCH_BATCHES="$n" "$@" \
-        XMEM_PART="$SN" stdbuf -oL "$app" "$arm" 0 4096000000 > "$log" 2>&1
+    sudo timeout 600 taskset -c "$VS" env $COMMON $MDATA VSEARCH_COPY="$cp" VSEARCH_WARM="$w" VSEARCH_BATCHES="$n" "$@" \
+        XMEM_PART="$SN" stdbuf -oL "$app" "$arm" "$FIRST" "$LEN" > "$log" 2>&1
 }
 ok() {
     local st
@@ -101,11 +118,11 @@ ls /dev/xmem >/dev/null 2>&1 || sudo insmod "$HOME/xmem/build/kmod/xmem.ko"
 ls /dev/xmem >/dev/null 2>&1 || { echo "STOP: /dev/xmem missing"; exit 1; }
 mkdir -p "$OUT" && rm -rf "${OUT:?}"/*
 
-echo "== A. exact comparison: xcache V2 against $REF10"
+echo "== A. exact comparison: xcache V2 against $REF"
 run xcache pages 2 10 "$OUT/a.log" VSEARCH_RESULT_DUMP="$OUT/a.tsv"
 ok "$OUT/a.log" || exit 1
 sudo chown "$USER:$USER" "$OUT/a.tsv"
-python3 "$CMP" "$REF10" "$OUT/a.tsv" > "$OUT/a.cmp" 2>&1 || { echo "STOP: mismatch, see $OUT/a.cmp"; exit 1; }
+python3 "$CMP" "$REF" "$OUT/a.tsv" > "$OUT/a.cmp" 2>&1 || { echo "STOP: mismatch, see $OUT/a.cmp"; exit 1; }
 echo "identical: $(tail -1 "$OUT/a.cmp")"
 
 echo "== B1. membw alone on the background CPUs (5 s each)"
@@ -138,6 +155,6 @@ done
 
 sudo chown -R "$USER:$USER" "$OUT"
 python3 "$REPORT" "$OUT" | tee "$OUT/report.txt"
-echo "== 10M data check (no write happened)"
-sudo cmp -n 4096000000 "/dev/$SN" "$SRC" && echo "10M data unchanged"
-mkdir -p "$HOME/apple/logs/mempressure" && cp -r "$OUT"/. "$HOME/apple/logs/mempressure/" && echo "copied to ~/apple/logs/mempressure"
+echo "== $DATASET data check (no write happened; whole copy, byte by byte)"
+sudo cmp -n "$LEN" -i "$FIRST:0" "/dev/$SN" "$SRC" && echo "$DATASET data unchanged"
+mkdir -p "$HOME/apple/logs/$LOGDIR" && cp -r "$OUT"/. "$HOME/apple/logs/$LOGDIR/" && echo "copied to ~/apple/logs/$LOGDIR"
