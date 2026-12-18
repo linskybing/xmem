@@ -3,7 +3,7 @@
 ## Doorbells
 
 `submit()` only writes SQ entries. `step()` calls `Issuer::kick()` once after a poll's batch, and only if the batch sent
-anything; `QueuePair::kick()` (`arbiter/queue_pair.h`) writes each queue's tail once, after a release fence. The
+anything; `queue_pair::kick()` (`include/xmem/nvme/queue_pair.h`) writes each queue's tail once, after a release fence. The
 emulated issuer starts its staged copies there. The same deferral as SPDK's queued submission and blk-mq's `bd->last`.
 
 ## GPU write flush

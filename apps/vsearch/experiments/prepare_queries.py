@@ -5,7 +5,7 @@ import shutil
 import struct
 from pathlib import Path
 
-from common import binary_header
+from records import binary_header
 
 
 def copy_bytes(source, destination, count):

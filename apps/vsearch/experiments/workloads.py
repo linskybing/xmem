@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import random
 
-from common import PAGE, binary_header, file_metadata, nonnegative_float, positive_int
+from records import PAGE, binary_header, file_metadata, nonnegative_float, positive_int
 
 MODES = {
     "vram": ("vram", 1, "pages"),

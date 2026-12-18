@@ -3,7 +3,7 @@
 ## Arrays
 
 `xmem::store` holds the tiered pages; `allocate<T>(n)` before `open()` gives an owning `xmem::buffer<T>`, and kernels
-take `buffer::view()`, an `xmem::array<T>` (a `cuda::std::mdspan`; README quick start, `tests/store.cu`).
+take `buffer::view()`, an `xmem::array<T>` (a `cuda::std::mdspan`; README quick start, `tests/store/store.cu`).
 
 ```cpp
 xmem::store st;                     // options from the environment (configuration.md); or st(xmem::options{...})
@@ -29,7 +29,7 @@ xmem::checked_array<T>     // b.checked_view(): every access checked; outside th
 ```
 
 - Elements are scalars of 1, 2, 4 or 8 bytes (others do not compile).
-- `array` and `pin` cost what the cache's own calls cost (their SASS is the same, `tests/array.cu`); checks are a
+- `array` and `pin` cost what the cache's own calls cost (their SASS is the same, `tests/store/array.cu`); checks are a
   separate type, as std::vector::operator[] and at(). A checked access outside its array reads `T{}`, writes nothing
   and counts a misuse; `st.status()` reports it, the run goes on and no data is lost.
 - Data never written reads as zeros: its first use fills a slot from a page of zeros instead of reading the SSD, and
@@ -58,7 +58,7 @@ xmem::flush(c, stream);  // writes every dirty page, then makes the device keep 
 xmem::error(c);          // the first failed I/O's status, 0 if none; xmem::misuse(c): indices refused by arrays
 ```
 
-Driving a queue directly (`nvme_claim`, `nvme_submit`, then `nvme_take` in a later kernel, as `tests/nvme_soft.cu`):
+Driving a queue directly (`nvme_claim`, `nvme_submit`, then `nvme_take` in a later kernel, as `tests/cache/nvme_soft.cu`):
 - The lanes of one warp use one queue per SSD: lanes writing two queues' doorbells at once have made a drive run stale
   commands of a Linux queue (design, NVMe queues).
 - A command submitted without `result` holds its id until it is taken, across kernel boundaries. Keep fewer than `IDS`

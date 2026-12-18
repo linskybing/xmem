@@ -1,5 +1,5 @@
 ---------------------------- MODULE ring ----------------------------
-\* The Level A ring (include/xmem/ring.cuh, include/xmem/ring_pump.h): GPU lanes allocate consecutive tickets in a
+\* The Level A ring (include/xmem/paths/ring.cuh, include/xmem/paths/ring_pump.h): GPU lanes allocate consecutive tickets in a
 \* warp (S >= 32 in hardware so warp reconvergence never collides on one entry), wait for the entry to be free, write
 \* (op, page, slot) and publish, wait for the done word, then free the entry. The host pump drains published prefixes
 \* up to B entries of one op (READ or WRITE) and, on a double-buffered READ path (S >= 2), gathers and starts the next

@@ -33,7 +33,7 @@ XMEM_EMU=0
 ```
 
 `XMEM_PATHS` also takes `resources:` entries, which are not paths: capacities (`resources:dimm:0=34.3e9`) and alone
-rates (`resources:id=<reader>,rate=...`) for `split/model.h`. `tests/conformance` also takes `write=1` per entry: it
+rates (`resources:id=<reader>,rate=...`) for `split/model.h`. `tests/paths/conformance` also takes `write=1` per entry: it
 may overwrite the first pages of that source.
 
 `XMEM_TIMEOUT_NS` (default 10 s) is set at build time.

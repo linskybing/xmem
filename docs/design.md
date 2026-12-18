@@ -19,10 +19,10 @@ flowchart LR
   or from VRAM when there is no L2.
 - Which page the clocks pass, which page enters L2 and when an L2 page moves to L1 are a policy type
   (`xmem/policy.cuh`, default `clock_policy`); how pages move between a device and the slots is a backend type
-  (`xmem/backend.h`: submit, wait, flush, and wait_ahead for read-ahead; `nvme_backend.cuh` for the GPU's NVMe queues, which real SSDs,
+  (`xmem/core/backend.h`: submit, wait, flush, and wait_ahead for read-ahead; `nvme_backend.cuh` for the GPU's NVMe queues, which real SSDs,
   the emulator and the tests' controller all serve). Both are parameters of the cache's type,
   `basic_cache<Policy, Backend>` (`xmem::cache` is the clock over NVMe); the calls are resolved at compile time. Another
-  policy derives from `clock_policy` and overrides the decisions that differ (`tests/cache_plain.cu`); one cache has one
+  policy derives from `clock_policy` and overrides the decisions that differ (`tests/cache/cache_plain.cu`); one cache has one
   policy, several caches in a process may differ.
 - Submission queues are in host RAM and completion queues in VRAM, because root complexes route peer writes into GPU
   memory more widely than peer reads of it.
@@ -91,7 +91,7 @@ queues serves a privileged process only; unprivileged tenants take the mediated 
 - After a timeout the queue is dead: the command may still touch its buffer, its id and ring slot are never freed, and nothing else is sent on it. Only a controller reset would revive it.
 - Each command's entry is followed by a system fence: another lane may publish it, and that lane's own fence does not cover it (a drive fetched unwritten entries and stopped answering). Doorbells are written with `st.mmio`, so no store is merged or reordered.
 - The lanes of one warp write the doorbells of one queue per SSD (`queue()` picks per warp; `warp_queue()` gives each queue whole warps, for `bench/ssd io` and `apps/vsearch`; `tools/rules.sh` lists where a GPU picks a queue). When lanes of one warp wrote the doorbells of two neighbouring queues at once, the drive ran stale commands of the Linux queue whose doorbells sat in the same 32-byte block.
-- Queue ids whose doorbells a GPU or a process writes start at the first one sharing no 128-byte block with the doorbells of Linux's queues (`xmem/doorbell.h`: ids in groups of 16; Linux with 16 I/O queues: from id 32). The block is margin on top of the warp rule, assuming a store reaches at most its GPU L2 line (not measured). xmem.ko refuses lower ids with `ERANGE`, so `reserved_queues` must cover the gap. It guards against widened writes, not a hostile tenant (a claim with queues can map those doorbells, see `mmap`).
+- Queue ids whose doorbells a GPU or a process writes start at the first one sharing no 128-byte block with the doorbells of Linux's queues (`xmem/nvme/doorbell.h`: ids in groups of 16; Linux with 16 I/O queues: from id 32). The block is margin on top of the warp rule, assuming a store reaches at most its GPU L2 line (not measured). xmem.ko refuses lower ids with `ERANGE`, so `reserved_queues` must cover the gap. It guards against widened writes, not a hostile tenant (a claim with queues can map those doorbells, see `mmap`).
 - Our own queues stay adjacent, which relies on the warp rule: many warps on queues side by side, each warp on one, never disturbed the Linux queue in the same 32-byte block: stores of different warps showed no such merging.
 
 ## Eviction

@@ -14,9 +14,9 @@ from dataclasses import replace
 from tempfile import mkdtemp
 
 import collect_results as results
-from common import (Deadline, HERE, REPO, box_lock, clean_environment, file_metadata, identity,
-                    logged_environment, nonnegative_float, output_root, positive_int, regular_file,
-                    run_command, session_path, timestamp, write_json)
+from records import (HERE, REPO, file_metadata, identity, nonnegative_float, output_root, positive_int, regular_file,
+                     session_path, timestamp, write_json)
+from supervise import Deadline, box_lock, clean_environment, logged_environment, run_command
 from sample_memory import MemorySampler
 from workloads import (GROUPS, MODES, NUMBERS, MissingDataset, datasets_from, default_dataset, fixture,
                        run_order, search_config, search_environment, settings)
@@ -238,7 +238,7 @@ class Suite:
             cfg.update(json.loads((b / "run.json").read_text(encoding="utf-8"))["config"])
             cfg.update(case=case, mode=mode)
         self.job("compare", cfg,
-                 lambda _: (self.python(HERE.parent / "compare_results.py", a / "results.tsv",
+                 lambda _: (self.python(HERE / "compare_results.py", a / "results.tsv",
                                         b / "results.tsv"), {}),
                  references=dict(left_run_id=a.name, right_run_id=b.name),
                  skip=None if a_status == b_status == "pass" else "comparison dependency failed")
@@ -265,7 +265,7 @@ class Suite:
 
     def correctness(self):
         group = "correctness"
-        prepare = HERE.parent / "prepare_dataset.py"
+        prepare = HERE.parent / "dataset" / "prepare_dataset.py"
         attempt, status = self.job("prepare", dict(group=group, case="V12-fixture"),
                                    lambda path: (self.python(prepare, "fixture", path / "fixture"), {}))
         if status != "pass":
@@ -450,7 +450,7 @@ def main():
     if invalid := set(args.groups) - set(GROUPS):
         p.error(f"unknown experiment group: {', '.join(sorted(invalid))}")
     if args.entry != "all" and (args.groups or args.all):
-        p.error("use run_all.sh to select multiple groups")
+        p.error("use `suite.py all GROUP...` to select multiple groups")
     if args.entry == "all" and (bool(args.groups) == args.all):
         p.error("select group names or use --all")
     groups = list(dict.fromkeys(args.groups or GROUPS)) if args.entry == "all" else [args.entry]
@@ -526,6 +526,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
     try:
         raise SystemExit(main())
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:

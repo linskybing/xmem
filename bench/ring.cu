@@ -12,8 +12,8 @@
 #include "xmem/main.h"
 #include "xmem/options.h"
 #include "xmem/paths/emu.h"
-#include "xmem/process.h"
-#include "xmem/ring.cuh"
+#include "xmem/core/process.h"
+#include "xmem/paths/ring.cuh"
 
 using cache = xmem::ring_device<>::cache_type;
 

@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "xmem/drives.h"
+#include "xmem/core/drives.h"
 
 namespace xmem {
 

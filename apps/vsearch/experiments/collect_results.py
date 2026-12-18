@@ -326,7 +326,7 @@ def aggregate(runs):
 
 
 def main():
-    from common import output_root, session_path
+    from records import output_root, session_path
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", help="existing session name under the experiment output root")

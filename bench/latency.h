@@ -19,7 +19,7 @@ namespace xmem::bench {
 
 // The sample of rank floor(n * num / den) of v (0-based, at most n - 1; the rule the programs used before), 0 for none;
 // reorders v.
-inline double quantile(std::vector<float>& v, uint64_t num, uint64_t den)
+template <class T> double quantile(std::vector<T>& v, uint64_t num, uint64_t den)
 {
     if (v.empty()) return 0;
     const auto at = v.begin() + std::min<uint64_t>(v.size() - 1, v.size() * num / den);

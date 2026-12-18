@@ -1,4 +1,4 @@
-// xmem without an SSD: the GPU plays the controller (xmem/emu.cuh), so this measures the GPU side of the
+// xmem without an SSD: the GPU plays the controller (xmem/nvme/emu.cuh), so this measures the GPU side of the
 // three tiers. A warm-up reads every page of the working set once (a set that fits L1 is preloaded and
 // no controller runs); then THREADS threads each make READS
 // random 8-byte reads, checked against the disk pattern. The working set picks the tier: <= L1 slots
@@ -19,7 +19,7 @@
 #include <cstring>
 
 #include "xmem/array.cuh"
-#include "xmem/emu.cuh"
+#include "xmem/nvme/emu.cuh"
 #include "xmem/main.h"
 
 __host__ __device__ inline uint64_t word(uint64_t p, unsigned w) { return p << 32 | w; }

@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include "xmem/path.h"
+#include "xmem/paths/path.h"
 #include "xmem/split/model.h"
 
 namespace xmem::split {

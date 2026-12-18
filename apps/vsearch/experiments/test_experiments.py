@@ -15,8 +15,8 @@ import unittest
 from unittest.mock import patch
 
 import collect_results as results
-from common import (Deadline, HERE, box_lock, clean_environment, live_group_members, output_root, run_command,
-                    session_path, write_json)
+from records import HERE, output_root, session_path, write_json
+from supervise import Deadline, box_lock, clean_environment, live_group_members, run_command
 from prepare_queries import make_prefix
 from suite import Suite, SuiteFailure, parser
 from workloads import MissingDataset, default_dataset, load_dataset, run_order
@@ -173,6 +173,12 @@ class ExperimentsTest(unittest.TestCase):
                 with box_lock(lock):
                     self.fail("existing lock unexpectedly acquired")
             self.assertTrue((lock / "owner").is_file())
+            with patch.dict(os.environ, {"VSEARCH_ROOT": str(root.resolve() / "data")}):
+                self.assertEqual(output_root(), root.resolve() / "data" / "experiments")
+            with patch.dict(os.environ):
+                os.environ.pop("VSEARCH_LOCK", None)
+                with self.assertRaisesRegex(RuntimeError, "VSEARCH_LOCK"), box_lock():
+                    self.fail("lock taken without VSEARCH_LOCK")
             out = output_root(root)
             (out / "session-1").mkdir(parents=True)
             self.assertEqual(session_path(out, "session-1"), out / "session-1")
@@ -275,7 +281,7 @@ def fixture(_, **kwargs):
 with patch("prepare_deep.guard"), patch("prepare_deep.subprocess.Popen", side_effect=fixture):
     sys.exit(supervise(["cuda-benchmark"], deadline, lambda: box_lock(Path(sys.argv[3]))))
 """
-        env = dict(os.environ, PYTHONPATH=str(HERE.parent))
+        env = dict(os.environ, PYTHONPATH=str(HERE.parent / "dataset"))
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum), TemporaryDirectory() as case:
                 lock, ready, term = (Path(case) / name for name in ("lock", "ready", "term"))

@@ -1,4 +1,4 @@
-// BFS over an R-MAT graph whose neighbor array lives on the emulated SSD (xmem/emu.cuh) and is read
+// BFS over an R-MAT graph whose neighbor array lives on the emulated SSD (xmem/nvme/emu.cuh) and is read
 // through an xmem::array; offsets and levels stay in VRAM. Each level's frontier is sorted by vertex, so the
 // warps walk the neighbor array in order (a page holds the lists of many consecutive vertices), and split
 // into chunks of one page of neighbors, one warp per chunk, so hubs do not leave a tail of single warps.
@@ -15,7 +15,7 @@
 #include <random>
 
 #include "xmem/array.cuh"
-#include "xmem/emu.cuh"
+#include "xmem/nvme/emu.cuh"
 #include "xmem/main.h"
 
 constexpr uint32_t UNSEEN = ~0u;

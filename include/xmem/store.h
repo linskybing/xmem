@@ -19,11 +19,13 @@
 #include <vector>
 
 #include "xmem/array.cuh"
-#include "xmem/emu.cuh"
+#include "xmem/core/pages.h"
+#include "xmem/nvme/emu.cuh"
 #include "xmem/error.h"
-#include "xmem/host.h"
+#include "xmem/nvme/host.h"
 #include "xmem/options.h"
 #include "xmem/stream.h"
+#include "xmem/stream/plan.h"
 
 namespace xmem {
 
@@ -221,14 +223,48 @@ public:
     {
         if (opened_)
             fail(errc::usage, "open() twice");
-        std::vector<std::shared_ptr<detail::stream_record>> live;
-        for (const auto& w : streams_)
-            if (auto r = w.lock())
-                live.push_back(std::move(r));
+        const live_records live = live_streams();
         if (!pages_ && live.empty())
             fail(errc::usage, "open() before any allocate");
         if (pages_ && kind_ == EMU)
             require_eager_loading();
+        restart(live);
+        // 1 & 2: Carve every live stream's host home (pinned mapped), VRAM home, and (when real SSD stream queues
+        // exist) P2P transfer page sets BEFORE sizing L2/L1.
+        const bool alloc_xfer = kind_ == REAL && drives_.stream_queues.value_or(0) > 0;
+        const detail::stream_plan plan = detail::plan_streams(live, page_, alloc_xfer, extra_ssd_pages_);
+        carve_streams(live, plan);
+        // 3: Size L2 and L1 from remaining free host RAM / VRAM when cached buffers were allocated.
+        uint8_t* const image = size_tiers();
+        make_stream_and_events();
+        // 4: Attach devices (and pin stream VRAM for peer DMA when a real SSD serves streams).
+        attach(image, plan.has_ssd);
+        if (kind_ == REAL && plan.has_ssd && stream_vram_p2p_.len)
+            map_transfer_pages(live, plan);
+        if (pages_)
+            start_cache();
+        for (const auto& r : live)
+            r->opened = true;
+        opened_ = true;
+    }
+
+private:
+    friend struct detail::copier;
+    template <class, class> friend class buffer;
+
+    using live_records = detail::live_records;
+    live_records live_streams() const
+    {
+        live_records live;
+        for (const auto& w : streams_)
+            if (auto r = w.lock())
+                live.push_back(std::move(r));
+        return live;
+    }
+
+    // A retried open() starts over: the streams detached, the old device lets go of its partitions and memory first.
+    void restart(const live_records& live)
+    {
         for (const auto& r : live) {
             r->opened = false;
             r->dev = nullptr;
@@ -239,7 +275,7 @@ public:
         streams_.clear();
         for (const auto& r : live)
             streams_.push_back(r);
-        ssd_.reset(), emu_.reset();  // a retried open(): the old device lets go of its partitions and memory first
+        ssd_.reset(), emu_.reset();
         stream_vram_p2p_.release(), stream_vram_dev_.reset(), stream_host_.reset();
         l2_mem_.reset(), image_.reset(), zeros_.reset();
         for (int b = 0; b < 2; b++)
@@ -247,127 +283,78 @@ public:
         l2_host_ = nullptr, l2_dev_ = nullptr, extra_ssd_pages_ = 0;
         ck(cudaGetDevice(&gpu_), "current device");
         page_ = size_t{1} << shift_;
+    }
 
-        // 1 & 2: Carve every live stream's host home (pinned mapped), VRAM home, and (when real SSD stream queues
-        // exist) P2P transfer page sets BEFORE sizing L2/L1.
-        bool has_ssd_streams = false;
-        const bool alloc_xfer = kind_ == REAL && drives_.stream_queues.value_or(0) > 0;
-        size_t total_stream_host = 0, total_stream_vram = 0, total_xfer_vram = 0;
-        struct stream_layout {
-            size_t host_off = 0, vram_off = 0, xfer_off[2] = {};
-        };
-        std::vector<stream_layout> layout(live.size());
-        const auto add_sz = [](size_t a, size_t b, const char* what) {
-            if (b > SIZE_MAX - a)
-                fail(errc::usage, what);
-            return a + b;
-        };
-        const auto align_sz = [&](size_t v, size_t a, const char* what) {
-            const size_t r = v % a;
-            return r ? add_sz(v, a - r, what) : v;
-        };
-        for (size_t i = 0; i < live.size(); i++) {
-            detail::stream_record& r = *live[i];
-            r.page_bytes = page_;
-            r.ssd_pages_per_group = detail::ceil_div_u64(r.place.ssd * r.unit_bytes, page_);
-            if (r.groups && r.ssd_pages_per_group > (UINT64_MAX - extra_ssd_pages_) / r.groups)
-                fail(errc::usage, "stream SSD extent overflows");
-            r.ssd_page_base = extra_ssd_pages_;
-            extra_ssd_pages_ += r.groups * r.ssd_pages_per_group;
-            has_ssd_streams = has_ssd_streams || r.place.ssd > 0;
-            r.xfer_slots = (alloc_xfer && r.place.ssd) ? (r.xfer_slots ? r.xfer_slots : r.ssd_pages_per_group) : 0;
-            const uint64_t h64 = r.groups * r.place.host * r.unit_bytes;
-            if (h64) {
-                if (h64 > SIZE_MAX)
-                    fail(errc::usage, "stream host home size overflows");
-                total_stream_host = align_sz(total_stream_host, 256, "stream host size overflows");
-                layout[i].host_off = total_stream_host;
-                total_stream_host = add_sz(total_stream_host, static_cast<size_t>(h64), "stream host size overflows");
-            }
-            const uint64_t v64 = r.groups * r.place.vram * r.unit_bytes;
-            if (v64) {
-                if (v64 > SIZE_MAX)
-                    fail(errc::usage, "stream VRAM home size overflows");
-                total_stream_vram = align_sz(total_stream_vram, 256, "stream VRAM size overflows");
-                layout[i].vram_off = total_stream_vram;
-                total_stream_vram = add_sz(total_stream_vram, static_cast<size_t>(v64), "stream VRAM size overflows");
-            }
-        }
-        if (alloc_xfer && has_ssd_streams) {
-            for (size_t i = 0; i < live.size(); i++) {
-                const detail::stream_record& r = *live[i];
-                if (!r.place.ssd || !r.xfer_slots)
-                    continue;
-                if (r.xfer_slots > SIZE_MAX / page_)
-                    fail(errc::usage, "stream transfer slots size overflows");
-                const size_t xbytes = static_cast<size_t>(r.xfer_slots) * page_;
-                for (int b = 0; b < 2; b++) {
-                    total_xfer_vram = align_sz(total_xfer_vram, 65536, "stream transfer VRAM overflows");  // 4 KiB PRP pieces stay in one 64 KiB page
-                    layout[i].xfer_off[b] = total_xfer_vram;
-                    total_xfer_vram = add_sz(total_xfer_vram, xbytes, "stream transfer VRAM overflows");
-                }
-            }
-        }
-        if (total_stream_host) {
-            stream_host_ = pinned_alloc(total_stream_host, "stream host home");
+    void carve_streams(const live_records& live, const detail::stream_plan& p)
+    {
+        if (p.host) {
+            stream_host_ = pinned_alloc(p.host, "stream host home");
             uint8_t* hdev = nullptr;
             ck(cudaHostGetDevicePointer(&hdev, stream_host_.get(), 0), "stream host device pointer");
             for (size_t i = 0; i < live.size(); i++)
                 if (live[i]->place.host) {
-                    live[i]->host = stream_host_.get() + layout[i].host_off;
-                    live[i]->host_dev = hdev + layout[i].host_off;
+                    live[i]->host = stream_host_.get() + p.layout[i].host_off;
+                    live[i]->host_dev = hdev + p.layout[i].host_off;
                 }
         }
-        if (total_stream_vram) {
+        if (p.vram) {
             uint8_t* vbase = nullptr;
-            ck(cudaMalloc(&vbase, total_stream_vram), "stream VRAM");
+            ck(cudaMalloc(&vbase, p.vram), "stream VRAM");
             stream_vram_dev_.reset(vbase);
             for (size_t i = 0; i < live.size(); i++)
                 if (live[i]->place.vram)
-                    live[i]->vram = vbase + layout[i].vram_off;
+                    live[i]->vram = vbase + p.layout[i].vram_off;
         }
-        if (total_xfer_vram) {
-            stream_vram_p2p_ = detail::alloc_p2p_vram(total_xfer_vram);
+        if (p.xfer) {
+            stream_vram_p2p_ = alloc_p2p_vram(p.xfer);
             uint8_t* const xbase = reinterpret_cast<uint8_t*>(stream_vram_p2p_.ptr);
             for (size_t i = 0; i < live.size(); i++)
                 if (live[i]->place.ssd && live[i]->xfer_slots)
                     for (int b = 0; b < 2; b++)
-                        live[i]->xfer_vram[b] = xbase + layout[i].xfer_off[b];
+                        live[i]->xfer_vram[b] = xbase + p.layout[i].xfer_off[b];
         }
+    }
 
-        // 3: Size L2 and L1 from remaining free host RAM / VRAM when cached buffers were allocated.
+    // L2 and L1 from free host RAM and VRAM, with the stages; returns the emulator's image when it needs one.
+    uint8_t* size_tiers()
+    {
         uint8_t* image = nullptr;
-        if (pages_) {
-            l2_ = l2_bytes_ ? *l2_bytes_ / page_ : auto_l2();
-            fit_ = l2_ >= pages_;
-            if (kind_ == NONE && !fit_)
-                fail(errc::usage, "no SSD (set XMEM_PART or XMEM_EMU=1) and host RAM holds " +
-                                      std::to_string(l2_ * page_) + " of the " + std::to_string(pages_ * page_) +
-                                      " bytes allocated (XMEM_L2_BYTES)");
-            if (l2_) {  // CUDA packs small pinned allocations 2 KiB apart: one MPS more, the start rounded up
-                l2_mem_ = pinned_alloc(pieces(shift_, l2_) * MPS + MPS, "L2");
-                l2_host_ = l2_mem_.get() + (-reinterpret_cast<uintptr_t>(l2_mem_.get()) & (MPS - 1));
-                ck(cudaHostGetDevicePointer(&l2_dev_, l2_host_, 0), "L2 device pointer");
-            }
-            for (int b = 0; b < 2; b++) {  // a chunk's stage and the core's answers for its whole pages
-                stage_[b] = pinned_alloc(STAGE_BYTES, "staging");
-                taken_[b] = pinned_alloc(((STAGE_BYTES >> shift_) + 1) * sizeof(uint32_t), "page list");
-                ck(cudaHostGetDevicePointer(&stage_d_[b], stage_[b].get(), 0), "staging device pointer");
-                ck(cudaHostGetDevicePointer(&taken_d_[b], taken_[b].get(), 0), "page list device pointer");
-            }
-            if (kind_ == EMU && !fit_) {
-                image_ = pinned_alloc(pages_ * page_, "emulator image");
-                ck(cudaHostGetDevicePointer(&image, image_.get(), 0), "image device pointer");
-            }
-            l1_ = l1_bytes_ ? *l1_bytes_ / page_ : auto_l1();
-            if (!l1_ || !room(l1_))
-                fail(errc::usage, "XMEM_L1_BYTES: " + std::to_string(l1_ * page_) +
-                                      " B of L1 do not fit in free VRAM, or are less than a page");
-            if (l1_ >= L1 || l2_ >= L1)
-                fail(errc::usage, "more than 2^30 pages of L1 or L2: set larger pages (XMEM_PAGE)");
-        } else {
+        if (!pages_) {
             l1_ = 0, l2_ = 0, fit_ = true;
+            return image;
         }
+        l2_ = l2_bytes_ ? *l2_bytes_ / page_ : auto_l2();
+        fit_ = l2_ >= pages_;
+        if (kind_ == NONE && !fit_)
+            fail(errc::usage, "no SSD (set XMEM_PART or XMEM_EMU=1) and host RAM holds " +
+                                  std::to_string(l2_ * page_) + " of the " + std::to_string(pages_ * page_) +
+                                  " bytes allocated (XMEM_L2_BYTES)");
+        if (l2_) {  // CUDA packs small pinned allocations 2 KiB apart: one MPS more, the start rounded up
+            l2_mem_ = pinned_alloc(pieces(shift_, l2_) * MPS + MPS, "L2");
+            l2_host_ = l2_mem_.get() + (-reinterpret_cast<uintptr_t>(l2_mem_.get()) & (MPS - 1));
+            ck(cudaHostGetDevicePointer(&l2_dev_, l2_host_, 0), "L2 device pointer");
+        }
+        for (int b = 0; b < 2; b++) {  // a chunk's stage and the core's answers for its whole pages
+            stage_[b] = pinned_alloc(STAGE_BYTES, "staging");
+            taken_[b] = pinned_alloc(((STAGE_BYTES >> shift_) + 1) * sizeof(uint32_t), "page list");
+            ck(cudaHostGetDevicePointer(&stage_d_[b], stage_[b].get(), 0), "staging device pointer");
+            ck(cudaHostGetDevicePointer(&taken_d_[b], taken_[b].get(), 0), "page list device pointer");
+        }
+        if (kind_ == EMU && !fit_) {
+            image_ = pinned_alloc(pages_ * page_, "emulator image");
+            ck(cudaHostGetDevicePointer(&image, image_.get(), 0), "image device pointer");
+        }
+        l1_ = l1_bytes_ ? *l1_bytes_ / page_ : auto_l1();
+        if (!l1_ || !room(l1_))
+            fail(errc::usage, "XMEM_L1_BYTES: " + std::to_string(l1_ * page_) +
+                                  " B of L1 do not fit in free VRAM, or are less than a page");
+        if (l1_ >= L1 || l2_ >= L1)
+            fail(errc::usage, "more than 2^30 pages of L1 or L2: set larger pages (XMEM_PAGE)");
+        return image;
+    }
+
+    void make_stream_and_events()
+    {
         if (!stream_) {  // an open() that failed may be tried again
             cudaStream_t s = nullptr;
             ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
@@ -381,48 +368,43 @@ public:
                     e->reset(x);
                 }
         }
-
-        // 4: Attach devices (and pin stream VRAM for peer DMA when a real SSD serves streams).
-        attach(image, has_ssd_streams);
-        if (kind_ == REAL && has_ssd_streams && stream_vram_p2p_.len) {
-            const std::vector<std::vector<uint64_t>> vbus =
-                ssd_->pin_vram(stream_vram_p2p_.ptr, stream_vram_p2p_.handle, stream_vram_p2p_.len);
-            const uint32_t nd = ssd_->drive_count();
-            for (size_t i = 0; i < live.size(); i++) {
-                detail::stream_record& r = *live[i];
-                if (!r.place.ssd)
-                    continue;
-                r.nd = nd;
-                r.dev = ssd_.get();
-                for (int b = 0; b < 2; b++) {
-                    r.xfer_bus[b].resize(static_cast<size_t>(nd) * r.xfer_slots);
-                    for (uint32_t d = 0; d < nd; d++)
-                        for (uint64_t s = 0; s < r.xfer_slots; s++) {
-                            const uint64_t off = layout[i].xfer_off[b] + s * page_;
-                            r.xfer_bus[b][static_cast<size_t>(d) * r.xfer_slots + s] =
-                                vbus[d][off >> 16] + (off & 0xffff);
-                        }
-                }
-            }
-        }
-        if (pages_) {
-            uint8_t* z = nullptr;
-            ck(cudaMalloc(&z, page_), "the page of zeros");
-            zeros_.reset(z);
-            ck(cudaMemset(z, 0, page_), "the page of zeros");
-            c_.zeros = z;
-            ck(adopt_l2(c_, nullptr, 0, false, true), "page table");  // nothing written yet: every page reads as zeros
-            if (kind_ == EMU)
-                emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
-        }
-        for (const auto& r : live)
-            r->opened = true;
-        opened_ = true;
     }
 
-private:
-    friend struct detail::copier;
-    template <class, class> friend class buffer;
+    // Bus address of each transfer page, per drive, once the stream VRAM is pinned for peer DMA.
+    void map_transfer_pages(const live_records& live, const detail::stream_plan& p)
+    {
+        const std::vector<std::vector<uint64_t>> vbus =
+            ssd_->pin_vram(stream_vram_p2p_.ptr, stream_vram_p2p_.handle, stream_vram_p2p_.len);
+        const uint32_t nd = ssd_->drive_count();
+        for (size_t i = 0; i < live.size(); i++) {
+            detail::stream_record& r = *live[i];
+            if (!r.place.ssd)
+                continue;
+            r.nd = nd;
+            r.dev = ssd_.get();
+            for (int b = 0; b < 2; b++) {
+                r.xfer_bus[b].resize(static_cast<size_t>(nd) * r.xfer_slots);
+                for (uint32_t d = 0; d < nd; d++)
+                    for (uint64_t s = 0; s < r.xfer_slots; s++) {
+                        const uint64_t off = p.layout[i].xfer_off[b] + s * page_;
+                        r.xfer_bus[b][static_cast<size_t>(d) * r.xfer_slots + s] = bus_at(vbus[d], off);
+                    }
+            }
+        }
+    }
+
+    // The page of zeros every never-written page reads as, the page table, and the emulator.
+    void start_cache()
+    {
+        uint8_t* z = nullptr;
+        ck(cudaMalloc(&z, page_), "the page of zeros");
+        zeros_.reset(z);
+        ck(cudaMemset(z, 0, page_), "the page of zeros");
+        c_.zeros = z;
+        ck(adopt_l2(c_, nullptr, 0, false, true), "page table");  // nothing written yet: every page reads as zeros
+        if (kind_ == EMU)
+            emu_->start(EMU_LAT_NS, EMU_IOPS, EMU_MBPS * 1000000);
+    }
     struct whole {  // whole pages first .. first + n - 1 of a chunk
         uint64_t first = 0, n = 0;
     };
@@ -580,11 +562,7 @@ private:
     static constexpr uint64_t MIN_L1 = 64;  // pages: below this the cache only thrashes
 
     [[noreturn]] static void fail(errc e, const std::string& what) { throw std::system_error(make_error_code(e), "xmem::store: " + what); }
-    static void ck(cudaError_t e, const char* what)
-    {
-        if (e != cudaSuccess)
-            fail(errc::cuda, std::string(what) + ": " + cudaGetErrorString(e));
-    }
+    static void ck(cudaError_t e, const char* what) { check_cuda(e, "xmem::store", what); }
     template <class T> void mine(const buffer<T, Cache>& h, const char* what) const
     {
         opened(what);
@@ -745,7 +723,7 @@ private:
     uint8_t* stage_d_[2] = {};
     uint32_t* taken_d_[2] = {};
     std::unique_ptr<uint8_t, detail::device_free> zeros_, stream_vram_dev_;
-    detail::vram_block stream_vram_p2p_;
+    vram_block stream_vram_p2p_;
     std::vector<std::weak_ptr<detail::stream_record>> streams_;
     std::mutex copying_;  // one copy at a time uses the stages
     uint8_t *l2_host_ = nullptr, *l2_dev_ = nullptr;

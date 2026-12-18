@@ -14,10 +14,10 @@
 #include <string>
 #include <vector>
 
-#include "xmem/registry.h"
-#include "xmem/split.h"
+#include "xmem/paths/registry.h"
+#include "xmem/split/split.h"
 #include "xmem/split/lp.h"
-#include "xmem/topology.h"
+#include "xmem/paths/topology.h"
 
 namespace xmem::split {
 

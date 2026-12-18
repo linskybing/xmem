@@ -66,15 +66,16 @@
 #include "data.h"
 #include "diagnostics.h"
 #include "pages.h"
-#include "read_arb.cuh"
-#include "read_cpuq.h"
-#include "read_gpu.cuh"
-#include "read_uring.h"
-#include "read_vram.h"
+#include "read/read_arb.cuh"
+#include "read/read_cpuq.h"
+#include "read/read_gpu.cuh"
+#include "read/read_uring.h"
+#include "read/read_vram.h"
 #include "recall.h"
-#include "uring_coordinator.h"
-#include "xmem/doorbell.h"
+#include "pipeline/uring_coordinator.h"
+#include "xmem/nvme/doorbell.h"
 #include "xmem/main.h"
+#include "xmem/core/unique_fd.h"
 
 using namespace vsearch;
 using xmem::arbiter::check_rt;
@@ -172,7 +173,7 @@ static bool verification_address_valid(uint64_t id, uint64_t offset, uint64_t nt
 static int check(const int64_t* cand, const uint64_t* off, const char* base, place where,
                  const setup& s, const layout& l, uint64_t ntotal, const plan& p)
 {
-    std::vector<xmem::arbiter::FdGuard> fd;
+    std::vector<xmem::unique_fd> fd;
     fd.reserve(s.dev.size());
     for (const std::string& d : s.dev) {
         const int f = open(d.c_str(), O_RDONLY | O_DIRECT), e = errno;
@@ -196,7 +197,7 @@ static int check(const int64_t* cand, const uint64_t* off, const char* base, pla
         }
         check_rt(cudaMemcpy(got.data(), base + off[c], l.record, cudaMemcpyDeviceToHost), "check: copy from VRAM");
         const uint64_t pg = l.page_of(uint64_t(cand[c]));
-        bad += pread(fd[drive_of(pg, from)].fd, page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
+        bad += pread(fd[drive_of(pg, from)].get(), page.get(), PAGE, off_t(s.first + pg * PAGE)) != ssize_t(PAGE) ||
                memcmp(page.get() + uint64_t(cand[c]) % l.per_page * l.record, got.data(), l.record);
     }
     return bad;
@@ -229,7 +230,7 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
     if (v.skipped) return;
     const bool packed = where == place::packed;
     const size_t drives = packed ? 1 : s.dev.size();
-    std::vector<xmem::arbiter::FdGuard> fd;
+    std::vector<xmem::unique_fd> fd;
     fd.reserve(drives);
     for (size_t d = 0; d < drives; ++d) {
         const int f = open(s.dev[d].c_str(), O_RDONLY);
@@ -258,7 +259,7 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
         const uint64_t id = uint64_t(cand[c]), pg = id / per_page;
         const uint64_t at = s.first + pg * PAGE + (id % per_page) * record;
         ssize_t n;
-        do { n = pread(fd[pg % drives].fd, expected.data(), record, off_t(at)); } while (n < 0 && errno == EINTR);
+        do { n = pread(fd[pg % drives].get(), expected.data(), record, off_t(at)); } while (n < 0 && errno == EINTR);
         if (n < 0) { ++v.failed_reads; continue; }
         if (size_t(n) != record) { ++v.short_reads; continue; }
         check_rt(cudaMemcpy(actual.data(), base + off[c], record, cudaMemcpyDeviceToHost), "verify: copy from VRAM");
@@ -349,7 +350,7 @@ struct run_measurements {
     }
 };
 
-#include "pipeline_cuda.cuh"
+#include "pipeline/pipeline_cuda.cuh"
 
 struct primary_context {
     CUdevice device{};

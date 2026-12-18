@@ -50,7 +50,7 @@ out-of-tree builds at an unpacked or cloned `xmem` tree rather than editing shar
 ```sh
 ls -l /dev/xmem                                # root-only (or /dev/xmem-<uid> for claim tenants)
 cat /sys/module/nvme/parameters/reserved_queues   # > 0 (xmem_nvme with ALT=1)
-sudo build/tests/pins 64                       # pinned VRAM and host pages; needs the modules
+sudo build/tests/kernel/pins 64                       # pinned VRAM and host pages; needs the modules
 ```
 
 ### 2. Fetch or point to CCCL
@@ -83,7 +83,7 @@ c++ -O2 -std=c++17 -Wall -Wextra -pthread \
   -I"$XMEM_DIR/include" -I"$XMEM_DIR/arbiter" app.cpp -o app
 ```
 
-Arbiter or mediated P2P client (`arbiter/tenant.h`, `arbiter/client.h`, `arbiter/stream_client.h`): add `-I"$XMEM_DIR/arbiter"`
+Arbiter or mediated P2P client (`arbiter/serve/tenant.h`, `arbiter/serve/client.h`, `arbiter/serve/stream_client.h`): add `-I"$XMEM_DIR/arbiter"`
 (and `-lcublas` if linking `bench_multireader`-style GEMM helpers). Unprivileged tenants connect to `ARB_SOCK` using a
 per-tenant claim node `XMEM_DEV=/dev/xmem-<uid>`, and should set `CUDA_DEVICE_MAX_CONNECTIONS=32` when running more than
 8 concurrent CUDA streams.
@@ -181,6 +181,6 @@ nvcc -O3 -std=c++17 -arch=native -Xcompiler -pthread \
   in `bench/ssd io`) on consumer drives.
 - Check `st.status()` after kernels for I/O errors or checked-array misuses. Before trusting a new application or host
   setup, run `make check-host`, `make check-gpu-arbiter`, and the hardware validation in [tests](tests.md) (`bench/ssd`,
-  `build/tests/store`, `build/tests/stream`).
+  `build/tests/store/store`, `build/tests/store/stream`).
 
 The code is in [usage](usage.md); the variables are in [configuration](configuration.md).

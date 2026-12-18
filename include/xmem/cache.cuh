@@ -6,8 +6,8 @@
 #include <cstring>
 #include <vector>
 
-#include "xmem/backend.h"
-#include "xmem/cuda_compat.h"
+#include "xmem/core/backend.h"
+#include "xmem/core/cuda_compat.h"
 #include "xmem/policy.cuh"
 
 namespace xmem {

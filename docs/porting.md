@@ -1,8 +1,8 @@
 # Porting to other GPUs
 
 NVIDIA is the target; another vendor's GPU (HIP / ROCm) is not ported. The layout follows
-vLLM's: one CUDA source tree, the vendor-specific device spellings in one header (`include/xmem/cuda_compat.h`, CUDA
-only today, which also holds the one vendor check), the inline PTX in a file of its own (`include/xmem/ptx.cuh`), and
+vLLM's: one CUDA source tree, the vendor-specific device spellings in one header (`include/xmem/core/cuda_compat.h`, CUDA
+only today, which also holds the one vendor check), the inline PTX in a file of its own (`include/xmem/core/ptx.cuh`), and
 HIP produced by hipify (hipify-perl or hipify-clang, see the
 [HIP porting guide](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_porting_guide.html)) when a port is made. No HIP code is kept.
 
@@ -27,12 +27,12 @@ and the HIP headers
 | `cache.cuh` `access`, `claim`, `l1_victim`, `l2_victim`, `evict_l1`, `copy_page`, `cursor`, `ahead`; `flush_l1` | 32-lane masks: `unsigned` from `__activemask`, `__ballot_sync`, `__match_any_sync`; `__popc`/`__ffs` on them, `1u << lane_id()`, `~0u` as the whole warp; `access` caps a round's reads at 32 (one mask bit each) and counts warps as threads / 32 | same intrinsic names in ROCm 7.0, masks 64-bit; `__popcll`, `__ffsll`; `warpSize` is 64 on gfx9 | yes: every mask and bit operation widens to 64 bits |
 | `policy.cuh` `visit`, `cache.cuh` `static_assert` on `PROMOTE` | one access adds at most 32 L2 hits (one per lane); `PROMOTE - 1 + 32` must stay below the `L2_REF` bit | at 64 lanes `PROMOTE` <= 64 | no (the default is 64) |
 | `emu.cuh` (GPU-played SSD) | one warp per queue, 4 lanes per 64-byte entry, 8 entries a round, shuffles over `~0u` | 16 entries a round at 64 lanes | yes, for the emulated benches |
-| `bench/*.cu`, `tests/cache_soft.cu` | warp index `thread / 32`, lane loops `k += 32` (`flush_l1` uses `WARP`) | `WARP` = 64 on gfx9 | yes, for those programs |
+| `bench/*.cu`, `tests/cache/cache_soft.cu` | warp index `thread / 32`, lane loops `k += 32` (`flush_l1` uses `WARP`) | `WARP` = 64 on gfx9 | yes, for those programs |
 | `nvme.cuh`, `cache.cuh` `access` | `__nanosleep` | none in HIP; `__builtin_amdgcn_s_sleep(n)`, about 64 x n clocks | no |
 | `cache.cuh` `copy_page`, `emu.cuh` | `__ldcg`, `__stcg` (L2 only), `__ldcv` (no caching) | none in HIP; `__builtin_nontemporal_load`/`_store`, or system-scope atomic loads for `__ldcv` | no |
 | `nvme.cuh` completion queue, `vload` | `volatile` loads of a ring the SSD writes into VRAM while the kernel runs | coarse-grained device memory (gfx90a's default) is current only after a synchronization; the ring and L1 need fine-grained (`hipDeviceMallocFinegrained`) or uncached (`hipDeviceMallocUncached`) memory | yes: the coherence of P2P writes into VRAM during a kernel is unverified |
 | `nvme.cuh`, `cache.cuh` | `__threadfence`, `__threadfence_system` before doorbells and after copies | same names (device and system scope) | no |
-| `nvme_backend.cuh` `warn_write_ordering` | `cudaDevAttrGPUDirectRDMAWritesOrdering`: are peer writes seen in order | none; NVMe posts data before the completion, so the order of PCIe writes into VRAM must be checked | yes, until checked |
+| `nvme/host.h` `check_write_ordering` | `cudaDevAttrGPUDirectRDMAWritesOrdering`: are peer writes seen in order | none; NVMe posts data before the completion, so the order of PCIe writes into VRAM must be checked | yes, until checked |
 
 ## Host code and the kernel module
 

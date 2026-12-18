@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "xmem/registry.h"
+#include "xmem/paths/registry.h"
 
 namespace xmem {
 

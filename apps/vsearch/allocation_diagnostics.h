@@ -2,7 +2,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "cuda_raii.h"
+#include "core/cuda_raii.h"
 
 namespace vsearch {
 

@@ -1,6 +1,6 @@
 ----------------------------- MODULE nvme_queue -----------------------------
 (***************************************************************************)
-(* The queue protocol of include/xmem/nvme.cuh: lanes claim a ring         *)
+(* The queue protocol of include/xmem/nvme/nvme.cuh: lanes claim a ring    *)
 (* position, write and publish its entry, and wait for the completion      *)
 (* (nvme_take, or nvme_result for a command nobody takes); a controller    *)
 (* fetches published entries in order and completes them in any order.     *)

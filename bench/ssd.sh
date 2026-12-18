@@ -54,7 +54,7 @@ echo "# array $((size >> 20)) MiB over $drives SSDs, L1 $((l1 >> 20)) MiB, L2 $(
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 pids=()
-for f in tests/pins tests/nvme_soft tests/cache_soft bench/vm bench/ssd; do
+for f in tests/kernel/pins tests/cache/nvme_soft tests/cache/cache_soft bench/vm bench/ssd; do
     "$nvcc" -O3 -arch=native -I"$repo/include" "$repo/$f.cu" -lcuda -o "$build/${f#*/}" &
     pids+=($!)
 done

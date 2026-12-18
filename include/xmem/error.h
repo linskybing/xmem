@@ -1,9 +1,12 @@
 // xmem's error codes (std::error_code / std::system_error): the device's first failure and host-side failures.
 #pragma once
+#include <cuda.h>
+#include <cuda_runtime.h>
+
 #include <string>
 #include <system_error>
 
-#include "xmem/backend.h"
+#include "xmem/core/backend.h"
 
 namespace xmem {
 
@@ -41,6 +44,31 @@ inline const std::error_category& error_category() noexcept
     return c;
 }
 inline std::error_code make_error_code(errc e) noexcept { return {static_cast<int>(e), error_category()}; }
+
+// A CUDA call that failed, as errc::cuda: "<where>: <what>: <error name> (<description>)". The lookups and the throw
+// are out of line, so a caller's success path stays one compare and branch.
+[[noreturn, gnu::noinline, gnu::cold]] inline void throw_cuda(cudaError_t e, const char* where, const char* what)
+{
+    throw std::system_error(make_error_code(errc::cuda), std::string(where) + ": " + what + ": " + cudaGetErrorName(e) +
+                                                             " (" + cudaGetErrorString(e) + ")");
+}
+[[noreturn, gnu::noinline, gnu::cold]] inline void throw_cuda(CUresult e, const char* where, const char* what)
+{
+    const char *name = nullptr, *text = nullptr;
+    cuGetErrorName(e, &name), cuGetErrorString(e, &text);
+    throw std::system_error(make_error_code(errc::cuda), std::string(where) + ": " + what + ": " + (name ? name : "CUresult") +
+                                                             " (" + (text ? text : std::to_string(int(e))) + ")");
+}
+inline void check_cuda(cudaError_t e, const char* where, const char* what)
+{
+    if (e != cudaSuccess) [[unlikely]]
+        throw_cuda(e, where, what);
+}
+inline void check_cuda(CUresult e, const char* where, const char* what)
+{
+    if (e != CUDA_SUCCESS) [[unlikely]]
+        throw_cuda(e, where, what);
+}
 
 // The code for the cache's first failure (xmem::error): {} for none.
 inline std::error_code device_error(unsigned s) noexcept

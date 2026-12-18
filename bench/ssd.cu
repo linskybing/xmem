@@ -1,4 +1,4 @@
-// xmem on a real SSD (environment: see include/xmem/host.h). Run as root.
+// xmem on a real SSD (environment: see include/xmem/nvme/host.h). Run as root.
 // XMEM_SOFT=1: no NVMe; a CPU thread plays the controller on the partitions of XMEM_PART (tests/softnvme.h), so pages
 // really reach the disks, through Linux, but timings are the CPU's; XMEM_SOFT=DIR: on files of those names in DIR. It
 // checks the queue protocol (a doorbell watcher, completions out of order over passes) and fails the run on a break.
@@ -43,9 +43,9 @@
 #include "xmem/options.h"
 #include "io_reads.cuh"
 #include "latency.h"
-#include "../arbiter/queue_pair.h"
+#include "xmem/nvme/queue_pair.h"
 #include "../tests/softnvme.h"
-#include "xmem/host.h"
+#include "xmem/nvme/host.h"
 #include "xmem/main.h"
 
 using xmem::bench::fill_word;
@@ -81,7 +81,7 @@ __global__ void rand_reads(xmem::cache c, uint64_t pages, unsigned reads, unsign
 
 // XMEM_IO_BELL=host: the lanes write their queues' SQ tails and CQ heads into host RAM instead of the doorbells, and a CPU
 // thread writes each new value to the doorbell it stands for, in order per doorbell. The thread rings through the
-// arbiter's QueuePair::kick (release fence, one write per changed value); no flush: the GPU still reads the CQ itself.
+// arbiter's queue_pair::kick (release fence, one write per changed value); no flush: the GPU still reads the CQ itself.
 // The queues keep pointing at the values after it is gone: no kernel may use them then.
 class host_bells {
 public:
@@ -117,13 +117,9 @@ public:
     }
 
 private:
-    using bell = xmem::arbiter::QueuePair<xmem::QD>;  // only its doorbell: tail = the value to write, rung = the last one
+    using bell = xmem::queue_pair<xmem::QD>;  // only its doorbell: tail = the value to write, rung = the last one
 
-    static void ck(cudaError_t e, const char* what)
-    {
-        if (e)
-            throw std::runtime_error(std::string("ssd io: ") + what + ": " + cudaGetErrorString(e));
-    }
+    static void ck(cudaError_t e, const char* what) { xmem::check_cuda(e, "ssd io", what); }
     // The CPU address of a mapped doorbell the GPU writes at dev (BAR0, or the soft controller's host RAM), checked both ways.
     static volatile uint32_t* host_of(volatile uint32_t* dev)
     {
@@ -201,10 +197,10 @@ static std::vector<uint64_t> reference(const std::string& how, const std::string
         return xmem::bench::digests_file(how, pages);
     const std::string path = part_path(part);
     // a drive: O_DIRECT, what it holds now (xmem's own writes pass Linux's page cache by)
-    xmem::detail::unique_fd fd;
+    xmem::unique_fd fd;
     if (fd.reset(open(path.c_str(), xmem::env_str("XMEM_SOFT").empty() ? O_RDONLY | O_DIRECT : O_RDONLY)) < 0)
         throw std::runtime_error("ssd: reference read of " + path + ": " + strerror(errno));
-    return xmem::bench::digests_read(fd, first, pages * page, page);
+    return xmem::bench::digests_read(fd.get(), first, pages * page, page);
 }
 
 static int digest(int argc, char** argv)

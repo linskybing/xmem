@@ -1,4 +1,4 @@
-// A claim's limits as plain arithmetic, shared by xmem.c and tests/claim.cpp.
+// A claim's limits as plain arithmetic, shared by xmem.c and tests/kernel/claim.cpp.
 #pragma once
 #ifdef __KERNEL__
 #include <linux/types.h>
@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #endif
-#include "../include/xmem/doorbell.h"
+#include "../include/xmem/nvme/doorbell.h"
 
 // uid ends in a NUL within size and is 1 or more of [0-9A-Za-z-]: it names the node /dev/xmem-<uid>.
 static inline bool claim_uid_ok(const char *uid, size_t size)
