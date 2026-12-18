@@ -6,8 +6,9 @@
 #   cd <repo root> && make -j"$(nproc)" vsearch build/bench/ssd && bash apps/vsearch/opt/twossd.sh
 # env: DATASET (10M | 100M), REF (E16 reference dump of that dataset; REF10 is the old name for 10M),
 #      OUT (/dev/shm/two, /dev/shm/two100), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M),
-#      CFGS (B's configurations, ";"-separated "arm copy drives rings depth"; depth is VSEARCH_DEPTH, per ring for uring,
-#      unused by xcache), SKIP_A2 (1: no exact comparison). A1 runs whenever a GPU-issued read will touch the xmem drive.
+#      CFGS (B's configurations, ";"-separated "arm copy drives rings depth [VAR=value ...]"; depth is VSEARCH_DEPTH, per
+#      ring for uring, unused by xcache; the optional VAR=value are passed to that configuration's runs, only
+#      VSEARCH_FETCH_THREADS (a number) or VSEARCH_READ_PRIORITY (high | normal)), SKIP_A2 (1: no exact comparison). A1 runs whenever a GPU-issued read will touch the xmem drive.
 #
 # The xmem partition shares its drive with /. ~/README.md: "never on xmem" for GPU-issued I/O (a hung controller takes
 # the system down). The senior allowed two SSDs on 12/18; this script runs GPU-issued reads there only after the
@@ -81,10 +82,14 @@ run() {  # $1 arm  $2 copy  $3 drives (1|2)  $4 rings  $5 depth  $6 warm  $7 bat
         VSEARCH_BATCHES="$n" "$@" XMEM_PART="$parts" VSEARCH_FIRSTS="$firsts" stdbuf -oL "$app" "$arm" "$F_SN" "$LEN" > "$log" 2>&1
 }
 IFS=';' read -r -a CFGA <<< "$CFGS"
-for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth"
+for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth [VAR=value ...]"
     set -- $c
-    [ $# = 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
-        { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth)"; exit 1; }
+    [ $# -ge 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
+        { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth [VAR=value ...])"; exit 1; }
+    for e in "${@:6}"; do
+        [[ "$e" =~ ^(VSEARCH_FETCH_THREADS=[0-9]+|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
+            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
+    done
     [ "$1" = gpu ] && [ "$3" = 2 ] && { echo "STOP: the gpu arm reads one drive"; exit 1; }
 done
 # A1 guards every GPU-issued read on the xmem drive (the root drive): A2's two-drive xcache, or any such entry in CFGS
@@ -150,10 +155,13 @@ echo "== B. ${#CFGA[@]} configurations, $REPS reps interleaved"
 for rep in $(seq 1 "$REPS"); do
     for c in "${CFGA[@]}"; do
         set -- $c
-        L="$OUT/run-$1-$2-d$3-r$4-q$5-$rep.log"
-        run "$1" "$2" "$3" "$4" "$5" 5 100 "$L"
+        extra=("${@:6}")
+        tag=$(IFS=,; echo "${extra[*]:-}" | sed 's/VSEARCH_//g')  # e.g. FETCH_THREADS=1024; empty: none
+        L="$OUT/run-$1-$2-d$3-r$4-q$5${tag:+-$tag}-$rep.log"
+        run "$1" "$2" "$3" "$4" "$5" 5 100 "$L" "${extra[@]}"
         ok "$L" || exit 1
-        grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4 depth=$5" '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27}' |
+        grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4 depth=$5 env=${tag:--}" \
+            '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27, $14, $16}' |
             tee -a "$OUT/b.txt"
     done
 done
@@ -164,13 +172,13 @@ import sys, statistics as st
 rows, order = {}, []
 for line in open(sys.argv[1]):
     f = line.split()
-    key = " ".join(f[:5])
+    key = " ".join(f[:6])
     if key not in rows: rows[key] = []; order.append(key)
-    rows[key].append(f[5:])
-print("%-48s %8s %7s %7s %6s %6s %8s %-13s %s" % ("version", "QPS", "p50", "p99", "read", "pages", "hostB/q", "recall", "bad(n)"))
+    rows[key].append(f[6:])
+print("%-62s %8s %7s %7s %6s %6s %6s %6s %8s %-13s %s" % ("version", "QPS", "p50", "p99", "search", "pages", "read", "pg/b", "hostB/q", "recall", "bad(n)"))
 for k in order:
     r = rows[k]; m = lambda i: st.median(float(x[i]) for x in r)
-    print("%-48s %8.0f %7.2f %7.2f %6.2f %6.0f %8.0f %-13s %d(%d)" % (k, m(0), m(1), m(2), m(3), m(4), m(5), r[0][6], sum(int(x[7]) for x in r), len(r)))
+    print("%-62s %8.0f %7.2f %7.2f %6.2f %6.2f %6.2f %6.0f %8.0f %-13s %d(%d)" % (k, m(0), m(1), m(2), m(8), m(9), m(3), m(4), m(5), r[0][6], sum(int(x[7]) for x in r), len(r)))
 PY
 
 echo "== both copies again (nothing was written)"

@@ -19,7 +19,7 @@
 |---|---|
 | `search_ms` | FAISS search 的時間（查詢已在 VRAM）。uring、gpu 用主機時鐘量（V2 時在 `pipeline_cuda.cuh` 第 119–127 行）；只有 xcache 用 GPU event 量 FAISS 在 GPU 上的時間（`opt/xcache.cuh` 第 250 行），因為它的 search 和讀取在不同 stream 上重疊 |
 | `pages_ms` | 候選 id 傳回主機、算出要讀哪些頁（`make_plan`）、頁表和 offset 傳回 VRAM。xcache 不做這步，固定是 0 |
-| `read_ms` | 該 arm 的讀取，從開始讀到資料能被 kernel 使用為止（uring：staging 的 H2D 複製完成；gpu：必要時加 GPU write flush；xcache：fetch + flush + rerank 都算在這裡） |
+| `read_ms` | 該 arm 的讀取，從開始讀到資料能被 kernel 使用為止（uring：staging 的 H2D 複製完成；gpu：必要時加 GPU write flush；xcache：fetch + flush + rerank 都算在這裡）。**xcache V2 的起點是 fetch 排進佇列的時間**，而 fetch 在 GPU 上要等同一批的 search 結束才開始（`opt/xcache.cuh` 的 `cuStreamWaitEvent`），所以它含等待 search 的時間，可能比每批間隔還長，不能直接跟 uring 的 read 比 |
 | `rerank_ms` | 精確 rerank kernel，加上前 10 名傳回主機。xcache V1 只算傳回主機這部分；xcache V2 是 0（rerank 已算進 read） |
 | `total_ms` | 這一批從開始到結束 |
 | `latency_ms` | 從「到達」到結束。closed loop（`VSEARCH_QPS=0`）時到達時間約等於開始時間；V2 有兩批同時在跑，一批的延遲會包含排在前一批後面等待的時間，所以 V2 的 p50 比 V1 大，QPS 卻比較高 |

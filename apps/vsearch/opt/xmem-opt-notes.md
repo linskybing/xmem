@@ -575,8 +575,8 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
   | xcache 1 顆 | 7.12 ms | 4.98 | 7.28 | 讀取 |
   | xcache 2 顆 | 4.90 ms | 4.89 | 5.58 | search |
 
-  uring 兩顆碟：間隔 ≈ search 4.65 + pages 約 0.25 ms（pages 要等 search 結束才能算），read 4.03 ms 有空閒。xcache 兩顆碟：間隔 ≈ search 4.89 ms；它的 read（5.58）跟下一批的 search 同時在 GPU 上跑，量到的時間含分享 GPU 的部分，不是純讀取時間。uring 的 search 用主機時鐘量，xcache 用 GPU event，量法不完全相同。
-- **xcache 把 search 拖慢約 5%**（4.65 → 4.89 ms；一顆碟時 4.98 ms）：fetch kernel 跟 FAISS 搶 GPU，uring 在 CPU 上讀，不會搶。打平是兩件事抵消：xcache 的 search 慢 0.24 ms，但省掉 pages 約 0.25 ms。若 xcache 不拖慢 search，每批約 4.65 ms，約 21.5K QPS，比 uring 快約 5–6%（推算，未量）。可試：調低 `VSEARCH_FETCH_THREADS`（2048 → 1024 / 512）；一顆碟時執行緒少會讓讀取變慢，兩顆碟時讀取有空閒，結果可能不同。
+  uring 兩顆碟：pages 實測 0.217–0.219 ms（`summary` 第 16 欄；xcache 為 0），間隔 4.92 ≈ search 4.655 + pages 0.218 = 4.87 ms，其餘約 0.05 ms 為固定開銷；read 4.03 ms 有空閒。xcache 兩顆碟：間隔 ≈ search 4.89 ms。xcache 的 read（5.58）比間隔長是計時方式造成的：第 k+1 批的 fetch 在第 k 批結束時就排進佇列並記下 read 的起點，但在 GPU 上要等第 k+1 批的 search 結束才開始（`opt/xcache.cuh` 的 `cuStreamWaitEvent`），所以 read 含「等 search 剩下的時間」，不是純讀取時間，不能直接跟 uring 的 read 比。uring 的 search 用主機時鐘量，xcache 用 GPU event，量法不完全相同。
+- **xcache 把 search 拖慢約 5%**（4.65 → 4.89 ms；一顆碟時 4.98 ms）：fetch kernel 跟 FAISS 搶 GPU，uring 在 CPU 上讀，不會搶。打平是兩件事抵消：xcache 的 search 慢 0.24 ms，但省掉 pages 0.22 ms。若 xcache 不拖慢 search，每批約 4.65 ms，約 21.5K QPS，比 uring 快約 5–6%（推算，未量）。可試：調低 `VSEARCH_FETCH_THREADS`（2048 → 1024 / 512）；一顆碟時執行緒少會讓讀取變慢，兩顆碟時讀取有空閒，結果可能不同。
 - 10M 兩顆碟時 search 約 2.9 ms，仍受讀取限制，所以 xcache 領先 28.8%（上一節）；100M 的 search 比較重。
 - QPS 相同，但成本不同：uring 用 4 條 CPU 執行緒，主機記憶體流量約 20,324 × 314,790 ≈ 6.4 GB/s（邏輯值）；xcache 兩者都是 0。
 - 這次 `xmem` 在 100M 範圍上的 IOPS（depth 504 = 847K）比 10M 範圍（744K）高，原因未查。
