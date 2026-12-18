@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Two-SSD experiment on DEEP10M (opt/xmem-opt-notes.md): the replicated layout at a different offset on each drive
-# (VSEARCH_FIRSTS), with no data written: xmem-sn850x at 0 GiB (our copy) and xmem at 8 GiB (the senior's copy), both
-# checked against deep10M.packed here first.
+# Two-SSD experiment (opt/xmem-opt-notes.md): the replicated layout at a different offset on each drive
+# (VSEARCH_FIRSTS), with no data written. Both copies are checked against the source file here first.
+#   DEEP10M  (default):    xmem-sn850x at 0 GiB (our copy), xmem at 8 GiB (the senior's copy)
+#   DEEP100M (DATASET=100M): xmem-sn850x at 8 GiB (our copy), xmem at 16 GiB (opt/copy100m_xmem.sh, 12/19)
 #   cd <repo root> && make -j"$(nproc)" vsearch build/bench/ssd && bash apps/vsearch/opt/twossd.sh
-# env: REF10 (E16 reference dump), OUT (/dev/shm/two), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd),
+# env: DATASET (10M | 100M), REF (E16 reference dump of that dataset; REF10 is the old name for 10M),
+#      OUT (/dev/shm/two, /dev/shm/two100), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M),
 #      CFGS (B's configurations, ";"-separated "arm copy drives rings depth"; depth is VSEARCH_DEPTH, per ring for uring,
 #      unused by xcache), SKIP_A2 (1: no exact comparison). A1 runs whenever a GPU-issued read will touch the xmem drive.
 #
@@ -19,16 +21,27 @@ app=$REPO/build/apps/vsearch/vsearch
 ssd=$REPO/build/bench/ssd
 CMP=$REPO/apps/vsearch/compare_results.py
 D=$HOME/deps/data
-SRC=$D/deep10M.packed
-REF10=${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}
-OUT=${OUT:-/dev/shm/two}
+R=$HOME/vsearch-baseline/datasets/deep-scalability-v1
+DATASET=${DATASET:-10M}
+case "$DATASET" in
+10M)  SRC=$D/deep10M.packed; LEN=4096000000
+      F_SN=0           # xmem-sn850x: our copy at 0 GiB (README: apple, 0 - 4)
+      F_XM=8589934592  # xmem: the senior's copy at 8 GiB (README: ~/sky, 8 - 12), read only
+      REF=${REF:-${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}}
+      IDX=$D/deep10M.ivf65536_pq32.faissindex; Q=$D/query.public.10K.fbin; GT=$D/gt10M-top100.bin
+      OUT=${OUT:-/dev/shm/two}; LOGS=${LOGS:-twossd};;
+100M) SRC=$R/packed/data; LEN=40960000000
+      F_SN=8589934592   # xmem-sn850x: our copy at 8 GiB (README: apple, 8 - 48)
+      F_XM=17179869184  # xmem: our copy at 16 GiB (opt/copy100m_xmem.sh; README 16 - 55), read only here
+      REF=${REF:-$HOME/apple/logs/e16-dump-100M-uring-V1-pages.tsv}
+      IDX=$R/index-100000000/data; Q=$R/queries/data; GT=$R/truth-100000000/data
+      OUT=${OUT:-/dev/shm/two100}; LOGS=${LOGS:-twossd-100M};;
+*)    echo "STOP: DATASET must be 10M or 100M"; exit 1;;
+esac
+MDATA="VSEARCH_INDEX=$IDX VSEARCH_QUERIES=$Q VSEARCH_GT=$GT"
 REPS=${REPS:-3}
-LOGS=${LOGS:-twossd}
 SKIP_A2=${SKIP_A2:-0}
 CFGS=${CFGS:-"uring records 1 1 256;uring records 2 1 256;uring records 2 2 256;gpu pages 1 1 256;xcache pages 1 1 256;xcache pages 2 1 256"}
-LEN=4096000000
-F_SN=0           # xmem-sn850x: our copy at 0 GiB (README: apple, 0 - 4)
-F_XM=8589934592  # xmem: the senior's copy at 8 GiB (README: ~/sky, 8 - 12), read only
 LOCK=/tmp/sky-box-lock
 LOCKED=0
 
@@ -36,7 +49,7 @@ cleanup() { [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0
 trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
-for f in "$app" "$ssd" "$CMP" "$REF10" "$SRC"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
+for f in "$app" "$ssd" "$CMP" "$REF" "$SRC" "$IDX" "$Q" "$GT"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
 fail() { echo "STOP: $*"; exit 1; }
 # Every value must come from a command that succeeded: an empty result never counts as a pass.
 [ -e /dev/disk/by-partlabel/xmem-sn850x ] && [ -e /dev/disk/by-partlabel/xmem ] || fail "partition label missing"
@@ -49,6 +62,7 @@ ROOTS=$(lsblk -s -nro NAME,TYPE "$RSRC" | awk '$2=="disk"{print $1}') || fail "l
 SNMNT=$(lsblk -nro MOUNTPOINT "/dev/$SNK") || fail "lsblk mount points of $SNK"
 XMMNT=$(lsblk -nro MOUNTPOINT "/dev/$XM") || fail "lsblk mount point of $XM"
 SNMNT=$(echo "$SNMNT" | tr -d '[:space:]'); XMMNT=$(echo "$XMMNT" | tr -d '[:space:]')
+echo "dataset: $DATASET   copies: xmem-sn850x at $F_SN, xmem at $F_XM, $LEN B each   reference: $REF"
 echo "xmem-sn850x=$SN (drive $SNK, mounts [$SNMNT])   xmem=$XM (drive $XMK, partition mounted [$XMMNT])   root on [$(echo $ROOTS)]"
 for v in SN XM SNK XMK ROOTS; do [ -n "${!v}" ] || fail "$v is empty"; done
 [ -b "/dev/$SNK" ] && [ -b "/dev/$XMK" ] || fail "drives are not block devices"
@@ -58,13 +72,12 @@ echo "$ROOTS" | grep -qx "$SNK" && fail "xmem-sn850x is on the root drive"
 [ -z "$XMMNT" ] || fail "the xmem partition is mounted"
 
 COMMON="OMP_NUM_THREADS=2 VSEARCH_PIPELINE=2 VSEARCH_BATCH=100 VSEARCH_R=60 VSEARCH_NPROBE=128 VSEARCH_QPS=0 VSEARCH_CHUNK=1024 VSEARCH_FIXED=0 XMEM_QUEUES=8"
-M10="VSEARCH_INDEX=$D/deep10M.ivf65536_pq32.faissindex VSEARCH_QUERIES=$D/query.public.10K.fbin VSEARCH_GT=$D/gt10M-top100.bin"
 run() {  # $1 arm  $2 copy  $3 drives (1|2)  $4 rings  $5 depth  $6 warm  $7 batches  $8 log  $9... extra env
     local arm=$1 cp=$2 nd=$3 rings=$4 depth=$5 w=$6 n=$7 log=$8
     shift 8
     local parts=$SN firsts=$F_SN
     [ "$nd" = 2 ] && parts=$SN,$XM firsts=$F_SN,$F_XM
-    sudo timeout 600 env $COMMON $M10 VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_DEPTH="$depth" VSEARCH_WARM="$w" \
+    sudo timeout 600 env $COMMON $MDATA VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_DEPTH="$depth" VSEARCH_WARM="$w" \
         VSEARCH_BATCHES="$n" "$@" XMEM_PART="$parts" VSEARCH_FIRSTS="$firsts" stdbuf -oL "$app" "$arm" "$F_SN" "$LEN" > "$log" 2>&1
 }
 IFS=';' read -r -a CFGA <<< "$CFGS"
@@ -98,13 +111,13 @@ ls /dev/xmem >/dev/null 2>&1 || sudo insmod "$HOME/xmem/build/kmod/xmem.ko"
 ls /dev/xmem >/dev/null 2>&1 || { echo "STOP: /dev/xmem missing"; exit 1; }
 mkdir -p "$OUT" && rm -rf "${OUT:?}"/*
 
-echo "== A0. both copies against deep10M.packed (whole, read only)"
+echo "== A0. both copies against $SRC (whole, read only)"
 sudo cmp -n $LEN -i $F_SN:0 "/dev/$SN" "$SRC" || { echo "STOP: xmem-sn850x copy differs"; exit 1; }
 sudo cmp -n $LEN -i $F_XM:0 "/dev/$XM" "$SRC" || { echo "STOP: xmem copy differs"; exit 1; }
 echo "both identical"
 
 if [ "$NEED_A1" = 1 ]; then
-    echo "== A1. GPU-issued reads on the xmem partition (ssd io, batch doorbells, read only, inside the senior's 10M)"
+    echo "== A1. GPU-issued reads on the xmem partition (ssd io, batch doorbells, read only, inside the $DATASET copy)"
     # 504 = XMEM_QUEUES (8) x 63 ids: the most reads xcache can keep in flight on one drive, whatever VSEARCH_FETCH_THREADS
     for cfg in "32 5" "256 10" "504 10"; do
         set -- $cfg
@@ -121,14 +134,14 @@ else
 fi
 
 if [ "$SKIP_A2" != 1 ]; then
-    echo "== A2. exact comparison against $REF10 (one drive: this build unchanged; two drives: VSEARCH_FIRSTS)"
+    echo "== A2. exact comparison against $REF (one drive: this build unchanged; two drives: VSEARCH_FIRSTS)"
     for cfg in "uring records 1" "xcache pages 1" "uring records 2" "xcache pages 2"; do
         set -- $cfg
         T="$OUT/a-$1-$3.tsv"
         run "$1" "$2" "$3" 1 256 2 10 "${T%.tsv}.log" VSEARCH_RESULT_DUMP="$T"
         ok "${T%.tsv}.log" || exit 1
         sudo chown "$USER:$USER" "$T"
-        python3 "$CMP" "$REF10" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $1 on $3 drive(s) differs, see ${T%.tsv}.cmp"; exit 1; }
+        python3 "$CMP" "$REF" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $1 on $3 drive(s) differs, see ${T%.tsv}.cmp"; exit 1; }
         echo "$1 on $3 drive(s): identical ($(tail -1 "${T%.tsv}.cmp"))"
     done
 fi
