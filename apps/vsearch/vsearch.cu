@@ -1,6 +1,7 @@
 // Vector search with the full vectors on a drive: FAISS GPU IVF-PQ gives each query's top R candidates, the pages that
 // hold them are read into VRAM by one read path (the arm), and an exact float32 re-rank keeps the 10 nearest. Batches
-// default to one at a time. VSEARCH_PIPELINE=2 enables two scored uring batches in flight.
+// default to one at a time. VSEARCH_PIPELINE=2 keeps two scored batches in flight (arms uring, arb, arbz): one is read
+// while the other is searched or re-ranked.
 //   vsearch ARM FIRST LEN    the dataset is [FIRST, FIRST + LEN) bytes of the partition XMEM_PART, packed by
 //                            `vsearch_host repack`; every arm only reads, only inside that range. XMEM_PART=A,B,...:
 //                            several drives, each holding the same range (replicated layout, pages.h drive_of): arms
@@ -119,6 +120,7 @@ struct setup {  // what the readers are made from
     std::vector<std::string> dev;         // the drives' block devices (or one regular file)
     std::vector<xmem::namespace_info> ns;  // the same order
     uint64_t first, len, cap;
+    unsigned slots = 1;  // batches a reader holds: 2 with VSEARCH_PIPELINE=2
 };
 
 static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint64_t ntotal)
@@ -134,7 +136,7 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (s.arm == "uring") {
         uring_reader::knobs k{depth, unsigned(xmem::env_u64("VSEARCH_RINGS", 1, 1, 256)), xmem::env_u64("VSEARCH_IOPOLL", 0, 0, 1) == 1,
                               xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1) == 1, xmem::env_u64("VSEARCH_FIXED", 1, 0, 1) == 1};
-        return std::make_unique<uring_reader>(s.dev, s.first, s.cap, k, chunk, how, l);
+        return std::make_unique<uring_reader>(s.dev, s.first, s.cap, k, chunk, how, l, s.slots);
     }
     if (s.arm == "arb" || s.arm == "arbz") {
         const std::vector<std::string> sock = xmem::env_list("ARB_SOCK", xmem::DRIVES);
@@ -142,7 +144,7 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
         std::vector<arb_reader::server> sv;
         for (size_t d = 0; d < sock.size(); d++) sv.push_back({sock[d], s.ns[d].pci});
         return std::make_unique<arb_reader>(xmem::env_u64("ARB_TENANT", 0, 0, UINT32_MAX), s.cap, sv, s.o.dev.empty() ? "/dev/xmem" : s.o.dev,
-                                            s.first, s.arm == "arbz", s.arm == "arbz" ? xmem::env_u64("VSEARCH_WAVE", 512, 1, 1024) : 0);
+                                            s.first, s.arm == "arbz", s.arm == "arbz" ? xmem::env_u64("VSEARCH_WAVE", 512, 1, 1024) : 0, s.slots);
     }
     if (s.dev.size() != 1) throw std::runtime_error(s.arm + ": one drive (XMEM_PART)");
     if (s.arm == "cpuq") {
@@ -382,7 +384,8 @@ static int run(int argc, char** argv)
     const std::string depth = xmem::process_env("VSEARCH_PIPELINE").value_or("1");
     if (depth != "1" && depth != "2") throw std::runtime_error("VSEARCH_PIPELINE must be 1 or 2");
     const bool pipelined = depth == "2";
-    if (pipelined && s.arm != "uring") throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring arm");
+    if (pipelined && s.arm != "uring" && s.arm != "arb" && s.arm != "arbz") throw std::runtime_error("VSEARCH_PIPELINE=2: arms uring, arb, arbz");
+    s.slots = pipelined ? 2 : 1;
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");
@@ -419,7 +422,9 @@ static int run(int argc, char** argv)
     const uint64_t b = synth ? synth : xmem::env_u64("VSEARCH_BATCH", 1000, 1, 1u << 18), r = synth ? 1 : xmem::env_u64("VSEARCH_R", 60, K, 1024);
     s.cap = b * r;
     if (l.pages(ntotal) > s.len / PAGE) throw std::runtime_error("the index holds more vectors than the range");
-    if (s.cap * PAGE > (1ull << 30)) throw std::runtime_error("BATCH x R x 4 KiB must fit 1 GiB (one io_uring buffer, one arbiter extent)");
+    const bool arb = s.arm == "arb" || s.arm == "arbz";
+    if (s.cap * PAGE * (arb ? s.slots : 1) > (1ull << 30))
+        throw std::runtime_error("BATCH x R x 4 KiB (x 2 for arb and arbz with VSEARCH_PIPELINE=2) must fit 1 GiB (one io_uring buffer, one arbiter extent)");
 
     matrix queries;
     truth gt;
@@ -445,8 +450,9 @@ static int run(int argc, char** argv)
         check_rt(cudaDeviceSynchronize(), "pipeline FAISS and query initialization");
         const pipeline_parameters cfg{b, r, warm, batches, nprobe, interval, tol, verify_mode, dump_path};
         const auto reader = make_reader(s, l, ntotal);
-        cuda_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, ctx.context,
-                               static_cast<uring_reader&>(*reader), cfg);
+        auto* slotted = dynamic_cast<slotted_reader*>(reader.get());
+        if (!slotted) throw std::logic_error("VSEARCH_PIPELINE=2: the arm's reader holds one batch");
+        cuda_pipeline pipeline(s, l, ntotal, queries, gt, *index, d_q.ptr, ctx.context, *slotted, cfg);
         return pipeline.run();
     }
     auto d_cand = device_buffer<int64_t>("batch buffer allocation d_cand", s.cap);

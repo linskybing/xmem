@@ -25,35 +25,39 @@
 
 namespace vsearch {
 
-__global__ void make_reqs(xmem::arbiter::Req* out, const uint64_t* page, uint32_t n, uint64_t slot0, uint64_t lba0, uint32_t lbas, uint32_t extent)
+// at: the first page of the batch's slot in the extent (pipeline); the tag stays the page's index in the batch
+__global__ void make_reqs(xmem::arbiter::Req* out, const uint64_t* page, uint32_t n, uint64_t slot0, uint64_t at, uint64_t lba0, uint32_t lbas,
+                          uint32_t extent)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = xmem::arbiter::Req{slot0 + i, lba0 + page[i] * lbas, (slot0 + i) * PAGE, extent, uint32_t(PAGE), xmem::NVME_READ};
+    if (i < n) out[i] = xmem::arbiter::Req{slot0 + i, lba0 + page[i] * lbas, (at + slot0 + i) * PAGE, extent, uint32_t(PAGE), xmem::NVME_READ};
 }
 
-__global__ void make_reqs_indexed(xmem::arbiter::Req* out, const uint64_t* page, const uint32_t* slot, uint32_t n, uint64_t lba0, uint32_t lbas,
-                                  uint32_t extent)
+__global__ void make_reqs_indexed(xmem::arbiter::Req* out, const uint64_t* page, const uint32_t* slot, uint32_t n, uint64_t at, uint64_t lba0,
+                                  uint32_t lbas, uint32_t extent)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const uint64_t s = slot[i];
-        out[i] = xmem::arbiter::Req{s, lba0 + page[i] * lbas, s * PAGE, extent, uint32_t(PAGE), xmem::NVME_READ};
+        out[i] = xmem::arbiter::Req{s, lba0 + page[i] * lbas, (at + s) * PAGE, extent, uint32_t(PAGE), xmem::NVME_READ};
     }
 }
 
-class arb_reader : public reader {
+class arb_reader : public slotted_reader {
     using channel = xmem::arbiter::ZeroSmChannel<xmem::arbiter::XRING>;
     struct drive { xmem::arbiter::Tenant t; uint64_t lba0 = 0; uint32_t lbas = 0, out = 0; };
 
 public:
     struct server { std::string sock; uint32_t pci = 0; };  // one per drive
-    // id: the tenant id at every server; wave: requests per channel wave (zerosm; divides the ring); [first, ...) the range
-    arb_reader(uint32_t id, size_t pages, const std::vector<server>& sv, const std::string& node, uint64_t first, bool zerosm, uint32_t wave)
-        : pages_(pages), wave_(wave)
+    // id: the tenant id at every server; wave: requests per channel wave (zerosm; divides the ring); [first, ...) the range;
+    // slots: batches the extent holds, `pages` each
+    arb_reader(uint32_t id, size_t pages, const std::vector<server>& sv, const std::string& node, uint64_t first, bool zerosm, uint32_t wave,
+               unsigned slots)
+        : pages_(pages), slots_(slots), wave_(wave)
     {
-        if (sv.empty()) throw std::invalid_argument("arb: no servers");
-        if (pages_ > UINT32_MAX) throw std::invalid_argument("arb: reader capacity exceeds 32-bit slot range");
-        vram_ = xmem::alloc_p2p_vram(pages * PAGE);
+        if (sv.empty() || !slots) throw std::invalid_argument("arb: no servers or no slot");
+        if (pages_ * slots > UINT32_MAX) throw std::invalid_argument("arb: reader capacity exceeds 32-bit slot range");
+        vram_ = xmem::alloc_p2p_vram(pages * slots * PAGE);
         for (const server& s : sv) {
             drive d{xmem::arbiter::join(id, vram_, s.sock, s.pci, node)};
             if (PAGE % d.t.rp.lba || first % d.t.rp.lba || first < d.t.rp.lo) throw std::runtime_error("arb: the range starts before the tenant's or not on an LBA");
@@ -75,16 +79,24 @@ public:
         for (drive& d : d_) ch_.push_back(std::make_unique<channel>(d.t.r, wave, waves_, true, true));
     }
     const char* base() const override { return reinterpret_cast<const char*>(d_[0].t.va); }
-    void read(const plan& p, const uint64_t* dev_page) override
+    char* destination(unsigned slot) const override
     {
-        if (!ch_.empty()) read_zerosm(p, dev_page);
-        else read_host(p);
-        drive_bytes = p.page.size() * PAGE;
+        if (slot >= slots_) throw std::out_of_range("arb: no such slot");
+        return reinterpret_cast<char*>(d_[0].t.va + uint64_t(slot) * pages_ * PAGE);
     }
+    void read(const plan& p, const uint64_t* dev_page) override { drive_bytes = read_slot(p, dev_page, 0).drive; }
+    read_bytes read_slot(const plan& p, const uint64_t* dev_page, unsigned slot) override
+    {
+        if (slot >= slots_) throw std::out_of_range("arb: no such slot");
+        if (!ch_.empty()) read_zerosm(p, dev_page, uint64_t(slot) * pages_);
+        else read_host(p, uint64_t(slot) * pages_);
+        return {p.page.size() * PAGE, 0};
+    }
+    bool needs_device_pages() const override { return !ch_.empty(); }
 
 private:
     // Slot j's request to drive drive_of(page j); at most XRING out per drive, so its completion ring cannot overflow.
-    void read_host(const plan& p)
+    void read_host(const plan& p, uint64_t at)
     {
         const size_t n = p.page.size();
         if (n > pages_) throw std::invalid_argument("arb: batch pages exceed reader capacity");
@@ -92,7 +104,7 @@ private:
         for (size_t next = 0, done = 0; done < n;) {
             for (; next < n; next++) {  // in slot order; a full drive holds the rest back (the drives fill evenly)
                 drive& d = d_[drive_of(p.page[next], d_.size())];
-                const xmem::arbiter::Req q{next, d.lba0 + p.page[next] * d.lbas, next * PAGE, d.t.extent, uint32_t(PAGE), xmem::NVME_READ};
+                const xmem::arbiter::Req q{next, d.lba0 + p.page[next] * d.lbas, (at + next) * PAGE, d.t.extent, uint32_t(PAGE), xmem::NVME_READ};
                 if (d.out == xmem::arbiter::XRING || !d.t.r->req.push(q)) break;
                 d.out++;
             }
@@ -105,7 +117,7 @@ private:
             else if (xmem::arbiter::cli::now_ns() - last > xmem::TIMEOUT_NS) throw std::runtime_error("arb: no completion in time");
         }
     }
-    void read_zerosm(const plan& p, const uint64_t* dev_page)
+    void read_zerosm(const plan& p, const uint64_t* dev_page, uint64_t at)
     {
         const uint64_t n = p.page.size();
         if (!n) return;
@@ -125,7 +137,7 @@ private:
                     if (xmem::arbiter::cli::now_ns() > end) throw std::runtime_error("arb: the server did not complete a wave in time");
                 }
                 make_reqs<<<(m + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(ch_[0]->sub_stream())>>>(
-                    reinterpret_cast<xmem::arbiter::Req*>(ch_[0]->slot_dev_ptr(s)), dev_page + k * wave_, m, k * wave_, d.lba0, d.lbas, d.t.extent);
+                    reinterpret_cast<xmem::arbiter::Req*>(ch_[0]->slot_dev_ptr(s)), dev_page + k * wave_, m, k * wave_, at, d.lba0, d.lbas, d.t.extent);
                 xmem::arbiter::check_rt(cudaGetLastError(), "arb: request kernel");
                 ch_[0]->enqueue_io_wave(s, m);
             }
@@ -160,7 +172,7 @@ private:
                     const drive& d = d_[r];
                     make_reqs_indexed<<<(m + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(ch_[r]->sub_stream())>>>(
                         reinterpret_cast<xmem::arbiter::Req*>(ch_[r]->slot_dev_ptr(s)), d_part_page_.ptr + off_[r] + base,
-                        d_part_slot_.ptr + off_[r] + base, m, d.lba0, d.lbas, d.t.extent);
+                        d_part_slot_.ptr + off_[r] + base, m, at, d.lba0, d.lbas, d.t.extent);
                     xmem::arbiter::check_rt(cudaGetLastError(), "arb: indexed request kernel");
                     ch_[r]->enqueue_io_wave(s, m);
                     wk[r]++, remaining--, pushed = true;
@@ -188,6 +200,7 @@ private:
     xmem::vram_block vram_;  // shared by every drive's tenant; declared first, so freed last
     std::vector<drive> d_;
     size_t pages_ = 0;
+    unsigned slots_ = 1;
     uint32_t wave_, waves_ = 0;
     std::vector<uint32_t> cnt_, off_;
     xmem::arbiter::PinnedHostGuard<uint32_t> h_off_;

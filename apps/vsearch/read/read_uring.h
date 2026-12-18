@@ -31,13 +31,13 @@
 
 namespace vsearch {
 
-class uring_reader : public reader {
+class uring_reader : public slotted_reader {
 public:
     struct knobs { unsigned depth = 256, rings = 1; bool iopoll = false, sqpoll = false, fixed = true; };
-    struct read_bytes { uint64_t drive, host; };
-    // devs: the drives (or one regular file); first: the range's first byte on each
-    uring_reader(const std::vector<std::string>& devs, uint64_t first, size_t pages, const knobs& k, uint32_t chunk, place how, const layout& l)
-        : st_(pages, chunk, how, l), first_(first), depth_(k.depth)
+    // devs: the drives (or one regular file); first: the range's first byte on each; slots: batches held in VRAM
+    uring_reader(const std::vector<std::string>& devs, uint64_t first, size_t pages, const knobs& k, uint32_t chunk, place how, const layout& l,
+                 unsigned slots)
+        : st_(pages, chunk, how, l, slots), first_(first), depth_(k.depth)
     {
         std::vector<int> fds;  // registered in every ring; fd_ closes them
         fd_.reserve(devs.size());
@@ -63,13 +63,15 @@ public:
     ~uring_reader() { pool_.reset(); }
     place where() const override { return st_.where(); }
     const char* base() const override { return st_.vram(); }
-    char* destination() const { return st_.destination(); }
+    char* destination(unsigned slot) const override { return st_.destination(slot); }
     void read(const plan& p, const uint64_t*) override
     {
-        const auto bytes = read_into(p, destination());
+        const auto bytes = read_into(p, destination(0));
         drive_bytes = bytes.drive;
         host_bytes = bytes.host;
     }
+
+    read_bytes read_slot(const plan& p, const uint64_t*, unsigned slot) override { return read_into(p, destination(slot)); }
 
     // Sole read owner. The plan and destination remain live through the CQEs and the H2D barrier.
     read_bytes read_into(const plan& p, char* destination)

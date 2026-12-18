@@ -13,7 +13,7 @@ host or from the GPU), `skip` (no read). Arms, arguments and variables: the head
 | `vsearch.cu`, `vsearch_host.cpp` | The program, and its host-only half (packing for the drive, self-test). |
 | `data.h`, `pages.h`, `recall.h`, `diagnostics.h`, `allocation_diagnostics.h` | What every arm shares: file formats, the page list, recall, diagnostics. |
 | `read/` | One reader per arm, host staging, and the scatter kernel of the arbiter arms. |
-| `pipeline/` | Two batches in flight (`VSEARCH_PIPELINE=2`, arm `uring`): schedule, I/O worker, CUDA side. |
+| `pipeline/` | Two batches in flight (`VSEARCH_PIPELINE=2`, arms `uring`, `arb`, `arbz`): schedule, read thread, CUDA side. |
 | `dataset/` | Dataset preparation: packing, FAISS index and exact ground truth (`prepare_dataset.py`), nested DEEP prefixes (`prepare_deep.py`, `deep_exact.cu`). |
 | `experiments/` | The experiment suite: [experiments/README.md](experiments/README.md). |
 

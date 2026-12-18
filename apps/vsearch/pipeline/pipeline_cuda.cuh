@@ -14,7 +14,8 @@ struct pipeline_parameters {
 };
 
 struct pipeline_batch {
-    pipeline_batch(size_t cap, size_t top_count, char* destination)
+    // device_pages: the plan's page list goes to VRAM too (readers that build requests on the GPU)
+    pipeline_batch(size_t cap, size_t top_count, char* destination, bool device_pages)
         : destination(destination),
           cand(pipeline_pinned<int64_t>("pipeline host candidates", cap)),
           top(pipeline_pinned<int64_t>("pipeline host result IDs", top_count)),
@@ -25,6 +26,7 @@ struct pipeline_batch {
           d_off(device_buffer<uint64_t>("pipeline device offsets", cap)),
           d_top(device_buffer<int64_t>("pipeline device result IDs", top_count)),
           d_distances(device_buffer<float>("pipeline device result distances", top_count)),
+          d_page(device_pages ? device_buffer<uint64_t>("pipeline device page list", cap) : xmem::arbiter::RtDeviceMem<uint64_t>{}),
           stream(CU_STREAM_NON_BLOCKING), completion(CU_EVENT_DISABLE_TIMING)
     {
         pages.page.reserve(cap);
@@ -55,10 +57,11 @@ struct pipeline_batch {
     xmem::arbiter::RtDeviceMem<uint64_t> d_off;
     xmem::arbiter::RtDeviceMem<int64_t> d_top;
     xmem::arbiter::RtDeviceMem<float> d_distances;
+    xmem::arbiter::RtDeviceMem<uint64_t> d_page;
     xmem::arbiter::StreamGuard stream;
     xmem::arbiter::EventGuard completion;
     plan pages;
-    uring_coordinator::result read{};
+    read_coordinator::result read{};
     double start = 0, searched = 0, planned = 0, rerank_start = 0, finished = 0;
 };
 
@@ -66,12 +69,11 @@ class cuda_pipeline {
 public:
     cuda_pipeline(const setup& s, const layout& l, uint64_t ntotal, const matrix& queries,
                   const truth& gt, faiss::Index& index, const float* device_queries,
-                  CUcontext context, uring_reader& reader, const pipeline_parameters& cfg)
+                  CUcontext context, slotted_reader& reader, const pipeline_parameters& cfg)
         : s_(s), l_(l), ntotal_(ntotal), queries_(queries), gt_(gt), index_(index), d_queries_(device_queries),
           cfg_(cfg), where_(reader.where()), blocks_(queries.n / cfg.batch), metrics_(cfg.batches),
-          second_(device_buffer<char>("pipeline second device staging allocation",
-                                      s.cap * (where_ == place::pages ? PAGE : l.record))),
-          slots_{{s.cap, cfg.batch * K, reader.destination()}, {s.cap, cfg.batch * K, second_.ptr}},
+          slots_{{s.cap, cfg.batch * K, reader.destination(0), reader.needs_device_pages()},
+                 {s.cap, cfg.batch * K, reader.destination(1), reader.needs_device_pages()}},
           coordinator_(reader, context)
     {
         if (!cfg_.dump_path.empty()) dump_.open(cfg_.dump_path, cfg_.warm, cfg_.batches, cfg_.batch, blocks_, cfg_.candidates, K);
@@ -148,6 +150,9 @@ public:
         offsets(batch.pages, l_, where_, batch.off.ptr);
         check_rt(cudaMemcpyAsync(batch.d_off.ptr, batch.off.ptr, s_.cap * sizeof(uint64_t),
                                  cudaMemcpyHostToDevice, batch.runtime_stream()), "pipeline offsets to device");
+        if (batch.d_page.ptr && !batch.pages.page.empty())
+            check_rt(cudaMemcpyAsync(batch.d_page.ptr, batch.pages.page.data(), batch.pages.page.size() * sizeof(uint64_t),
+                                     cudaMemcpyHostToDevice, batch.runtime_stream()), "pipeline page list to device");
         batch.record();
     }
 
@@ -162,7 +167,7 @@ public:
     void read(batch_ticket ticket)
     {
         const auto& batch = slots_[ticket.slot];
-        coordinator_.start(ticket, batch.pages, batch.destination);
+        coordinator_.start(ticket, batch.pages, batch.d_page.ptr, ticket.slot);
     }
 
     bool read_ready(batch_ticket ticket) { return coordinator_.collect(ticket, slots_[ticket.slot].read); }
@@ -229,7 +234,6 @@ private:
     run_measurements metrics_;
     result_dump dump_;
     verification verified_;
-    xmem::arbiter::RtDeviceMem<char> second_;
     pipeline_batch slots_[2];
-    uring_coordinator coordinator_;  // joined before any slot or destination is destroyed
+    read_coordinator coordinator_;  // joined before any slot or destination is destroyed
 };

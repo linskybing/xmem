@@ -15,4 +15,14 @@ struct reader {
     uint64_t drive_bytes = 0, host_bytes = 0;  // the last read's bytes from the drive, and payload bytes through host RAM
 };
 
+// A reader the overlapped run (VSEARCH_PIPELINE=2) can use: it holds two batches, slot k's vectors at destination(k),
+// and read_slot() runs on the pipeline's read thread while the other slot is searched or re-ranked.
+struct slotted_reader : reader {
+    struct read_bytes { uint64_t drive, host; };
+    virtual char* destination(unsigned slot) const = 0;
+    // dev_page: the plan's page list in VRAM, uploaded only when needs_device_pages()
+    virtual read_bytes read_slot(const plan& p, const uint64_t* dev_page, unsigned slot) = 0;
+    virtual bool needs_device_pages() const { return false; }
+};
+
 }  // namespace vsearch

@@ -20,12 +20,13 @@ namespace vsearch {
 
 class host_staging {
 public:
-    host_staging(size_t pages, uint32_t chunk, place how, const layout& l)
-        : l_(l), how_(how), chunk_(chunk), host_(allocate_host(pages * PAGE), &free),
-          vram_(device_buffer<char>("device staging allocation", (how == place::records ? l.record : PAGE) * pages)),
+    // slots: batches the VRAM side holds (the host side holds one: one read at a time)
+    host_staging(size_t pages, uint32_t chunk, place how, const layout& l, unsigned slots = 1)
+        : l_(l), how_(how), chunk_(chunk), slot_bytes_((how == place::records ? l.record : PAGE) * pages), slots_(slots),
+          host_(allocate_host(pages * PAGE), &free), vram_(device_buffer<char>("device staging allocation", slot_bytes_ * slots)),
           stream_(CU_STREAM_NON_BLOCKING)
     {
-        if (!chunk || (how != place::pages && how != place::records)) throw std::invalid_argument("host staging: a chunk of pages, pages or records");
+        if (!chunk || !slots || (how != place::pages && how != place::records)) throw std::invalid_argument("host staging: a chunk of pages, pages or records");
         reg_ = allocation_stage("CUDA host memory registration", pages * PAGE, true,
                                 [&] { return xmem::arbiter::HostRegGuard(host_.get(), pages * PAGE, 0); });
         if (how == place::records)
@@ -35,7 +36,11 @@ public:
     char* host() const { return host_.get(); }
     place where() const { return how_; }
     const char* vram() const { return vram_.ptr; }
-    char* destination() const { return vram_.ptr; }
+    char* destination(unsigned slot) const
+    {
+        if (slot >= slots_) throw std::out_of_range("host staging: no such slot");
+        return vram_.ptr + slot * slot_bytes_;
+    }
 
     void begin(const plan& p) { begin(p, vram_.ptr); }
     void begin(const plan& p, char* destination)
@@ -106,6 +111,8 @@ private:
     layout l_;
     place how_;
     uint32_t chunk_;
+    size_t slot_bytes_;  // VRAM per slot
+    unsigned slots_;
     const plan* p_ = nullptr;
     char* destination_ = nullptr;
     std::unique_ptr<char, decltype(&free)> host_;
