@@ -924,9 +924,33 @@ bool relay()
     return !relay_fails;
 }
 
+// I3 in a fixed order: wave 1 times out, wave 3 comes to its slot, and open() refuses it until the late completion
+// of wave 1's command is counted (the model reaches that order only by chance).
+bool hold_after_timeout()
+{
+    std::vector<WaveSlot> sl(2);
+    WaveDone wd(sl.data(), 2, 1, 1, 2);
+    const auto header = [&](uint64_t s) { sl[s % 2].gpu.k = 1, sl[s % 2].gpu.s.store(s, std::memory_order_release); };
+    header(1);
+    bool ok = wd.open() == 1;
+    wd.issued(0, 0, 1);
+    wd.time_out(0, 0);  // wave 1 fails and is published; its command may still write into slot 1
+    header(2);
+    ok = ok && wd.open() == 1;
+    wd.issued(0, 1, 2);
+    wd.count(std::vector<Taken>{wd.take(0, 1, 0)}, [] {});
+    sl[1].gpu.used.store(1), sl[0].gpu.used.store(2);  // both consumers are done
+    header(3);
+    ok = ok && wd.published() == 2 && wd.open() == -1;
+    wd.count(std::vector<Taken>{wd.take(0, 0, 0)}, [] {});  // the late completion ends the hold
+    ok = ok && wd.late() == 1 && wd.open() == 1;
+    if (!ok) std::fprintf(stderr, "FAIL I3 a slot with a timed-out command was given to a later wave\n");
+    return ok;
+}
+
 int run_test(int, char**)
 {
-    if (!cq_marks() || !relay()) return 1;
+    if (!cq_marks() || !relay() || !hold_after_timeout()) return 1;
     const Cfg cfgs[] = {  // name, W, B, Q, D, R, waves, p_timeout, p_fail, p_reset, p_refuse, late_max, seed
         {"one reaper", 4, 8, 4, 8, 1, 20000, 0.003, 0.01, 0.01, 0.001, 128, 1},
         {"two reapers", 4, 8, 4, 8, 2, 20000, 0.003, 0.01, 0.01, 0.001, 128, 2},
