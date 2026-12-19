@@ -32,7 +32,8 @@
 | v18 | `23da68e` | `xmem-opt-v18.bundle`（`75b1432ee038`） | `twossd.sh` 每組設定可帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_READ_PRIORITY`；表格加 search、pages | 已量測（fetch 1024 +3.4%） |
 | v19 | `c5bb2a1` | `xmem-opt-v19.bundle`（`17eba1d9b699`） | `VSEARCH_FETCH_BLOCK`；A2 也比對帶參數的設定 | 已量測（block 大小無幫助；fetch 1024 重現 +3.6%） |
 | v20 | `9c44818` | `xmem-opt-v20.bundle` | xcache V2：`VSEARCH_FETCH_OVERLAP=2\|3`（各批 fetch 可重疊，預設 0 = 關）；`twossd.sh` 加 A3（105 批逐筆比對）；`opt/test_overlap.sh`（排程的模擬測試） | 已量測（10M 兩顆 SSD）：重疊 3 批 +8.4%（p50 +33%），重疊 2 批 −5.3% |
-| v21 | `844fed4` | `xmem-opt-v21.bundle` | `twossd.sh` 加 `DATASET=20M\|30M\|40M\|50M`：讀兩顆碟上 100M 副本的前段（不寫資料），用 Jessie 的 index 與 ground truth；recall 跟 E13 不同就停 | 腳本用假環境測過；尚未量測 |
+| v21 | `844fed4` | `xmem-opt-v21.bundle` | `twossd.sh` 加 `DATASET=20M\|30M\|40M\|50M`：讀兩顆碟上 100M 副本的前段（不寫資料），用 Jessie 的 index 與 ground truth；recall 跟 E13 不同就停 | 已量測（兩顆 SSD，xcache 對 uring 4 ring）：30M +11.8%、40M +8.9%、50M +7.3%；重疊 3 批 +24.3% / +20.6% / +15.3% |
+| v22 | （本版） | `xmem-opt-v22.bundle` | `twossd.sh` 加 `LOADS="none ram cpu both max"`：忙碌主機實驗（背景搶 RAM 頻寬、搶 vsearch 的 CPU、或兩者），兩顆 SSD；`cpusample.py` 量 vsearch 測量區間內的 CPU 時間與等 CPU 的時間；`busyhost_report.py` 出表。不設 `LOADS` 時行為不變；vsearch 程式沒改 | 腳本用假環境測過；尚未量測 |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 

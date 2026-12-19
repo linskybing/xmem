@@ -16,6 +16,10 @@
 #      are compared, and in A3 every entry with VSEARCH_FETCH_OVERLAP over all 105 batches, against uring on one drive). An entry whose
 #      VSEARCH_FETCH_BLOCK the kernel does not allow is dropped in A2. A1 runs whenever a GPU-issued read will touch the
 #      xmem drive.
+#      LOADS (empty: none of this): busy-host experiment, B repeated under each background load in the list, e.g.
+#      LOADS="none ram cpu both max". vsearch is pinned to physical cores 0-3. ram: 8 membw threads (opt/membw.c) on the other
+#      CPUs; cpu: one endless loop on each of vsearch's CPUs; both: ram + cpu; max: membw on every CPU of the machine. Loads
+#      run in B only, at normal priority, and stop on any exit. MBW (membw binary, ~/apple/membw). OUT, LOGS get "-busy".
 #
 # The xmem partition shares its drive with /. ~/README.md: "never on xmem" for GPU-issued I/O (a hung controller takes
 # the system down). The senior allowed two SSDs on 12/18; this script runs GPU-issued reads there only after the
@@ -31,6 +35,9 @@ CMP=$REPO/apps/vsearch/compare_results.py
 D=$HOME/deps/data
 R=$HOME/vsearch-baseline/datasets/deep-scalability-v1
 DATASET=${DATASET:-10M}
+LOADS=${LOADS:-}
+MBW=${MBW:-$HOME/apple/membw}
+BZ=${LOADS:+-busy}
 case "$DATASET" in
 10M)  SRC=$D/deep10M.packed; LEN=4096000000
       F_SN=0           # xmem-sn850x: our copy at 0 GiB (README: apple, 0 - 4)
@@ -38,7 +45,7 @@ case "$DATASET" in
       REF=${REF:-${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}}
       IDX=$D/deep10M.ivf65536_pq32.faissindex; Q=$D/query.public.10K.fbin; GT=$D/gt10M-top100.bin
       RECALL=0.9582/0.9583
-      OUT=${OUT:-/dev/shm/two}; LOGS=${LOGS:-twossd};;
+      OUT=${OUT:-/dev/shm/two$BZ}; LOGS=${LOGS:-twossd$BZ};;
 20M|30M|40M|50M)
       N=${DATASET%M}000000; SRC=$R/packed/data; LEN=$((N / 10 * 4096))  # 10 vectors per 4 KiB page
       F_SN=8589934592; F_XM=17179869184  # the starts of the DEEP100M copies below
@@ -46,29 +53,69 @@ case "$DATASET" in
       IDX=$R/index-$N/data; Q=$R/queries/data; GT=$R/truth-$N/data
       # ID / tie recall that Jessie measured (docs/EXPERIMENTS.md 15, E13: the same 100 batches, R and nprobe)
       case "$DATASET" in 20M) RECALL=0.9613/0.9615;; 30M) RECALL=0.9655/0.9657;; 40M) RECALL=0.9673/0.9674;; 50M) RECALL=0.9689/0.9691;; esac
-      OUT=${OUT:-/dev/shm/two$DATASET}; LOGS=${LOGS:-twossd-$DATASET};;
+      OUT=${OUT:-/dev/shm/two${DATASET}$BZ}; LOGS=${LOGS:-twossd-${DATASET}$BZ};;
 100M) SRC=$R/packed/data; LEN=40960000000
       F_SN=8589934592   # xmem-sn850x: our copy at 8 GiB (README: apple, 8 - 48)
       F_XM=17179869184  # xmem: our copy at 16 GiB (opt/copy100m_xmem.sh; README 16 - 55), read only here
       REF=${REF:-$HOME/apple/logs/e16-dump-100M-uring-V1-pages.tsv}
       IDX=$R/index-100000000/data; Q=$R/queries/data; GT=$R/truth-100000000/data
       RECALL=0.9725/0.9732
-      OUT=${OUT:-/dev/shm/two100}; LOGS=${LOGS:-twossd-100M};;
+      OUT=${OUT:-/dev/shm/two100$BZ}; LOGS=${LOGS:-twossd-100M$BZ};;
 *)    echo "STOP: DATASET must be 10M, 20M, 30M, 40M, 50M or 100M"; exit 1;;
 esac
 MDATA="VSEARCH_INDEX=$IDX VSEARCH_QUERIES=$Q VSEARCH_GT=$GT"
 REPS=${REPS:-3}
 SKIP_A2=${SKIP_A2:-0}
+[ -z "$LOADS" ] || CFGS=${CFGS:-"uring records 2 4 256;xcache pages 2 1 256;xcache pages 2 1 256 VSEARCH_FETCH_OVERLAP=3 VSEARCH_FETCH_THREADS=1024"}
 CFGS=${CFGS:-"uring records 1 1 256;uring records 2 1 256;uring records 2 2 256;gpu pages 1 1 256;xcache pages 1 1 256;xcache pages 2 1 256"}
 LOCK=/tmp/sky-box-lock
 LOCKED=0
 
-cleanup() { [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0; }
+BG=()   # the background load's processes, each started here under timeout: gone after 30 min even if this script is killed
+PIN=()  # B under LOADS: taskset to vsearch's CPUs
+bg_stop() {
+    [ ${#BG[@]} -eq 0 ] || { kill -TERM "${BG[@]}" 2>/dev/null; wait "${BG[@]}" 2>/dev/null; }
+    BG=()
+}
+cleanup() { bg_stop; [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0; }
 trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
 for f in "$app" "$ssd" "$CMP" ${REF:+"$REF"} "$SRC" "$IDX" "$Q" "$GT"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
 fail() { echo "STOP: $*"; exit 1; }
+if [ -n "$LOADS" ]; then
+    for l in $LOADS; do [[ "$l" =~ ^(none|ram|cpu|both|max)$ ]] || fail "LOADS: \"$l\" is not none, ram, cpu, both or max"; done
+    for f in "$MBW" "$REPO/apps/vsearch/opt/cpusample.py" "$REPO/apps/vsearch/opt/busyhost_report.py"; do [ -e "$f" ] || fail "missing $f"; done
+    VS=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '$2<4{print $1}' | paste -sd,)
+    ST=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '$2>=4{print $1}' | paste -sd,)
+    NVS=$(echo "$VS" | tr ',' '\n' | grep -c .); NST=$(echo "$ST" | tr ',' '\n' | grep -c .)
+    [ "$NVS" -ge 4 ] && [ "$NST" -ge 2 ] || fail "too few CPUs to split (vsearch [$VS], others [$ST])"
+    # never push a shared machine toward the OOM killer: 512 MiB per membw thread (every CPU, and the 4-thread probe),
+    # 8 GiB for vsearch (index, pinned staging), 4 GiB to spare
+    NEED=$(( (NVS + NST + 4) * 512 + 8192 + 4096 ))
+    AVAIL=$(awk '/MemAvailable/{print int($2 / 1024)}' /proc/meminfo)
+    [ -n "$AVAIL" ] && [ "$AVAIL" -ge "$NEED" ] || fail "the loads need ${NEED} MiB, MemAvailable is ${AVAIL:-?} MiB"
+    echo "loads: $LOADS   vsearch CPUs: $VS   other CPUs: $ST   MemAvailable ${AVAIL} MiB (needed ${NEED})"
+fi
+bg_start() {  # $1 load
+    BG=()
+    local c n=8
+    [ "${NST:-0}" -ge 8 ] || n=${NST:-0}
+    case "$1" in ram|both) taskset -c "$ST" timeout 1800 "$MBW" "$n" 0 > /dev/null 2>&1 & BG+=($!);; esac
+    case "$1" in cpu|both)
+        for c in ${VS//,/ }; do taskset -c "$c" timeout 1800 bash -c 'while :; do :; done' & BG+=($!); done;;
+    esac
+    case "$1" in max)
+        taskset -c "$ST" timeout 1800 "$MBW" "$NST" 0 > /dev/null 2>&1 & BG+=($!)
+        taskset -c "$VS" timeout 1800 "$MBW" "$NVS" 0 > /dev/null 2>&1 & BG+=($!);;
+    esac
+    [ "$1" = none ] || sleep 3  # membw's buffers filled, rate settled
+    bg_alive
+}
+bg_alive() {  # a load that died is not that load
+    local p
+    for p in "${BG[@]}"; do kill -0 "$p" 2>/dev/null || { echo "STOP: a background load process died"; return 1; }; done
+}
 # Every value must come from a command that succeeded: an empty result never counts as a pass.
 [ -e /dev/disk/by-partlabel/xmem-sn850x ] && [ -e /dev/disk/by-partlabel/xmem ] || fail "partition label missing"
 SN=$(basename "$(readlink -f /dev/disk/by-partlabel/xmem-sn850x)")
@@ -95,7 +142,7 @@ run() {  # $1 arm  $2 copy  $3 drives (1|2)  $4 rings  $5 depth  $6 warm  $7 bat
     shift 8
     local parts=$SN firsts=$F_SN
     [ "$nd" = 2 ] && parts=$SN,$XM firsts=$F_SN,$F_XM
-    sudo timeout 600 env $COMMON $MDATA VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_DEPTH="$depth" VSEARCH_WARM="$w" \
+    sudo timeout 600 "${PIN[@]}" env $COMMON $MDATA VSEARCH_COPY="$cp" VSEARCH_RINGS="$rings" VSEARCH_DEPTH="$depth" VSEARCH_WARM="$w" \
         VSEARCH_BATCHES="$n" "$@" XMEM_PART="$parts" VSEARCH_FIRSTS="$firsts" stdbuf -oL "$app" "$arm" "$F_SN" "$LEN" > "$log" 2>&1
 }
 IFS=';' read -r -a CFGA <<< "$CFGS"
@@ -218,21 +265,54 @@ if [ "$SKIP_A2" != 1 ]; then
     [ -z "$FULL" ] || rm -f "$FULL"
 fi
 
-echo "== B. ${#CFGA[@]} configurations, $REPS reps interleaved"
+[ -z "$LOADS" ] || PIN=(taskset -c "$VS")
+if [ -n "$LOADS" ]; then
+    echo "== B0. memory bandwidth left to vsearch's CPUs under each load (4-thread membw probe, 3 s)"
+    for load in $LOADS; do
+        bg_start "$load" || exit 1
+        taskset -c "$VS" "$MBW" 4 3 > "$OUT/probe-$load.mean" 2>/dev/null || { echo "STOP: the probe failed"; exit 1; }
+        bg_alive || exit 1
+        bg_stop
+        echo "$load: $(cat "$OUT/probe-$load.mean")"
+    done
+fi
+echo "== B. ${#CFGA[@]} configurations${LOADS:+ under each of: $LOADS}, $REPS reps interleaved"
 for rep in $(seq 1 "$REPS"); do
-    for c in "${CFGA[@]}"; do
+  for load in ${LOADS:--}; do  # "-": no LOADS
+    [ "$load" = - ] || bg_start "$load" || exit 1
+    for i in "${!CFGA[@]}"; do
+        [ "$load" = - ] || i=$(( (i + rep) % ${#CFGA[@]} ))  # the order rotates with the rep
+        c=${CFGA[$i]}
         set -- $c
         extra=("${@:6}")
         tag=$(IFS=,; echo "${extra[*]:-}" | sed 's/VSEARCH_//g')  # e.g. FETCH_THREADS=1024; empty: none
+        name="$1 $2 drives=$3 rings=$4 depth=$5 env=${tag:--}"
         L="$OUT/run-$1-$2-d$3-r$4-q$5${tag:+-$tag}-$rep.log"
+        if [ "$load" != - ]; then
+            L="${L%.log}-$load.log"
+            timeout 600 python3 "$REPO/apps/vsearch/opt/cpusample.py" "$app" "${L%.log}.cpu" &
+            SAMPLER=$!
+        fi
         run "$1" "$2" "$3" "$4" "$5" 5 100 "$L" "${extra[@]}"
+        if [ "$load" != - ]; then
+            # it ends with vsearch; if vsearch never started, the kill ends it
+            grep -q '^window_start_epoch' "$L" || kill "$SAMPLER" 2>/dev/null
+            wait "$SAMPLER" 2>/dev/null
+            bg_alive || exit 1
+        fi
         ok "$L" || exit 1
         got=$(grep '^summary' "$L" | awk '{print $25 "/" $26 " bad=" $27}')
         [ "$got" = "$RECALL bad=0" ] || { echo "STOP: recall $got, expected $RECALL bad=0 ($L)"; exit 1; }
-        grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4 depth=$5 env=${tag:--}" \
+        if [ "$load" != - ]; then
+            printf '%s\t%s\t%s\n' "$load" "$1 drives=$3 rings=$4 ${tag:--}" "$(basename "$L")" >> "$OUT/runs.txt"
+            name="$name,load=$load"
+        fi
+        grep '^summary' "$L" | awk -v a="$name" \
             '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27, $14, $16}' |
             tee -a "$OUT/b.txt"
     done
+    bg_stop
+  done
 done
 
 echo "== medians over $REPS reps"
@@ -249,6 +329,8 @@ for k in order:
     r = rows[k]; m = lambda i: st.median(float(x[i]) for x in r)
     print("%-62s %8.0f %7.2f %7.2f %6.2f %6.2f %6.2f %6.0f %8.0f %-13s %d(%d)" % (k, m(0), m(1), m(2), m(8), m(9), m(3), m(4), m(5), r[0][6], sum(int(x[7]) for x in r), len(r)))
 PY
+
+[ -z "$LOADS" ] || { echo "== busy host"; python3 "$REPO/apps/vsearch/opt/busyhost_report.py" "$OUT" | tee "$OUT/busyhost.txt"; }
 
 echo "== both copies again (nothing was written)"
 sudo cmp -n $LEN -i $F_SN:0 "/dev/$SN" "$SRC" && sudo cmp -n $LEN -i $F_XM:0 "/dev/$XM" "$SRC" && echo "both unchanged"
