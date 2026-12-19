@@ -25,6 +25,8 @@
 //      VSEARCH_COPY (pages; records: uring and cpuq copy one vector per distinct candidate instead of its page),
 //      VSEARCH_CHUNK (pages per staged copy, 1024), uring: VSEARCH_RINGS (1; rings, one thread each; VSEARCH_DEPTH is per
 //      ring), VSEARCH_IOPOLL (0), VSEARCH_SQPOLL (0), VSEARCH_FIXED (1: registered buffer; 0: plain reads),
+//      VSEARCH_DIRECT (1: O_DIRECT; 0: buffered reads through the page cache, readahead off), VSEARCH_URING_CACHE (0; 1:
+//      pipelined uring with a VRAM page cache as xcache's, opt/uring_cache.h),
 //      VSEARCH_WAVE (arbz: requests per wave, 512), VSEARCH_TOL (recall tie tolerance, 1e-5; recall.h),
 //      XMEM_QUEUES, XMEM_QID, XMEM_NVME, XMEM_DEV (a claim's node: gpu's queues, arb's pin), ARB_SOCK (arb: one socket per
 //      drive, in XMEM_PART's order), ARB_TENANT (0),
@@ -136,7 +138,8 @@ static std::unique_ptr<reader> make_reader(const setup& s, const layout& l, uint
     if (s.arm == "skip") return std::make_unique<skip_reader>(s.cap);
     if (s.arm == "uring") {
         uring_reader::knobs k{depth, unsigned(xmem::env_u64("VSEARCH_RINGS", 1, 1, 256)), xmem::env_u64("VSEARCH_IOPOLL", 0, 0, 1) == 1,
-                              xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1) == 1, xmem::env_u64("VSEARCH_FIXED", 1, 0, 1) == 1};
+                              xmem::env_u64("VSEARCH_SQPOLL", 0, 0, 1) == 1, xmem::env_u64("VSEARCH_FIXED", 1, 0, 1) == 1,
+                              xmem::env_u64("VSEARCH_DIRECT", 1, 0, 1) == 1};
         return std::make_unique<uring_reader>(s.dev, s.firsts, s.cap, k, chunk, how, l);
     }
     if (s.arm == "arb" || s.arm == "arbz") {
@@ -174,7 +177,7 @@ static bool verification_address_valid(uint64_t id, uint64_t offset, uint64_t nt
 // Up to 8 candidates spread over the batch: their vectors where the re-rank read them, against the drive; -1 when this
 // process may not read the partition (an unprivileged arb tenant).
 static int check(const int64_t* cand, const uint64_t* off, const char* base, place where,
-                 const setup& s, const layout& l, uint64_t ntotal, const plan& p)
+                 const setup& s, const layout& l, uint64_t ntotal, const plan& p, uint64_t used_bytes = 0)
 {
     std::vector<xmem::arbiter::FdGuard> fd;
     fd.reserve(s.dev.size());
@@ -188,7 +191,7 @@ static int check(const int64_t* cand, const uint64_t* off, const char* base, pla
     std::unique_ptr<char, decltype(&free)> page(static_cast<char*>(aligned_alloc(PAGE, PAGE)), &free);
     if (!page) throw std::runtime_error("check: host memory");
     std::vector<char> got(l.record);
-    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
+    const uint64_t used = used_bytes ? used_bytes : used_vector_bytes(where, l, ntotal, p);
     int bad = 0;
     unsigned seen = 0;
     for (size_t c = 0; c < s.cap && seen < 8; c += std::max<uint64_t>(1, s.cap / 8)) {
@@ -227,7 +230,8 @@ struct verification {
 };
 
 static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, const uint64_t* off,
-                         const char* base, place where, const setup& s, const layout& l, uint64_t ntotal, const plan& p)
+                         const char* base, place where, const setup& s, const layout& l, uint64_t ntotal, const plan& p,
+                         uint64_t used_bytes = 0)
 {
     if (s.arm == "skip") { v.skipped = "reader_does_not_load_vectors"; return; }
     if (v.skipped) return;
@@ -248,7 +252,7 @@ static void verify_batch(verification& v, bool exhaustive, const int64_t* cand, 
     // Derive the reference address from the packed file format and the original ID.
     // Use the actual rerank offset for the VRAM side, including each duplicate occurrence.
     const size_t record = size_t(l.dim) * sizeof(float), per_page = PAGE / record;
-    const uint64_t used = used_vector_bytes(where, l, ntotal, p);
+    const uint64_t used = used_bytes ? used_bytes : used_vector_bytes(where, l, ntotal, p);
     std::vector<char> expected(record), actual(record);
     const size_t stride = exhaustive ? 1 : std::max<uint64_t>(1, s.cap / 8);
     for (size_t c = 0, checks = 0; c < s.cap && (exhaustive || checks < 8); c += stride, ++checks) {
@@ -353,6 +357,7 @@ struct run_measurements {
     }
 };
 
+#include "opt/uring_cache.h"
 #include "pipeline_cuda.cuh"
 #include "opt/pipeline_gpu.cuh"
 #include "opt/xcache.cuh"
@@ -389,6 +394,8 @@ static int run(int argc, char** argv)
     const bool pipelined = depth == "2";
     if (pipelined && s.arm != "uring" && s.arm != "gpu" && s.arm != "xcache")
         throw std::runtime_error("VSEARCH_PIPELINE=2 requires the uring, gpu or xcache arm");
+    if (xmem::env_u64("VSEARCH_URING_CACHE", 0, 0, 1) == 1 && !(pipelined && s.arm == "uring"))
+        throw std::runtime_error("VSEARCH_URING_CACHE=1 needs the uring arm with VSEARCH_PIPELINE=2");
     if (const std::string file = xmem::env_str("VSEARCH_FILE"); !file.empty()) {  // no drive of our own: the arms that only read a file
         struct stat sb;
         if (s.arm != "vram" && s.arm != "uring" && s.arm != "skip") throw std::runtime_error("VSEARCH_FILE: arms vram, uring and skip only");

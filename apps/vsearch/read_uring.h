@@ -4,7 +4,9 @@
 // takes the submissions), registered buffer or plain reads (registration falls back to plain reads over RLIMIT_MEMLOCK).
 // Several drives: the replicated layout (pages.h drive_of), every drive's file registered in every ring. Reads only: each
 // drive opened O_RDONLY (O_EXCL: refused while mounted; a regular file is opened without it, O_EXCL without O_CREAT being
-// defined for block devices only).
+// defined for block devices only). direct = false (VSEARCH_DIRECT=0): buffered reads through the Linux page cache instead,
+// readahead off (a block device's default readahead would read 128 KiB per 4 KiB miss) and the files' cached pages
+// dropped at open, so every run starts cold.
 #pragma once
 #include <fcntl.h>
 #include <liburing.h>
@@ -32,7 +34,7 @@ namespace vsearch {
 
 class uring_reader : public reader {
 public:
-    struct knobs { unsigned depth = 256, rings = 1; bool iopoll = false, sqpoll = false, fixed = true; };
+    struct knobs { unsigned depth = 256, rings = 1; bool iopoll = false, sqpoll = false, fixed = true, direct = true; };
     struct read_bytes { uint64_t drive, host; };
     // devs: the drives (or one regular file); firsts: the range's first byte on each, the same order
     uring_reader(const std::vector<std::string>& devs, const std::vector<uint64_t>& firsts, size_t pages, const knobs& k, uint32_t chunk,
@@ -44,9 +46,11 @@ public:
         fd_.reserve(devs.size());
         fds.reserve(devs.size());
         for (const std::string& d : devs) {
-            const int f = open(d.c_str(), O_RDONLY | O_DIRECT | (is_block(d) ? O_EXCL : 0));
+            const int f = open(d.c_str(), O_RDONLY | (k.direct ? O_DIRECT : 0) | (is_block(d) ? O_EXCL : 0));
             if (f < 0) throw std::runtime_error("open " + d + " (O_EXCL): " + strerror(errno));
             fd_.emplace_back(f), fds.push_back(f);
+            if (!k.direct && (posix_fadvise(f, 0, 0, POSIX_FADV_DONTNEED) || posix_fadvise(f, 0, 0, POSIX_FADV_RANDOM)))
+                throw std::runtime_error("posix_fadvise " + d);
         }
         const iovec iov{st_.host(), pages * PAGE};
         for (unsigned r = 0; r < k.rings; r++) {

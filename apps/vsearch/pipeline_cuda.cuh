@@ -32,6 +32,7 @@ struct pipeline_batch {
         pages.slot.reserve(cap);
         pages.rank.reserve(cap);
         pages.order.reserve(cap);
+        reads.page.reserve(cap);
     }
 
     cudaStream_t runtime_stream() const { return reinterpret_cast<cudaStream_t>(stream.s); }
@@ -58,6 +59,8 @@ struct pipeline_batch {
     xmem::arbiter::StreamGuard stream;
     xmem::arbiter::EventGuard completion;
     plan pages;
+    plan reads;              // VSEARCH_URING_CACHE: the batch's pages not yet cached, read into read_to
+    char* read_to = nullptr;
     uring_coordinator::result read{};
     double start = 0, searched = 0, planned = 0, rerank_start = 0, finished = 0;
 };
@@ -72,7 +75,7 @@ public:
           second_(device_buffer<char>("pipeline second device staging allocation",
                                       s.cap * (where_ == place::pages ? PAGE : l.record))),
           slots_{{s.cap, cfg.batch * K, reader.destination()}, {s.cap, cfg.batch * K, second_.ptr}},
-          coordinator_(reader, context)
+          cache_(make_uring_cache(s, l, ntotal, where_)), coordinator_(reader, context)
     {
         if (!cfg_.dump_path.empty()) dump_.open(cfg_.dump_path, cfg_.warm, cfg_.batches, cfg_.batch, blocks_, cfg_.candidates, K);
     }
@@ -94,10 +97,10 @@ public:
         const auto& last = slots_[(cfg_.warm + cfg_.batches - 1) % 2];
         int bad = -1;
         if (cfg_.verify_mode == "sampled")
-            verify_batch(verified_, false, last.cand.ptr, last.off.ptr, last.destination,
-                         where_, s_, l_, ntotal_, last.pages);
+            verify_batch(verified_, false, last.cand.ptr, last.off.ptr, vectors(last),
+                         where_, s_, l_, ntotal_, last.pages, cached_bytes());
         if (cfg_.verify_mode.empty())
-            bad = check(last.cand.ptr, last.off.ptr, last.destination, where_, s_, l_, ntotal_, last.pages);
+            bad = check(last.cand.ptr, last.off.ptr, vectors(last), where_, s_, l_, ntotal_, last.pages, cached_bytes());
         return metrics_.finish(seconds, s_, where_, cfg_.batch, cfg_.candidates, cfg_.nprobe, true,
                                cfg_.verify_mode, verified_, bad, dump_);
     }
@@ -145,7 +148,8 @@ public:
         make_plan(batch.cand.ptr, s_.cap, ntotal_, l_, batch.pages);
         if (!batch.pages.page.empty() && batch.pages.page.back() >= s_.len / PAGE)
             throw std::logic_error("a page outside the range");
-        offsets(batch.pages, l_, where_, batch.off.ptr);
+        if (cache_) batch.read_to = cache_->admit(batch.pages, l_, batch.reads, batch.off.ptr);
+        else offsets(batch.pages, l_, where_, batch.off.ptr);
         check_rt(cudaMemcpyAsync(batch.d_off.ptr, batch.off.ptr, s_.cap * sizeof(uint64_t),
                                  cudaMemcpyHostToDevice, batch.runtime_stream()), "pipeline offsets to device");
         batch.record();
@@ -162,7 +166,8 @@ public:
     void read(batch_ticket ticket)
     {
         const auto& batch = slots_[ticket.slot];
-        coordinator_.start(ticket, batch.pages, batch.destination);
+        if (cache_) coordinator_.start(ticket, batch.reads, batch.read_to);
+        else coordinator_.start(ticket, batch.pages, batch.destination);
     }
 
     bool read_ready(batch_ticket ticket) { return coordinator_.collect(ticket, slots_[ticket.slot].read); }
@@ -175,7 +180,7 @@ public:
         const unsigned threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
         const auto stream = batch.runtime_stream();
         ::rerank<<<unsigned(cfg_.batch), threads, r * 13, stream>>>(device_query_block(ticket), l_.dim,
-            batch.d_cand.ptr, batch.d_off.ptr, batch.destination, unsigned(r), batch.d_top.ptr, batch.d_distances.ptr);
+            batch.d_cand.ptr, batch.d_off.ptr, vectors(batch), unsigned(r), batch.d_top.ptr, batch.d_distances.ptr);
         check_rt(cudaGetLastError(), "pipeline rerank launch");
         check_rt(cudaMemcpyAsync(batch.top.ptr, batch.d_top.ptr, cfg_.batch * K * sizeof(int64_t),
                                  cudaMemcpyDeviceToHost, stream), "pipeline result IDs to host");
@@ -198,8 +203,8 @@ public:
         const bool warm = ticket.id < cfg_.warm;
         const bool exhaustive = cfg_.verify_mode == "exhaustive";
         if (exhaustive)
-            verify_batch(verified_, true, batch.cand.ptr, batch.off.ptr, batch.destination,
-                         where_, s_, l_, ntotal_, batch.pages);
+            verify_batch(verified_, true, batch.cand.ptr, batch.off.ptr, vectors(batch),
+                         where_, s_, l_, ntotal_, batch.pages, cached_bytes());
         if (warm && !dump_) return;
         const score sum = collect_score(queries_, gt_, dump_, ticket.id, warm, cfg_.batch, cfg_.candidates,
                                         cfg_.tolerance, batch.cand.ptr, batch.top.ptr, batch.distances.ptr);
@@ -207,10 +212,14 @@ public:
         const double times[] = {batch.searched - batch.start, batch.planned - batch.searched,
                                 batch.read.elapsed_ms, batch.finished - batch.rerank_start};
         metrics_.record(ticket.id - cfg_.warm, ticket.arrival, batch.start, batch.finished, times,
-                        batch.pages.page.size(), batch.read.bytes.drive, batch.read.bytes.host, sum, cfg_.batch, true);
+                        (cache_ ? batch.reads : batch.pages).page.size(), batch.read.bytes.drive, batch.read.bytes.host, sum, cfg_.batch, true);
     }
 
 private:
+    // Where the re-rank finds a batch's vectors: the cache, or the batch's own slot.
+    const char* vectors(const pipeline_batch& b) const { return cache_ ? cache_->base() : b.destination; }
+    uint64_t cached_bytes() const { return cache_ ? cache_->bytes() : 0; }  // 0: the checks take the plan's extent
+
     const float* device_query_block(batch_ticket ticket) const
     {
         return d_queries_ + pipeline_query_block(ticket, blocks_) * cfg_.batch * l_.dim;
@@ -231,5 +240,6 @@ private:
     verification verified_;
     xmem::arbiter::RtDeviceMem<char> second_;
     pipeline_batch slots_[2];
+    std::unique_ptr<uring_page_cache> cache_;  // before the coordinator, so it outlives the reads into it
     uring_coordinator coordinator_;  // joined before any slot or destination is destroyed
 };
