@@ -3,9 +3,12 @@
 # (VSEARCH_FIRSTS), with no data written. Both copies are checked against the source file here first.
 #   DEEP10M  (default):    xmem-sn850x at 0 GiB (our copy), xmem at 8 GiB (the senior's copy)
 #   DEEP100M (DATASET=100M): xmem-sn850x at 8 GiB (our copy), xmem at 16 GiB (opt/copy100m_xmem.sh, 12/19)
+#   DATASET=20M|30M|40M|50M: the first 20-50M vectors of those same DEEP100M copies (nothing new on the drives), with Jessie's
+#                          index and truth of that size (docs/DATASET.md 2.1, 7). No E16 dump exists: A2 makes its
+#                          reference first (uring, one drive, V1, pages, as E16's for 100M).
 #   cd <repo root> && make -j"$(nproc)" vsearch build/bench/ssd && bash apps/vsearch/opt/twossd.sh
-# env: DATASET (10M | 100M), REF (E16 reference dump of that dataset; REF10 is the old name for 10M),
-#      OUT (/dev/shm/two, /dev/shm/two100), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M),
+# env: DATASET (10M | 20M | 30M | 40M | 50M | 100M), REF (E16 reference dump of that dataset; REF10 is the old name for 10M),
+#      OUT (/dev/shm/two, two100, two30M ...), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M ...),
 #      CFGS (B's configurations, ";"-separated "arm copy drives rings depth [VAR=value ...]"; depth is VSEARCH_DEPTH, per
 #      ring for uring, unused by xcache; the optional VAR=value are passed to that configuration's runs, only
 #      VSEARCH_FETCH_THREADS, VSEARCH_FETCH_BLOCK (numbers), VSEARCH_FETCH_OVERLAP (0 | 2 | 3) or VSEARCH_READ_PRIORITY
@@ -34,14 +37,24 @@ case "$DATASET" in
       F_XM=8589934592  # xmem: the senior's copy at 8 GiB (README: ~/sky, 8 - 12), read only
       REF=${REF:-${REF10:-$HOME/apple/logs/e16-dump-10M-vram-V1-pages.tsv}}
       IDX=$D/deep10M.ivf65536_pq32.faissindex; Q=$D/query.public.10K.fbin; GT=$D/gt10M-top100.bin
+      RECALL=0.9582/0.9583
       OUT=${OUT:-/dev/shm/two}; LOGS=${LOGS:-twossd};;
+20M|30M|40M|50M)
+      N=${DATASET%M}000000; SRC=$R/packed/data; LEN=$((N / 10 * 4096))  # 10 vectors per 4 KiB page
+      F_SN=8589934592; F_XM=17179869184  # the starts of the DEEP100M copies below
+      REF=${REF:-}                       # empty: made in A2
+      IDX=$R/index-$N/data; Q=$R/queries/data; GT=$R/truth-$N/data
+      # ID / tie recall that Jessie measured (docs/EXPERIMENTS.md 15, E13: the same 100 batches, R and nprobe)
+      case "$DATASET" in 20M) RECALL=0.9613/0.9615;; 30M) RECALL=0.9655/0.9657;; 40M) RECALL=0.9673/0.9674;; 50M) RECALL=0.9689/0.9691;; esac
+      OUT=${OUT:-/dev/shm/two$DATASET}; LOGS=${LOGS:-twossd-$DATASET};;
 100M) SRC=$R/packed/data; LEN=40960000000
       F_SN=8589934592   # xmem-sn850x: our copy at 8 GiB (README: apple, 8 - 48)
       F_XM=17179869184  # xmem: our copy at 16 GiB (opt/copy100m_xmem.sh; README 16 - 55), read only here
       REF=${REF:-$HOME/apple/logs/e16-dump-100M-uring-V1-pages.tsv}
       IDX=$R/index-100000000/data; Q=$R/queries/data; GT=$R/truth-100000000/data
+      RECALL=0.9725/0.9732
       OUT=${OUT:-/dev/shm/two100}; LOGS=${LOGS:-twossd-100M};;
-*)    echo "STOP: DATASET must be 10M or 100M"; exit 1;;
+*)    echo "STOP: DATASET must be 10M, 20M, 30M, 40M, 50M or 100M"; exit 1;;
 esac
 MDATA="VSEARCH_INDEX=$IDX VSEARCH_QUERIES=$Q VSEARCH_GT=$GT"
 REPS=${REPS:-3}
@@ -54,7 +67,7 @@ cleanup() { [ "$LOCKED" = 1 ] && rmdir "$LOCK" && echo "lock released"; LOCKED=0
 trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
-for f in "$app" "$ssd" "$CMP" "$REF" "$SRC" "$IDX" "$Q" "$GT"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
+for f in "$app" "$ssd" "$CMP" ${REF:+"$REF"} "$SRC" "$IDX" "$Q" "$GT"; do [ -e "$f" ] || { echo "STOP: missing $f"; exit 1; }; done
 fail() { echo "STOP: $*"; exit 1; }
 # Every value must come from a command that succeeded: an empty result never counts as a pass.
 [ -e /dev/disk/by-partlabel/xmem-sn850x ] && [ -e /dev/disk/by-partlabel/xmem ] || fail "partition label missing"
@@ -67,7 +80,7 @@ ROOTS=$(lsblk -s -nro NAME,TYPE "$RSRC" | awk '$2=="disk"{print $1}') || fail "l
 SNMNT=$(lsblk -nro MOUNTPOINT "/dev/$SNK") || fail "lsblk mount points of $SNK"
 XMMNT=$(lsblk -nro MOUNTPOINT "/dev/$XM") || fail "lsblk mount point of $XM"
 SNMNT=$(echo "$SNMNT" | tr -d '[:space:]'); XMMNT=$(echo "$XMMNT" | tr -d '[:space:]')
-echo "dataset: $DATASET   copies: xmem-sn850x at $F_SN, xmem at $F_XM, $LEN B each   reference: $REF"
+echo "dataset: $DATASET   copies: xmem-sn850x at $F_SN, xmem at $F_XM, $LEN B each   reference: ${REF:-made in A2}"
 echo "xmem-sn850x=$SN (drive $SNK, mounts [$SNMNT])   xmem=$XM (drive $XMK, partition mounted [$XMMNT])   root on [$(echo $ROOTS)]"
 for v in SN XM SNK XMK ROOTS; do [ -n "${!v}" ] || fail "$v is empty"; done
 [ -b "/dev/$SNK" ] && [ -b "/dev/$XMK" ] || fail "drives are not block devices"
@@ -143,6 +156,12 @@ else
 fi
 
 if [ "$SKIP_A2" != 1 ]; then
+    if [ -z "$REF" ]; then
+        REF="$OUT/ref-uring-V1-pages.tsv"
+        run uring pages 1 1 256 2 10 "${REF%.tsv}.log" VSEARCH_PIPELINE=1 VSEARCH_RESULT_DUMP="$REF"  # the later value wins
+        ok "${REF%.tsv}.log" || exit 1
+        sudo chown "$USER:$USER" "$REF"
+    fi
     echo "== A2. exact comparison against $REF (one drive: this build unchanged; two drives: VSEARCH_FIRSTS)"
     for cfg in "uring records 1" "xcache pages 1" "uring records 2" "xcache pages 2"; do
         set -- $cfg
@@ -208,6 +227,8 @@ for rep in $(seq 1 "$REPS"); do
         L="$OUT/run-$1-$2-d$3-r$4-q$5${tag:+-$tag}-$rep.log"
         run "$1" "$2" "$3" "$4" "$5" 5 100 "$L" "${extra[@]}"
         ok "$L" || exit 1
+        got=$(grep '^summary' "$L" | awk '{print $25 "/" $26 " bad=" $27}')
+        [ "$got" = "$RECALL bad=0" ] || { echo "STOP: recall $got, expected $RECALL bad=0 ($L)"; exit 1; }
         grep '^summary' "$L" | awk -v a="$1 $2 drives=$3 rings=$4 depth=$5 env=${tag:--}" \
             '{print a, $10, $11, $12, $18, $22, $24, $25 "/" $26, $27, $14, $16}' |
             tee -a "$OUT/b.txt"
