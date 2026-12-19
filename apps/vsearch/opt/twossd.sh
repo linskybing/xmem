@@ -8,8 +8,9 @@
 #      OUT (/dev/shm/two, /dev/shm/two100), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M),
 #      CFGS (B's configurations, ";"-separated "arm copy drives rings depth [VAR=value ...]"; depth is VSEARCH_DEPTH, per
 #      ring for uring, unused by xcache; the optional VAR=value are passed to that configuration's runs, only
-#      VSEARCH_FETCH_THREADS, VSEARCH_FETCH_BLOCK (numbers) or VSEARCH_READ_PRIORITY (high | normal)), SKIP_A2 (1: no
-#      exact comparison; else the four standard runs and every CFGS entry with VAR=value are compared). An entry whose
+#      VSEARCH_FETCH_THREADS, VSEARCH_FETCH_BLOCK (numbers), VSEARCH_FETCH_OVERLAP (0 | 2 | 3) or VSEARCH_READ_PRIORITY
+#      (high | normal)), SKIP_A2 (1: no exact comparison; else the four standard runs and every CFGS entry with VAR=value
+#      are compared, and in A3 every entry with VSEARCH_FETCH_OVERLAP over all 105 batches, against uring on one drive). An entry whose
 #      VSEARCH_FETCH_BLOCK the kernel does not allow is dropped in A2. A1 runs whenever a GPU-issued read will touch the
 #      xmem drive.
 #
@@ -90,8 +91,8 @@ for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth [VAR=value ...]"
     [ $# -ge 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
         { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth [VAR=value ...])"; exit 1; }
     for e in "${@:6}"; do
-        [[ "$e" =~ ^(VSEARCH_FETCH_(THREADS|BLOCK)=[0-9]+|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
-            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N, VSEARCH_FETCH_BLOCK=N or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
+        [[ "$e" =~ ^(VSEARCH_FETCH_(THREADS|BLOCK)=[0-9]+|VSEARCH_FETCH_OVERLAP=[023]|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
+            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N, VSEARCH_FETCH_BLOCK=N, VSEARCH_FETCH_OVERLAP=0|2|3 or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
     done
     [ "$1" = gpu ] && [ "$3" = 2 ] && { echo "STOP: the gpu arm reads one drive"; exit 1; }
 done
@@ -172,6 +173,30 @@ if [ "$SKIP_A2" != 1 ]; then
         KEEP+=("$c")
     done
     CFGA=("${KEEP[@]}")
+
+    FULL=""  # A3: the batches of B (5 + 100), every candidate, result ID and distance bit
+    for c in "${CFGA[@]}"; do
+        [[ "$c" =~ VSEARCH_FETCH_OVERLAP=[23] ]] || continue
+        if [ -z "$FULL" ]; then
+            echo "== A3. overlapping fetches: all 105 batches against uring on one drive"
+            FULL="$OUT/full-uring.tsv"
+            run uring records 1 1 256 5 100 "${FULL%.tsv}.log" VSEARCH_RESULT_DUMP="$FULL"
+            ok "${FULL%.tsv}.log" || exit 1
+            sudo chown "$USER:$USER" "$FULL"
+        fi
+        set -- $c
+        extra=("${@:6}")
+        tag=$(IFS=,; echo "${extra[*]}" | sed 's/VSEARCH_//g')
+        T="$OUT/full-$1-$2-d$3-$tag.tsv"
+        run "$1" "$2" "$3" "$4" "$5" 5 100 "${T%.tsv}.log" "${extra[@]}" VSEARCH_RESULT_DUMP="$T"
+        ok "${T%.tsv}.log" || exit 1
+        grep -q 'fetch_overlap=[23]' "${T%.tsv}.log" || { echo "STOP: $tag did not overlap (old build?)"; exit 1; }
+        sudo chown "$USER:$USER" "$T"
+        python3 "$CMP" "$FULL" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $tag differs, see ${T%.tsv}.cmp"; exit 1; }
+        echo "$1 on $3 drive(s) $tag, 105 batches: identical ($(tail -1 "${T%.tsv}.cmp"))"
+        rm -f "$T"
+    done
+    [ -z "$FULL" ] || rm -f "$FULL"
 fi
 
 echo "== B. ${#CFGA[@]} configurations, $REPS reps interleaved"
