@@ -8,7 +8,10 @@
 #      OUT (/dev/shm/two, /dev/shm/two100), REPS (3), LOGS (copy to ~/apple/logs/LOGS; twossd, twossd-100M),
 #      CFGS (B's configurations, ";"-separated "arm copy drives rings depth [VAR=value ...]"; depth is VSEARCH_DEPTH, per
 #      ring for uring, unused by xcache; the optional VAR=value are passed to that configuration's runs, only
-#      VSEARCH_FETCH_THREADS (a number) or VSEARCH_READ_PRIORITY (high | normal)), SKIP_A2 (1: no exact comparison). A1 runs whenever a GPU-issued read will touch the xmem drive.
+#      VSEARCH_FETCH_THREADS, VSEARCH_FETCH_BLOCK (numbers) or VSEARCH_READ_PRIORITY (high | normal)), SKIP_A2 (1: no
+#      exact comparison; else the four standard runs and every CFGS entry with VAR=value are compared). An entry whose
+#      VSEARCH_FETCH_BLOCK the kernel does not allow is dropped in A2. A1 runs whenever a GPU-issued read will touch the
+#      xmem drive.
 #
 # The xmem partition shares its drive with /. ~/README.md: "never on xmem" for GPU-issued I/O (a hung controller takes
 # the system down). The senior allowed two SSDs on 12/18; this script runs GPU-issued reads there only after the
@@ -87,8 +90,8 @@ for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth [VAR=value ...]"
     [ $# -ge 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
         { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth [VAR=value ...])"; exit 1; }
     for e in "${@:6}"; do
-        [[ "$e" =~ ^(VSEARCH_FETCH_THREADS=[0-9]+|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
-            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
+        [[ "$e" =~ ^(VSEARCH_FETCH_(THREADS|BLOCK)=[0-9]+|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
+            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N, VSEARCH_FETCH_BLOCK=N or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
     done
     [ "$1" = gpu ] && [ "$3" = 2 ] && { echo "STOP: the gpu arm reads one drive"; exit 1; }
 done
@@ -149,6 +152,26 @@ if [ "$SKIP_A2" != 1 ]; then
         python3 "$CMP" "$REF" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $1 on $3 drive(s) differs, see ${T%.tsv}.cmp"; exit 1; }
         echo "$1 on $3 drive(s): identical ($(tail -1 "${T%.tsv}.cmp"))"
     done
+    KEEP=()
+    for c in "${CFGA[@]}"; do  # the entries with their own settings, compared with those settings
+        set -- $c
+        [ $# -gt 5 ] || { KEEP+=("$c"); continue; }
+        extra=("${@:6}")
+        tag=$(IFS=,; echo "${extra[*]}" | sed 's/VSEARCH_//g')
+        T="$OUT/a-$1-$2-d$3-r$4-q$5-$tag.tsv"
+        run "$1" "$2" "$3" "$4" "$5" 2 10 "${T%.tsv}.log" "${extra[@]}" VSEARCH_RESULT_DUMP="$T"
+        if grep -q 'VSEARCH_FETCH_BLOCK too large' "${T%.tsv}.log"; then
+            echo "$1 on $3 drive(s) $tag: DROPPED, $(grep -o 'this kernel allows.*' "${T%.tsv}.log")"
+            live || exit 1
+            continue
+        fi
+        ok "${T%.tsv}.log" || exit 1
+        sudo chown "$USER:$USER" "$T"
+        python3 "$CMP" "$REF" "$T" > "${T%.tsv}.cmp" 2>&1 || { echo "STOP: $tag differs, see ${T%.tsv}.cmp"; exit 1; }
+        echo "$1 on $3 drive(s) $tag: identical ($(tail -1 "${T%.tsv}.cmp"))"
+        KEEP+=("$c")
+    done
+    CFGA=("${KEEP[@]}")
 fi
 
 echo "== B. ${#CFGA[@]} configurations, $REPS reps interleaved"
