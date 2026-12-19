@@ -33,7 +33,7 @@
 | v19 | `c5bb2a1` | `xmem-opt-v19.bundle`（`17eba1d9b699`） | `VSEARCH_FETCH_BLOCK`；A2 也比對帶參數的設定 | 已量測（block 大小無幫助；fetch 1024 重現 +3.6%） |
 | v20 | `9c44818` | `xmem-opt-v20.bundle` | xcache V2：`VSEARCH_FETCH_OVERLAP=2\|3`（各批 fetch 可重疊，預設 0 = 關）；`twossd.sh` 加 A3（105 批逐筆比對）；`opt/test_overlap.sh`（排程的模擬測試） | 已量測（10M 兩顆 SSD）：重疊 3 批 +8.4%（p50 +33%），重疊 2 批 −5.3% |
 | v21 | `844fed4` | `xmem-opt-v21.bundle` | `twossd.sh` 加 `DATASET=20M\|30M\|40M\|50M`：讀兩顆碟上 100M 副本的前段（不寫資料），用 Jessie 的 index 與 ground truth；recall 跟 E13 不同就停 | 已量測（兩顆 SSD，xcache 對 uring 4 ring）：30M +11.8%、40M +8.9%、50M +7.3%；重疊 3 批 +24.3% / +20.6% / +15.3% |
-| v22 | （本版） | `xmem-opt-v22.bundle` | `twossd.sh` 加 `LOADS="none ram cpu both max"`：忙碌主機實驗（背景搶 RAM 頻寬、搶 vsearch 的 CPU、或兩者），兩顆 SSD；`cpusample.py` 量 vsearch 測量區間內的 CPU 時間與等 CPU 的時間；`busyhost_report.py` 出表。不設 `LOADS` 時行為不變；vsearch 程式沒改 | 腳本用假環境測過；尚未量測 |
+| v22 | `cb6e54f` | `xmem-opt-v22.bundle` | `twossd.sh` 加 `LOADS="none ram cpu both max"`：忙碌主機實驗（背景搶 RAM 頻寬、搶 vsearch 的 CPU、或兩者），兩顆 SSD；`cpusample.py` 量 vsearch 測量區間內的 CPU 時間與等 CPU 的時間；`busyhost_report.py` 出表。不設 `LOADS` 時行為不變；vsearch 程式沒改 | 已量測（10M、30M）：搶 CPU 時 uring −57% / −62%，xcache −37% / −30%；每查詢 CPU 時間少 67% / 61% |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
@@ -636,6 +636,49 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - 重疊 2 批變慢的推測：只有兩份緩衝區，第 k+2 批的 search 要等第 k 批全部結束，而兩批同時讀又讓每批的讀取變長；每批間隔約為（search + read）/ 2 =（2.81 + 4.45）/ 2 ≈ 3.6 ms，跟實測 3.86 ms 接近。未另外驗證。
 - 只測了 10M 兩顆碟；`read` 的算法跟其他版本不同，不列入比較。
 
+### 30M、40M、50M（v21 `844fed4`；3 輪中位數；12/19）
+
+方法：`DATASET=30M|40M|50M bash opt/twossd.sh`。原始資料：sky-desktop `~/apple/logs/twossd-30M/`、`twossd-40M/`、`twossd-50M/`。A0–A3 一致，recall 跟 E13 相同，`bad=0`。
+
+| 資料 | 1 SSD uring | 1 SSD xcache | 2 SSD uring 4 ring | 2 SSD xcache | 2 SSD 重疊 3 批 | 頁／批 uring → xcache |
+|---|---|---|---|---|---|---|
+| 30M | 12,175 | 13,938（+14.5%） | 22,876 | 25,566（+11.8%） | 28,446（+24.3%） | 5,994 → 5,090 |
+| 40M | 12,181 | 13,569（+11.4%） | 22,856 | 24,892（+8.9%） | 27,565（+20.6%） | 5,995 → 5,234 |
+| 50M | 12,170 | 13,371（+9.9%） | 22,954 | 24,638（+7.3%） | 26,465（+15.3%） | 5,996 → 5,320 |
+
+- 差距隨資料變大而縮小：批次之間重用的頁變少、search 變久。快取（1,048,576 格）在這些執行中沒有滿過，不是容量問題。
+- 重疊 3 批有 3 批在飛，uring 是 2 批。
+
+### 忙碌主機：搶 RAM 頻寬與 CPU（v22 `cb6e54f`；10M、30M；兩顆 SSD；3 輪中位數；12/19）
+
+方法：`DATASET=10M|30M LOADS="none ram cpu both max" bash opt/twossd.sh`。vsearch 固定在實體核心 0–3（CPU 0–3、8–11）。`ram`：其他 8 顆 CPU 跑 membw；`cpu`：vsearch 每顆 CPU 一個空迴圈；`both`：兩者；`max`：16 顆 CPU 都跑 membw。uring Records 4 ring 深度 256、xcache fetch 2048、重疊 3 批 fetch 1024。A0 前後一致、A1 0 錯誤、A2／A3 逐筆一致、90 次執行 recall 正確且 `bad=0`。原始資料：sky-desktop `~/apple/logs/twossd-busy/`、`twossd-30M-busy/`。
+
+10M（後三欄依序為 uring / xcache / 重疊 3 批）：
+
+| 壓力 | probe GB/s | uring | xcache | 重疊 3 批 | xcache 對 uring | p50 ms | CPU 秒／萬查詢 | 等 CPU 秒／萬查詢 |
+|---|---|---|---|---|---|---|---|---|
+| `none` | 39.0 | 22,360 | 29,158 | 32,204 | +30.4% | 8.85 / 6.67 / 8.61 | 1.049 / 0.342 / 0.310 | 0.001 / 0.000 / 0.000 |
+| `ram` | 13.8 | 21,912（−2.0%） | 29,176（+0.1%） | 32,079（−0.4%） | +33.2% | 9.03 / 6.53 / 8.91 | 1.188 / 0.341 / 0.311 | 0.004 / 0.000 / 0.000 |
+| `cpu` | 34.8 | 9,607（−57.0%） | 18,356（−37.0%） | 24,815（−22.9%） | +91.1% | 19.92 / 11.20 / 11.24 | 0.746 / 0.271 / 0.203 | 1.288 / 0.273 / 0.200 |
+| `both` | 8.0 | 10,274（−54.1%） | 18,410（−36.9%） | 24,794（−23.0%） | +79.2% | 19.65 / 11.15 / 11.27 | 0.941 / 0.272 / 0.202 | 1.450 / 0.270 / 0.202 |
+| `max` | 6.7 | 5,590（−75.0%） | 24,562（−15.8%） | 32,015（−0.6%） | +339.4% | 35.39 / 6.92 / 8.77 | 2.754 / 0.330 / 0.307 | 2.697 / 0.077 / 0.003 |
+
+30M（後三欄依序為 uring / xcache / 重疊 3 批）：
+
+| 壓力 | probe GB/s | uring | xcache | 重疊 3 批 | xcache 對 uring | p50 ms | CPU 秒／萬查詢 | 等 CPU 秒／萬查詢 |
+|---|---|---|---|---|---|---|---|---|
+| `none` | 38.9 | 22,905 | 25,483 | 28,496 | +11.3% | 8.66 / 7.82 / 10.24 | 1.016 / 0.392 / 0.350 | 0.001 / 0.000 / 0.000 |
+| `ram` | 13.8 | 22,378（−2.3%） | 25,619（+0.5%） | 28,392（−0.4%） | +14.5% | 8.81 / 7.82 / 10.41 | 1.179 / 0.390 / 0.352 | 0.006 / 0.000 / 0.000 |
+| `cpu` | 32.7 | 8,788（−61.6%） | 17,805（−30.1%） | 17,882（−37.2%） | +102.6% | 19.95 / 11.21 / 16.83 | 0.771 / 0.280 / 0.279 | 1.418 / 0.282 / 0.282 |
+| `both` | 7.9 | 10,340（−54.9%） | 17,853（−29.9%） | 18,295（−35.8%） | +72.7% | 19.66 / 11.17 / 16.79 | 0.874 / 0.280 / 0.273 | 1.372 / 0.281 / 0.276 |
+| `max` | 7.2 | 5,508（−76.0%） | 20,765（−18.5%） | 25,088（−12.0%） | +277.0% | 37.17 / 8.41 / 10.85 | 2.869 / 0.329 / 0.309 | 2.600 / 0.153 / 0.101 |
+
+- 只搶 RAM 頻寬：uring −2%，xcache 不變。搶 CPU：uring −57% / −62%，xcache −37% / −30%。弱點在 CPU 排程，不在 RAM 頻寬（`cpu` 時 probe 還有 33–35 GB/s）。
+- 無壓力時每個查詢的 CPU 時間，xcache 比 uring 少 67%（10M）、61%（30M）；換算 uring 約 2.3 顆 CPU、xcache 約 1.0 顆。算法見 `busyhost_report.py` 開頭（`/proc` 的 schedstat，只算測量區間，不含中斷等執行緒外的工作）。
+- `max` 時 10M 的 probe 6.7 GB/s 略低於 uring 全速的需求（313,998 B × 22,360 ≈ 7.0 GB/s），但 uring 實際只用約 1.8 GB/s，所以不能只歸因於頻寬。
+- xcache 也受 CPU 影響：每批仍要由 CPU 啟動 kernel。30M `cpu` 時重疊 3 批沒有好處（17,882 對 17,805，p50 16.83 對 11.21）。
+- 限制：`max` 波動大（10M uring 5,521–7,634、xcache 23,014–28,059）；`max` 時 xcache 比 `cpu` 時快，等 CPU 的時間也較短，原因未查；uring 沒有在壓力下重新調 ring 數；vsearch 有固定 CPU，絕對值不要跟其他節比。
+
 ### 兩顆 SSD：100M 的 fetch 執行緒數與 block 大小（v18 `23da68e`、v19 `c5bb2a1`；各 3 輪中位數；12/19）
 
 問題：上一節的 xcache 把 search 拖慢約 0.23 ms，是不是 fetch kernel 跟 FAISS 搶 GPU？`twossd.sh` 的每組設定可另帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_FETCH_BLOCK`（每個 block 幾條執行緒，v19 新增，預設 128）。原始資料：sky-desktop `~/apple/logs/twossd-100M-ft/`（第一次）、`twossd-100M-fb/`（第二次）。
@@ -708,6 +751,8 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 | `~/apple/logs/twossd/`、`twossd-sep/`、`twossd-sep2/` | 兩顆 SSD 10M（12/18） |
 | `~/apple/logs/twossd-100M/` | 兩顆 SSD 100M（12/19） |
 | `~/apple/logs/twossd-100M-ft/`、`twossd-100M-fb/` | 兩顆 SSD 100M：fetch 執行緒數、block 大小（12/19） |
+| `~/apple/logs/twossd-30M/`、`twossd-40M/`、`twossd-50M/` | 30M–50M，一顆與兩顆 SSD（12/19） |
+| `~/apple/logs/twossd-busy/`、`twossd-30M-busy/` | 忙碌主機 10M、30M（12/19） |
 | `~/apple/copy100m-check.txt`、`copy100m-write.txt` | 100M 寫入 `xmem` 的檢查與寫入輸出 |
 
 ### 建議 profile 的重點
@@ -750,7 +795,7 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - [x] nsys timeline（v5）：互搶證實；fetch 已在 SSD 極限；每批 SSD 閒置 0.28 ms → v6 修正。
 - [x] v6 量測（10M、100M），並用 nsys 確認空檔變小（v6 兩輪；空檔 0.281 → 0.242 ms；v7 已完整重測）。
 - [x] 實驗 log 從 `/dev/shm` 複製到 `~/apple/logs`（11 個結果摘要 `.txt`、131 個單次 `.log`，共 1.5 MB）；nsys 錄影在 `~/apple/prof`。
-- [ ] （交給 lch）量每種版本的 CPU 時間（user + sys），佐證 xmem 省下的 CPU；見「給 profile 的人」的建議重點。
+- [x] 量 CPU 時間：uring 與 xcache，10M、30M 兩顆 SSD（v22，見「忙碌主機」）；user / sys 沒有分開。
 - [ ] 資料依 IVF 叢集重排（減少每批頁數；會一起改善 uring，屬共同優化；工作量大）。
 - [ ] 給 lch 的交接：怎麼跑、哪些版本、要 profile 什麼（host_bytes、CPU 使用率、PCIe 流量）。
 - [ ] 問學長：他 `xmem` 分割區 16–55 GiB 的「100M」是什麼資料。
