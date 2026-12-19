@@ -31,6 +31,7 @@
 | v16–v17 | `c6a19dd`、`1564b78` | `xmem-opt-v17.bundle`（`9ccf7a4c0ad4`） | `copy100m_xmem.sh`（有保護的 100M 複製到 `xmem` 16 GiB）、`twossd.sh` 加 `DATASET=100M`；v17 修正護欄雜湊檢查 | 已量測（100M 兩顆 SSD） |
 | v18 | `23da68e` | `xmem-opt-v18.bundle`（`75b1432ee038`） | `twossd.sh` 每組設定可帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_READ_PRIORITY`；表格加 search、pages | 已量測（fetch 1024 +3.4%） |
 | v19 | `c5bb2a1` | `xmem-opt-v19.bundle`（`17eba1d9b699`） | `VSEARCH_FETCH_BLOCK`；A2 也比對帶參數的設定 | 已量測（block 大小無幫助；fetch 1024 重現 +3.6%） |
+| v20 | `9c44818` | `xmem-opt-v20.bundle` | xcache V2：`VSEARCH_FETCH_OVERLAP=2\|3`（各批 fetch 可重疊，預設 0 = 關）；`twossd.sh` 加 A3（105 批逐筆比對）；`opt/test_overlap.sh`（排程的模擬測試） | 模擬測試通過；尚未在 sky-desktop 編譯或量測 |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
@@ -582,6 +583,36 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - 10M 兩顆碟時 search 約 2.9 ms，仍受讀取限制，所以 xcache 領先 28.8%（上一節）；100M 的 search 比較重。
 - QPS 相同，但成本不同：uring 用 4 條 CPU 執行緒，主機記憶體流量約 20,324 × 314,790 ≈ 6.4 GB/s（邏輯值）；xcache 兩者都是 0。
 - 這次 `xmem` 在 100M 範圍上的 IOPS（depth 504 = 847K）比 10M 範圍（744K）高，原因未查。
+
+### 兩顆 SSD：10M 的 fetch 執行緒數與 timeline（v19 `c5bb2a1`；3 輪中位數；12/19）
+
+目的：10M 兩顆碟時 xcache 只用到約 80% 的 SSD 上限，找剩下的空間在哪。原始資料：sky-desktop `~/apple/logs/twossd-10M-ft/`、`~/apple/prof/10m2.FWRWdS/`（nsys）。
+
+| 設定 | QPS | 相對 uring | search | p50 | p99 | read |
+|---|---|---|---|---|---|---|
+| uring Records 4 ring | 21,329 | — | 2.74 | 9.19 | 10.51 | 4.56 |
+| xcache fetch 1024 | 27,122 | +27.2% | 2.82 | 7.13 | 10.34 | 3.66 |
+| xcache fetch 1536 | 27,699 | +29.9% | 2.85 | 6.99 | 9.74 | 3.62 |
+| **xcache fetch 2048（預設）** | **27,521** | **+29.0%** | 2.92 | 7.12 | 9.79 | 3.63 |
+| xcache fetch 3072 | 26,723 | +25.3% | 3.48 | 7.09 | 9.63 | 3.96 |
+| xcache fetch 4096 | 21,211 | −0.6% | 4.74 | 9.53 | 11.32 | 5.25 |
+
+正確性：A0 前後整份一致、A1 0 錯誤、A2 全部逐筆一致、recall 0.9582/0.9583、`bad=0`。
+
+- 1024–2048 沒有明顯差別（1536 對 2048 只差 0.6%，三輪互有高低），預設維持 2048；3072 以上 search 被拖慢，QPS 下降。
+- nsys（各 1 次，95 批；中位數）：
+
+| 每批 | fetch 1024 | fetch 2048 |
+|---|---|---|
+| fetch | 3.271 ms | 3.264 ms |
+| fetch → rerank 空隙 | 0.009 ms | 0.009 ms |
+| rerank | 0.059 ms | 0.060 ms |
+| rerank → 下一批 fetch 空隙 | 0.026 ms | 0.026 ms |
+| **search 已算完、fetch 還沒開始** | **0.512 ms** | **0.432 ms** |
+
+- kernel 交接共約 0.1 ms，沒有什麼可省；可用的空間是「下一批已經算好，卻在等上一批讀完」。
+- fetch 比 SSD 全速（4,120 頁約 2.84 ms）多出的時間是每批收尾還是 warp 內互等，nsys 分不出來。
+- 對策（v20，尚未量測）：`VSEARCH_FETCH_OVERLAP=2|3`，自己這批的 search 一算完就開始讀，不等上一批。每批有自己的 stream、緩衝區與 event；快取共用，兩批都缺的頁只讀一次。只支援兩步驟路徑（GeForce）；重疊時每批的頁數是近似值，總和仍正確；`read` 改為 GPU 上的時間，不能跟其他版本的 `read` 直接比。
 
 ### 兩顆 SSD：100M 的 fetch 執行緒數與 block 大小（v18 `23da68e`、v19 `c5bb2a1`；各 3 輪中位數；12/19）
 
