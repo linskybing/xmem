@@ -29,6 +29,8 @@
 | v14 | `ba12f0a` | `xmem-opt-v14.bundle`（`9fff0833286d`） | `twossd.sh` 可設定 `CFGS`（每組含深度）、`SKIP_A2` | 已量測（uring 深度與 ring 數） |
 | v15 | `e295218` | `xmem-opt-v15.bundle`（`8c63ba27e9d7`） | `mempressure.sh` 加 `DATASET=100M` | 已量測（100M 記憶體壓力） |
 | v16–v17 | `c6a19dd`、`1564b78` | `xmem-opt-v17.bundle`（`9ccf7a4c0ad4`） | `copy100m_xmem.sh`（有保護的 100M 複製到 `xmem` 16 GiB）、`twossd.sh` 加 `DATASET=100M`；v17 修正護欄雜湊檢查 | 已量測（100M 兩顆 SSD） |
+| v18 | `23da68e` | `xmem-opt-v18.bundle`（`75b1432ee038`） | `twossd.sh` 每組設定可帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_READ_PRIORITY`；表格加 search、pages | 已量測（fetch 1024 +3.4%） |
+| v19 | `c5bb2a1` | `xmem-opt-v19.bundle`（`17eba1d9b699`） | `VSEARCH_FETCH_BLOCK`；A2 也比對帶參數的設定 | 已量測（block 大小無幫助；fetch 1024 重現 +3.6%） |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
@@ -581,6 +583,37 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - QPS 相同，但成本不同：uring 用 4 條 CPU 執行緒，主機記憶體流量約 20,324 × 314,790 ≈ 6.4 GB/s（邏輯值）；xcache 兩者都是 0。
 - 這次 `xmem` 在 100M 範圍上的 IOPS（depth 504 = 847K）比 10M 範圍（744K）高，原因未查。
 
+### 兩顆 SSD：100M 的 fetch 執行緒數與 block 大小（v18 `23da68e`、v19 `c5bb2a1`；各 3 輪中位數；12/19）
+
+問題：上一節的 xcache 把 search 拖慢約 0.23 ms，是不是 fetch kernel 跟 FAISS 搶 GPU？`twossd.sh` 的每組設定可另帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_FETCH_BLOCK`（每個 block 幾條執行緒，v19 新增，預設 128）。原始資料：sky-desktop `~/apple/logs/twossd-100M-ft/`（第一次）、`twossd-100M-fb/`（第二次）。
+
+第一次：改執行緒數（block 128）
+
+| 設定 | QPS | 相對 uring | search | 每批間隔 | 瓶頸 |
+|---|---|---|---|---|---|
+| uring Records 4 ring | 20,319 | — | 4.65 | 4.92 | search + pages 0.22 |
+| xcache fetch 2048（預設） | 20,421 | +0.5% | 4.88 | 4.90 | search |
+| **xcache fetch 1024** | **21,004** | **+3.4%** | 4.75 | 4.76 | search |
+| xcache fetch 512 | 18,712 | −7.9% | 4.74 | 5.34 | 讀取 |
+
+第二次：改 block 大小，並獨立重跑 fetch 1024
+
+| 設定 | QPS | 相對 uring | search | p50 | p99 | read |
+|---|---|---|---|---|---|---|
+| uring Records 4 ring | 20,290 | — | 4.65 | 9.75 | 10.23 | 4.07 |
+| xcache fetch 2048、block 128 | 20,464 | +0.9% | 4.88 | 9.76 | 10.14 | 5.50 |
+| xcache fetch 2048、block 512 | 20,530 | +1.2% | 4.88 | 9.74 | 10.10 | 5.14 |
+| **xcache fetch 1024、block 128** | **21,018** | **+3.6%** | 4.75 | 9.50 | 9.94 | 5.21 |
+
+正確性：兩次的 A0 前後整份一致、A1 0 錯誤、recall 0.9725/0.9732、`bad=0`。第一次略過 A2；第二次 A2 對 fetch 2048 / block 128、2048 / 512、1024 / 128 都逐筆比對，全部一致。
+
+- 減少 fetch 執行緒，search 就變快（4.88 → 4.75 ms），QPS 跟著上升，兩次都重現：fetch kernel 確實拖慢 search。
+- block 128 → 512（16 個 block → 4 個）：search 不變（4.88），QPS 只多 0.3%。執行緒集中在較少的 SM 上沒有用，拖慢的程度跟執行緒總數有關，不是跟散在幾個 SM 有關。實際搶的是哪種資源（暫存器總量、輪詢、其他）仍未確定。
+- block 1024 開不起來：kernel 的暫存器用量使上限為每個 block 512 條。
+- 執行緒太少（512）時在飛的讀取不夠，讀取變成瓶頸。
+- 剩餘空間：search 完全不被拖慢時約 100 / 4.65 ms ≈ 21.5K（推算），比 fetch 1024 再多約 2.3%。
+- 1024 只適用於「search 是瓶頸」的 100M 兩顆碟；一顆碟時讀取是瓶頸，預設維持 2048。報告時要標明用的值。
+
 ### L2（主機記憶體層）與預取的討論（12/17）
 
 - xmem 有 L2（`xmem::device` 的 `n2`）和 warm start（`xmem::adopt_l2`，`cache.cuh:1000`），可以把頁面先放進主機記憶體，GPU 再透過 PCIe 直接讀，不經 CPU。
@@ -621,6 +654,7 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 | `~/apple/logs/mempressure/`、`mempressure-100M/` | 記憶體壓力 10M、100M 同一次連續執行（12/19） |
 | `~/apple/logs/twossd/`、`twossd-sep/`、`twossd-sep2/` | 兩顆 SSD 10M（12/18） |
 | `~/apple/logs/twossd-100M/` | 兩顆 SSD 100M（12/19） |
+| `~/apple/logs/twossd-100M-ft/`、`twossd-100M-fb/` | 兩顆 SSD 100M：fetch 執行緒數、block 大小（12/19） |
 | `~/apple/copy100m-check.txt`、`copy100m-write.txt` | 100M 寫入 `xmem` 的檢查與寫入輸出 |
 
 ### 建議 profile 的重點

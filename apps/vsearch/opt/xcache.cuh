@@ -154,8 +154,9 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     // slows the search past the read.
     const uint64_t fetch_env = xmem::env_u64("VSEARCH_FETCH_THREADS", 2048, 0, 1u << 20);
     // VSEARCH_FETCH_BLOCK: a block lives on one SM, so the same threads in larger blocks hold fewer SMs (2048 threads: 16
-    // blocks of 128, 2 of 1024). The threads are rounded up to whole blocks. Refused here, before any read, when the
-    // kernel's registers do not allow that many threads per block.
+    // blocks of 128, 4 of 512). Measured 12/19 (100M, two drives): no effect on the search time, so 128 stays. The threads
+    // are rounded up to whole blocks. Refused here, before any read, when the kernel's registers do not allow that many
+    // threads per block (512 on the GeForce of sky-desktop).
     const unsigned fetch_block = unsigned(xmem::env_u64("VSEARCH_FETCH_BLOCK", 128, 32, 1024));
     if (fetch_block % 32) throw std::runtime_error("xcache: VSEARCH_FETCH_BLOCK must be a multiple of 32");
     cudaFuncAttributes fetch_attr{};
