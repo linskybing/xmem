@@ -61,7 +61,7 @@
 ### 1.5 xcache 額外印的計數（stderr）
 
 ```
-vsearch: xcache l1_hits=… ssd_reads=… ssd_writes=… retries=…
+vsearch: xcache l1_hits=… l2_hits=… ssd_reads=… ssd_writes=… retries=…
 ```
 
 - 數值從 xmem cache 內建的計數器（`xmem::counters`）讀出，取「結束時 − 開始時」的差值，**包含暖身批次**（`opt/xcache.cuh` 第 450 行）。

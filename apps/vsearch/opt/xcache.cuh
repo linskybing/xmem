@@ -8,20 +8,20 @@
 // data read in the same kernel as its completion may be stale. There a batch is two kernels: fetch (every candidate's
 // page into L1, data unused), the host flush (cuFlushGPUDirectRDMAWrites, as the gpu arm), then the re-rank with
 // try_page, which never starts a read; a page missing then (evicted) repeats the batch. With ordering (H200): one fused
-// kernel with cursor::page.
+// kernel with cursor::page, or with VSEARCH_SPLIT=1 the same two kernels without the flush.
 //
-// Reads only: the kernels never write a page, so no page is dirty and eviction drops clean pages; nothing calls flush.
+// Reads only: the kernels never write a page, so no page is dirty; eviction drops clean pages (or copies them to L2, VSEARCH_L2_PAGES); nothing calls flush.
 // Each batch checks that the cache's SSD_WRITES counter did not move, and stops otherwise.
 //
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
 //      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (2048; 0: one per candidate), VSEARCH_FETCH_BLOCK
 //      (128; threads per block of the fetch kernel, a multiple of 32 up to 1024), VSEARCH_READ_PRIORITY
 //      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh), VSEARCH_L2_PAGES (0: no L2, the payload
-//      never passes through host RAM). XMEM_PART=A,B,...: several drives, each holding the whole range (vsearch's replicated
+//      never passes through host RAM), VSEARCH_SPLIT (0; 1: fetch and re-rank as two kernels where no flush is needed). XMEM_PART=A,B,...: several drives, each holding the whole range (vsearch's replicated
 //      layout), at FIRST or at its own offset (VSEARCH_FIRSTS); page r of the range is read from drive r % N (xcache_page).
 // Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
 // barrier and there is no L2 page held in place (Cursor); errors stop the run (a timed-out queue is dead).
-// Stage columns: search as V0; pages 0 (no host plan); read = fetch + flush + exact re-rank (all on the GPU);
+// Stage columns: search as V0; pages 0 (no host plan); read = fetch (+ flush where needed) + exact re-rank (all on the GPU);
 // rerank = the top 10 back to the host. pages = pages read from the SSD in the batch.
 // VSEARCH_PIPELINE=2 (closed loop): batch k + 1's FAISS search runs on FAISS's stream while batch k's pages are
 // fetched on a stream of ours (two candidate buffers); search_ms is then FAISS's GPU time (events), and a batch's
@@ -185,7 +185,8 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
     const xmem::cache& c = hw.get();
     // VSEARCH_SPLIT=1: the fetch as its own kernel also on a GPU that needs no flush (default there: one fused re-rank),
-    // so its threads (VSEARCH_FETCH_THREADS) are set apart from the re-rank's.
+    // so its threads (VSEARCH_FETCH_THREADS) are set apart from the re-rank's. The host still waits for the fetch before
+    // it starts the re-rank: GeForce's schedule without the flush.
     const bool need_flush = hw.needs_p2p_flush();
     const bool two_pass = need_flush || xmem::env_u64("VSEARCH_SPLIT", 0, 0, 1) == 1;
     const unsigned per_page = unsigned(l.per_page), record = unsigned(l.record), threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
@@ -215,6 +216,8 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     const uint64_t overlap = xmem::env_u64("VSEARCH_FETCH_OVERLAP", 0, 0, 3);
     if (overlap) {
         if (overlap == 1) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP must be 0 (off), 2 or 3");
+        // a later batch's fetch may copy a page to L2 before the flush of the fetch that read it: stale bytes in L2
+        if (n2 && need_flush) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP with VSEARCH_L2_PAGES is not supported on a GPU that needs the P2P flush");
         if (!pipelined || qps > 0) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP needs VSEARCH_PIPELINE=2 and VSEARCH_QPS=0");
         if (n1 < 2 * overlap * s.cap)  // as above, for every batch in flight
             throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least 2 x VSEARCH_FETCH_OVERLAP x BATCH x R");
