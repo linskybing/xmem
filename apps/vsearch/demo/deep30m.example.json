@@ -1,0 +1,13 @@
+{
+  "name": "DEEP30M",
+  "rows": 30000000,
+  "dimension": 96,
+  "packed": "${HOME}/vsearch-baseline/datasets/deep-scalability-v1/packed/data",
+  "index": "${HOME}/vsearch-baseline/datasets/deep-scalability-v1/index-30000000/data",
+  "queries": "${HOME}/vsearch-baseline/datasets/deep-scalability-v1/queries/data",
+  "truth": "${HOME}/vsearch-baseline/datasets/deep-scalability-v1/truth-30000000/data",
+  "first": 0,
+  "length": 12288000000,
+  "query_count": 10000,
+  "vram": "auto"
+}
