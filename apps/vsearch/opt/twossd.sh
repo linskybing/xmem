@@ -12,7 +12,8 @@
 #      CFGS (B's configurations, ";"-separated "arm copy drives rings depth [VAR=value ...]"; depth is VSEARCH_DEPTH, per
 #      ring for uring, unused by xcache; the optional VAR=value are passed to that configuration's runs, only
 #      VSEARCH_FETCH_THREADS, VSEARCH_FETCH_BLOCK, VSEARCH_CACHE_PAGES, VSEARCH_L2_PAGES (numbers), VSEARCH_FETCH_OVERLAP
-#      (0 | 2 | 3) or VSEARCH_READ_PRIORITY (high | normal)), SKIP_A2 (1: no exact comparison; else the four standard runs
+#      (0 | 2 | 3), VSEARCH_READ_PRIORITY (high | normal) or VSEARCH_XCACHE_CHAIN (gpu | host: host re-reads a page
+#      evicted between its batch's fetch and re-rank, which a small VSEARCH_CACHE_PAGES allows; gpu stops on it)), SKIP_A2 (1: no exact comparison; else the four standard runs
 #      and every CFGS entry with VAR=value are compared, and in A3 every entry with VSEARCH_FETCH_OVERLAP,
 #      VSEARCH_CACHE_PAGES or VSEARCH_L2_PAGES over all 105 batches, against uring on one drive: 10 batches never fill a
 #      cache, so only A3 reaches evictions and L2 hits). An entry whose
@@ -22,9 +23,10 @@
 #      LOADS="none ram cpu both max". vsearch is pinned to physical cores 0-3. ram: 8 membw threads (opt/membw.c) on the other
 #      CPUs; cpu: one endless loop on each of vsearch's CPUs; both: ram + cpu; max: membw on every CPU of the machine. Loads
 #      run in B only, at normal priority, and stop on any exit. MBW (membw binary, ~/apple/membw). OUT, LOGS get "-busy".
-#      L2EXP=1: the host-RAM tier experiment (12/21), CFGS preset below: VRAM cache 256 MiB with and without a 4 GiB L2,
-#      against io_uring and the default 4 GiB VRAM cache; OUT, LOGS get "-l2". Each run's l1/l2 hits and SSD reads are
-#      printed at the end.
+#      L2EXP=1: the host-RAM tier experiment (12/21), CFGS preset below: VRAM cache 256 MiB with and without a 4 GiB L2
+#      (both VSEARCH_XCACHE_CHAIN=host: 12/21, 30M, a 256 MiB cache evicted a page before its re-rank under gpu), against
+#      io_uring and the default 4 GiB VRAM cache; OUT, LOGS get "-l2". Each run's l1/l2 hits, SSD reads and re-fetches
+#      are printed at the end.
 #
 # The xmem partition shares its drive with /. ~/README.md: "never on xmem" for GPU-issued I/O (a hung controller takes
 # the system down). The senior allowed two SSDs on 12/18; this script runs GPU-issued reads there only after the
@@ -74,7 +76,7 @@ MDATA="VSEARCH_INDEX=$IDX VSEARCH_QUERIES=$Q VSEARCH_GT=$GT"
 REPS=${REPS:-3}
 SKIP_A2=${SKIP_A2:-0}
 L1S=65536 L2S=1048576  # L2EXP: 256 MiB of VRAM cache, 4 GiB of host RAM
-[ "$L2EXP" = 1 ] && CFGS=${CFGS:-"uring records 2 4 256;xcache pages 2 1 256;xcache pages 2 1 256 VSEARCH_CACHE_PAGES=$L1S;xcache pages 2 1 256 VSEARCH_CACHE_PAGES=$L1S VSEARCH_L2_PAGES=$L2S"}
+[ "$L2EXP" = 1 ] && CFGS=${CFGS:-"uring records 2 4 256;xcache pages 2 1 256;xcache pages 2 1 256 VSEARCH_CACHE_PAGES=$L1S VSEARCH_XCACHE_CHAIN=host;xcache pages 2 1 256 VSEARCH_CACHE_PAGES=$L1S VSEARCH_L2_PAGES=$L2S VSEARCH_XCACHE_CHAIN=host"}
 [ -z "$LOADS" ] || CFGS=${CFGS:-"uring records 2 4 256;xcache pages 2 1 256;xcache pages 2 1 256 VSEARCH_FETCH_OVERLAP=3 VSEARCH_FETCH_THREADS=1024"}
 CFGS=${CFGS:-"uring records 1 1 256;uring records 2 1 256;uring records 2 2 256;gpu pages 1 1 256;xcache pages 1 1 256;xcache pages 2 1 256"}
 LOCK=/tmp/sky-box-lock
@@ -161,8 +163,8 @@ for c in "${CFGA[@]}"; do  # each "arm copy drives rings depth [VAR=value ...]"
     [ $# -ge 5 ] && [[ "$1" =~ ^(uring|gpu|xcache)$ ]] && [[ "$3" =~ ^[12]$ ]] && [[ "$4$5" =~ ^[0-9]+$ ]] ||
         { echo "STOP: bad CFGS entry \"$c\" (arm copy drives rings depth [VAR=value ...])"; exit 1; }
     for e in "${@:6}"; do
-        [[ "$e" =~ ^(VSEARCH_FETCH_(THREADS|BLOCK)=[0-9]+|VSEARCH_(CACHE|L2)_PAGES=[0-9]+|VSEARCH_FETCH_OVERLAP=[023]|VSEARCH_READ_PRIORITY=(high|normal))$ ]] ||
-            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N, VSEARCH_FETCH_BLOCK=N, VSEARCH_CACHE_PAGES=N, VSEARCH_L2_PAGES=N, VSEARCH_FETCH_OVERLAP=0|2|3 or VSEARCH_READ_PRIORITY=high|normal may follow"; exit 1; }
+        [[ "$e" =~ ^(VSEARCH_FETCH_(THREADS|BLOCK)=[0-9]+|VSEARCH_(CACHE|L2)_PAGES=[0-9]+|VSEARCH_FETCH_OVERLAP=[023]|VSEARCH_READ_PRIORITY=(high|normal)|VSEARCH_XCACHE_CHAIN=(gpu|host))$ ]] ||
+            { echo "STOP: CFGS entry \"$c\": only VSEARCH_FETCH_THREADS=N, VSEARCH_FETCH_BLOCK=N, VSEARCH_CACHE_PAGES=N, VSEARCH_L2_PAGES=N, VSEARCH_FETCH_OVERLAP=0|2|3, VSEARCH_READ_PRIORITY=high|normal or VSEARCH_XCACHE_CHAIN=gpu|host may follow"; exit 1; }
         [[ "$e" =~ ^VSEARCH_L2_PAGES=([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt "$L2MAX" ] && L2MAX=${BASH_REMATCH[1]}
     done
     [ "$1" = gpu ] && [ "$3" = 2 ] && { echo "STOP: the gpu arm reads one drive"; exit 1; }
@@ -355,11 +357,11 @@ python3 - "$OUT" <<'PY'
 import sys, re, glob, os, statistics as st
 groups = {}
 for f in sorted(glob.glob(os.path.join(sys.argv[1], "run-xcache-*.log"))):
-    m = re.search(r"l1_hits=(\d+) l2_hits=(\d+) ssd_reads=(\d+)", open(f, errors="replace").read())
+    m = re.search(r"l1_hits=(\d+) l2_hits=(\d+) ssd_reads=(\d+) ssd_writes=\d+ retries=(\d+)", open(f, errors="replace").read())
     if m: groups.setdefault(re.sub(r"-\d+(-\w+)?\.log$", r"\1", os.path.basename(f)), []).append([int(x) for x in m.groups()])
-print("%-70s %10s %10s %10s" % ("run", "l1_hits", "l2_hits", "ssd_reads"))
+print("%-90s %10s %10s %10s %8s" % ("run", "l1_hits", "l2_hits", "ssd_reads", "refetch"))
 for k, v in groups.items():
-    print("%-70s %10d %10d %10d" % (k, *(st.median(x[i] for x in v) for i in range(3))))
+    print("%-90s %10d %10d %10d %8d" % (k, *(st.median(x[i] for x in v) for i in range(4))))
 PY
 
 [ -z "$LOADS" ] || { echo "== busy host"; python3 "$REPO/apps/vsearch/opt/busyhost_report.py" "$OUT" | tee "$OUT/busyhost.txt"; }
