@@ -184,7 +184,10 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     if (hw.get().dev.nd != nd) throw std::logic_error("xcache: the cache's drive count differs from XMEM_PART's");
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
     const xmem::cache& c = hw.get();
-    const bool two_pass = hw.needs_p2p_flush();
+    // VSEARCH_SPLIT=1: the fetch as its own kernel also on a GPU that needs no flush (default there: one fused re-rank),
+    // so its threads (VSEARCH_FETCH_THREADS) are set apart from the re-rank's.
+    const bool need_flush = hw.needs_p2p_flush();
+    const bool two_pass = need_flush || xmem::env_u64("VSEARCH_SPLIT", 0, 0, 1) == 1;
     const unsigned per_page = unsigned(l.per_page), record = unsigned(l.record), threads = std::min<unsigned>(256, unsigned(r + 31) / 32 * 32);
     // VSEARCH_FETCH_THREADS: threads of the fetch kernel (default 2048; 0: one per candidate); the kernel strides. Each
     // thread keeps one page read in flight, with the cache's lookup and slot work around it, so the SSD needs more
@@ -204,8 +207,8 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         throw std::runtime_error("xcache: VSEARCH_FETCH_BLOCK too large: this kernel allows " +
                                  std::to_string(fetch_attr.maxThreadsPerBlock) + " threads per block");
     const unsigned fetch_blocks = unsigned((std::min<uint64_t>(s.cap, fetch_env ? fetch_env : s.cap) + fetch_block - 1) / fetch_block);
-    fprintf(stderr, "vsearch: xcache cache_pages=%llu l2_pages=%llu dataset_pages=%llu two_pass=%d fetch_threads=%u fetch_block=%u fetch_regs=%d read_priority=%s\n",
-            (unsigned long long) n1, (unsigned long long) n2, (unsigned long long) dpages, int(two_pass), fetch_blocks * fetch_block,
+    fprintf(stderr, "vsearch: xcache cache_pages=%llu l2_pages=%llu dataset_pages=%llu two_pass=%d need_flush=%d fetch_threads=%u fetch_block=%u fetch_regs=%d read_priority=%s\n",
+            (unsigned long long) n1, (unsigned long long) n2, (unsigned long long) dpages, int(two_pass), int(need_flush), fetch_blocks * fetch_block,
             fetch_block, fetch_attr.numRegs,
             read_priority_high() ? "high" : "normal");
 
@@ -271,7 +274,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                 // fetch, covers them all, and the re-rank, a later kernel, reads what the SSD wrote.
                 if (two_pass) {
                     xmem::arbiter::check_cu(cuEventSynchronize(t.fetched.e), "xcache fetch");
-                    xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                    if (need_flush) xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                        CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
                     xcache_rerank<false><<<unsigned(b), threads, r * 13, t.rt()>>>(c, qblock(k), l.dim, t.cand.ptr, unsigned(r), xm,
                                                                                  per_page, record, t.top.ptr, t.top_d.ptr, t.cnt.ptr + 1);
@@ -354,7 +357,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         auto finish = [&](uint64_t k) {  // after fetch(k): the flush and the re-rank from L1; returns the pages missed
             if (two_pass) {
                 check_rt(cudaStreamSynchronize(xs), "xcache fetch");
-                xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                if (need_flush) xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                    CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
                 xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                          per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);
@@ -482,7 +485,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                     unsigned long long* cnt = d_cnt2.ptr + 2 * (k % 2);
                     if (two_pass) {  // the pages must be in VRAM and visible before the re-rank reads them
                         xmem::arbiter::check_cu(cuEventSynchronize(fetched[k % 2].e), "xcache fetch");
-                        xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                        if (need_flush) xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                            CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
                         xcache_rerank<false><<<unsigned(b), threads, r * 13, xs>>>(c, qblock(k), l.dim, dc[k % 2], unsigned(r), xm,
                                                                                  per_page, record, d_top.ptr, d_top_d.ptr, cnt + 1);
@@ -563,7 +566,7 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
                 xcache_fetch<<<fetch_blocks, fetch_block>>>(c, d_cand.ptr, s.cap, xm, per_page, d_cnt.ptr);
                 check_rt(cudaGetLastError(), "xcache fetch launch");
                 check_rt(cudaDeviceSynchronize(), "xcache fetch");
-                xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                if (need_flush) xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
                                                                    CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
                 xcache_rerank<false><<<unsigned(b), threads, r * 13>>>(c, qblock, l.dim, d_cand.ptr, unsigned(r), xm,
                                                                      per_page, record, d_top.ptr, d_top_d.ptr, d_cnt.ptr + 1);

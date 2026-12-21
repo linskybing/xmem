@@ -125,7 +125,7 @@ print('#include "mock.h"\n' + slot + '''
 static void go(uint64_t overlap, uint64_t warm, uint64_t batches) {
     for (auto& x : posted) x = 0; for (auto& x : visible) x = 0; for (auto& x : counts) x = 0; next_k = 0;
     setup s; layout l; matrix queries; truth gt; Index index; result_dump dump; Metrics metrics; xmem::cache c; xcache_map xm;
-    const uint64_t b = B, r = R; const double tol = 0; const unsigned per_page = 1, record = 1; const bool two_pass = two_pass_mode;
+    const uint64_t b = B, r = R; const double tol = 0; const unsigned per_page = 1, record = 1; const bool two_pass = two_pass_mode, need_flush = two_pass;  // the split without a flush (VSEARCH_SPLIT) is the same schedule
     std::vector<float> q(B * 1000); for (size_t i = 0; i < q.size(); i++) q[i] = float(i / B); const float* d_q = q.data();
     std::vector<int64_t> cand(s.cap); xmem::arbiter::StreamGuard fg; faiss_s = fg.s; cudaStream_t faiss_stream = fg.s;
 ''' + body + '''
