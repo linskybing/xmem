@@ -34,6 +34,8 @@
 | v20 | `9c44818` | `xmem-opt-v20.bundle` | xcache V2：`VSEARCH_FETCH_OVERLAP=2\|3`（各批 fetch 可重疊，預設 0 = 關）；`twossd.sh` 加 A3（105 批逐筆比對）；`opt/test_overlap.sh`（排程的模擬測試） | 已量測（10M 兩顆 SSD）：重疊 3 批 +8.4%（p50 +33%），重疊 2 批 −5.3% |
 | v21 | `844fed4` | `xmem-opt-v21.bundle` | `twossd.sh` 加 `DATASET=20M\|30M\|40M\|50M`：讀兩顆碟上 100M 副本的前段（不寫資料），用 Jessie 的 index 與 ground truth；recall 跟 E13 不同就停 | 已量測（兩顆 SSD，xcache 對 uring 4 ring）：30M +11.8%、40M +8.9%、50M +7.3%；重疊 3 批 +24.3% / +20.6% / +15.3% |
 | v22 | `cb6e54f` | `xmem-opt-v22.bundle` | `twossd.sh` 加 `LOADS="none ram cpu both max"`：忙碌主機實驗（背景搶 RAM 頻寬、搶 vsearch 的 CPU、或兩者），兩顆 SSD；`cpusample.py` 量 vsearch 測量區間內的 CPU 時間與等 CPU 的時間；`busyhost_report.py` 出表。不設 `LOADS` 時行為不變；vsearch 程式沒改 | 已量測（10M、30M）：搶 CPU 時 uring −57% / −62%，xcache −37% / −30%；每查詢 CPU 時間少 67% / 61% |
+| v23 | `ba19055` | `xmem-opt-v23.bundle` | xcache 加 `VSEARCH_L2_PAGES`（xmem 的主機記憶體層 L2，預設 0 = 關）；`twossd.sh` 加 `L2EXP=1`（L2 實驗的設定組） | 30M、L1 256 MiB 在 `VSEARCH_XCACHE_CHAIN=gpu` 下停住（rerank 前頁被擠出）→ v24 |
+| v24 | `591a215` | `xmem-opt-v24.bundle`（`d926b02f7887`） | `twossd.sh` 每組設定可帶 `VSEARCH_XCACHE_CHAIN`；`L2EXP` 的小 L1 設定改用 `host`；cache 表加 `refetch` 欄。12/21 推上 GitHub（含 Jessie 的 demo 合併 `1ef478d`） | 已量測（一顆 SSD；10M–100M 掃描、10M／30M 忙碌主機） |
 
 ### v8 的動機：離 SSD 上限還有多遠（E16 數字）
 
@@ -679,6 +681,72 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - xcache 也受 CPU 影響：每批仍要由 CPU 啟動 kernel。30M `cpu` 時重疊 3 批沒有好處（17,882 對 17,805，p50 16.83 對 11.21）。
 - 限制：`max` 波動大（10M uring 5,521–7,634、xcache 23,014–28,059）；`max` 時 xcache 比 `cpu` 時快，等 CPU 的時間也較短，原因未查；uring 沒有在壓力下重新調 ring 數；vsearch 有固定 CPU，絕對值不要跟其他節比。
 
+### L2（主機記憶體層）：L1 256 MiB ± L2 4 GiB（v24 `591a215`；**一顆 SSD**；3 輪中位數；12/21）
+
+目的：和 BaM 的差別是 xmem 多了 L2。BaM 的設計只有 VRAM 快取；xmem 從 VRAM 擠出的乾淨頁放進主機記憶體（pinned），之後用到時由 GPU 執行緒經 PCIe 搬回，不經 CPU、不重讀 SSD。SSD 讀進來的資料只進 L1，L2 不是中轉站。
+
+設定：L1 用 256 MiB（`VSEARCH_CACHE_PAGES=65536`，沒有 Resizable BAR 時的 BAR1 上限，`docs/errors-and-limits.md`）。之前的 xcache 結果都用預設 4 GiB（`min(資料頁數, 2^20)`），105 批從沒填滿，所以 L2 不會被用到。這節的三組：
+
+| 名稱 | 設定 |
+|---|---|
+| io_uring | `uring records 1 1 256` |
+| BaM design（無 L2） | `xcache pages 1 1 256 VSEARCH_CACHE_PAGES=65536 VSEARCH_XCACHE_CHAIN=host` |
+| xmem + DRAM（L2） | 同上再加 `VSEARCH_L2_PAGES=1048576`（4 GiB） |
+
+- L1 256 MiB 時必須用 `VSEARCH_XCACHE_CHAIN=host`：`gpu` 模式下，頁可能在該批 fetch 和 rerank 之間被擠出，rerank 的 `try_page` 只查 L1，找不到就報錯停下（v23 在 30M 遇到）。`host` 會重讀這些頁並計數（`refetch`，每輪 1–9 頁）。
+- 都只用一顆 SSD（`xmem-sn850x`，WD_BLACK SN850X）。**沒有跑兩顆 SSD 的 L2 版本**；前面「兩顆 SSD」各節是 L1 4 GiB、無 L2，不要混在一起比。
+- A0–A3 一致、`bad=0`、兩份副本前後不變（沒有寫入）。
+
+方法：
+```bash
+H=VSEARCH_XCACHE_CHAIN=host
+C="uring records 1 1 256;xcache pages 1 1 256 VSEARCH_CACHE_PAGES=65536 $H;xcache pages 1 1 256 VSEARCH_CACHE_PAGES=65536 VSEARCH_L2_PAGES=1048576 $H"
+for D in 10M 30M 40M 50M 100M; do L2EXP=1 CFGS="$C" DATASET=$D OUT=/dev/shm/l2s-$D LOGS=twossd-$D-l2sweep bash apps/vsearch/opt/twossd.sh || break; done
+for D in 10M 30M; do L2EXP=1 LOADS="none ram cpu both" CFGS="$C" DATASET=$D OUT=/dev/shm/l2busy-$D LOGS=twossd-$D-l2busy bash apps/vsearch/opt/twossd.sh || break; done
+```
+開 L2 時 `LOADS` 不要加 `max`：L2 要 pin 4 GiB，`twossd.sh` 的兩個記憶體檢查分開算、沒有相加。
+
+#### 資料量掃描（QPS；括號為相對 io_uring）
+
+| 資料 | io_uring | BaM design（無 L2） | xmem + DRAM（L2） | 頁／批 uring / 無 L2 / L2 |
+|---|---|---|---|---|
+| 10M | 11,389 | 12,002（+5.4%） | **15,341（+34.7%）** | 5,979 / 5,595 / 4,120 |
+| 30M | 11,339 | 11,339（0.0%） | **12,503（+10.3%）** | 5,994 / 5,874 / 5,090 |
+| 40M | 11,350 | 11,306（−0.4%） | **12,129（+6.9%）** | 5,995 / 5,899 / 5,234 |
+| 50M | 11,187 | 10,691（−4.4%，p99 47 ms） | **11,251（+0.6%）** | 5,996 / 5,915 / 5,320 |
+| 100M | 11,215 | 11,065（−1.3%） | **11,358（+1.3%）** | 5,998 / 5,961 / 5,506 |
+
+省下的 SSD 讀取（1 − 頁／批 ÷ uring 頁／批）和理論上限（1 − L2 執行的不同頁數 `ssd_reads` ÷ 105 批總頁數）：
+
+| 資料 | 無 L2 | L2 | 上限 |
+|---|---|---|---|
+| 10M | 6.4% | 31.1% | 29.7% |
+| 30M | 2.0% | 15.1% | 14.4% |
+| 40M | 1.6% | 12.7% | 12.1% |
+| 50M | 1.4% | 11.3% | 10.8% |
+| 100M | 0.6% | 8.2% | 7.8% |
+
+- L2 幾乎拿回所有可重用的頁（L2 欄略高於上限，是因為上限用 105 批、頁／批只算測量的 100 批）；只有 256 MiB VRAM 時只拿到一小部分。
+- 資料越大，批次之間重用的頁越少，L2 的好處跟著變小；50M 以上幾乎打平。
+- 不要用 cache 表的 `l1_hits` 算命中率：fetch 和 rerank 的 `try_page` 各算一次，會重複計算。
+- 學長在 H100（Micron 9550 Gen5、單通道 DDR5-4800）上測，L2 反而較慢：SSD 快一倍，擠出頁複製到 DRAM 的成本超過省下的 SSD 讀取（每省一次讀取約要 4–14 次擠出複製，10M→100M）。4070 這台 SSD 是瓶頸、DRAM 頻寬有餘（L2 流量約 0.9 GB/s），所以 L2 有用。改善方向：更嚴格的 L2 收納策略（未做）。
+
+#### 忙碌主機（QPS；括號為相對自己無壓力）
+
+| 壓力 | 10M uring | 10M 無 L2 | 10M L2 | 30M uring | 30M 無 L2 | 30M L2 |
+|---|---|---|---|---|---|---|
+| `none` | 11,216 | 11,860 | 15,141 | 10,647 | 10,679 | 11,816 |
+| `ram` | 11,130（−0.8%） | 11,871（+0.1%） | 15,120（−0.1%） | 10,571（−0.7%） | 10,691（+0.1%） | 11,772（−0.4%） |
+| `cpu` | 6,946（−38.1%） | 10,698（−9.8%） | 13,450（−11.2%） | 6,791（−36.2%） | 8,914（−16.5%） | 10,216（−13.5%） |
+| `both` | 6,680（−40.4%） | 10,512（−11.4%） | 13,630（−10.0%） | 6,570（−38.3%） | 8,878（−16.9%） | 10,075（−14.7%） |
+
+- 搶 CPU：uring −36% 到 −40%，xmem −10% 到 −17%，有沒有 L2 掉得差不多。L2 的查詢與複製都在 GPU 執行緒上，命中數在壓力下不變，所以不會讓 xmem 更怕 CPU 被搶。30M 的 L2（−13.5%）比無 L2（−16.5%）少掉一點是雜訊：10M 方向相反，30M 第一輪也較快約 5%。
+- 等 CPU 的時間（每萬查詢）：uring 1.61–1.64 s；xmem 無 L2 0.47 / 0.56 s，L2 0.37 / 0.49 s（10M / 30M）。
+- 搶 RAM 頻寬：全部在 0.8% 以內；`ram` 時 probe 還剩 13.8 GB/s，L2 只要約 0.9 GB/s。
+- 跟上面「兩顆 SSD」忙碌主機的百分比（uring −57% 到 −62%）不同：一顆 SSD 時瓶頸在 SSD，CPU 被搶的影響比例較小；每萬查詢的等待秒數兩者相近。
+
+原始資料：sky-desktop `~/apple/logs/twossd-{10M,30M,40M,50M,100M}-l2sweep/`、`twossd-30M-l2/`、`twossd-{10M,30M}-l2busy/`。
+
 ### 兩顆 SSD：100M 的 fetch 執行緒數與 block 大小（v18 `23da68e`、v19 `c5bb2a1`；各 3 輪中位數；12/19）
 
 問題：上一節的 xcache 把 search 拖慢約 0.23 ms，是不是 fetch kernel 跟 FAISS 搶 GPU？`twossd.sh` 的每組設定可另帶 `VSEARCH_FETCH_THREADS`、`VSEARCH_FETCH_BLOCK`（每個 block 幾條執行緒，v19 新增，預設 128）。原始資料：sky-desktop `~/apple/logs/twossd-100M-ft/`（第一次）、`twossd-100M-fb/`（第二次）。
@@ -753,6 +821,7 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 | `~/apple/logs/twossd-100M-ft/`、`twossd-100M-fb/` | 兩顆 SSD 100M：fetch 執行緒數、block 大小（12/19） |
 | `~/apple/logs/twossd-30M/`、`twossd-40M/`、`twossd-50M/` | 30M–50M，一顆與兩顆 SSD（12/19） |
 | `~/apple/logs/twossd-busy/`、`twossd-30M-busy/` | 忙碌主機 10M、30M（12/19） |
+| `~/apple/logs/twossd-*-l2sweep/`、`twossd-30M-l2/`、`twossd-*-l2busy/` | L2 實驗，一顆 SSD：資料量掃描、忙碌主機（12/21） |
 | `~/apple/copy100m-check.txt`、`copy100m-write.txt` | 100M 寫入 `xmem` 的檢查與寫入輸出 |
 
 ### 建議 profile 的重點
@@ -790,6 +859,8 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 - [x] E16：照 Jessie 的定義（5 輪中位數、`OMP_NUM_THREADS=2`、加入 Records 模式）重測，加上 `compare_results.py` 逐筆比對（7 組全部一致）。
 - [x] 給 lch 的交接文件：`lch-handoff.md`。
 - [x] `xmem-opt` 分支推上 GitHub（`origin/xmem-opt` = `355393e`，12/17）。
+- [x] L2 主機記憶體層（L1 256 MiB + L2 4 GiB，一顆 SSD）：10M–100M 掃描、10M／30M 忙碌主機（v24，12/21）。
+- [ ] L2 實驗的兩顆 SSD 版本（未跑）。
 - [ ] （未來）L2 主機記憶體層：服務前整份預先載入的分層記憶體情境（需 41 GB pinned 記憶體、學長同意、uring + page cache 對照）。
 - [ ] （未來）下一批 fetch 直接排在 GPU 上，消除剩下約 0.24 ms 的空隙（上限約 3%）。
 - [x] nsys timeline（v5）：互搶證實；fetch 已在 SSD 極限；每批 SSD 閒置 0.28 ms → v6 修正。
