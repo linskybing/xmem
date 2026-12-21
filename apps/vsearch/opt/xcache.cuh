@@ -16,8 +16,8 @@
 // env: VSEARCH_CACHE_PAGES (L1 slots, 4 KiB each, pinned through BAR1; default the dataset's pages up to 2^20 = 4 GiB;
 //      at least 2 x BATCH x R), XMEM_QUEUES, VSEARCH_FETCH_THREADS (2048; 0: one per candidate), VSEARCH_FETCH_BLOCK
 //      (128; threads per block of the fetch kernel, a multiple of 32 up to 1024), VSEARCH_READ_PRIORITY
-//      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh). No L2 (host-RAM tier): payload never
-//      passes through host RAM. XMEM_PART=A,B,...: several drives, each holding the whole range (vsearch's replicated
+//      (high | normal: the cache stream's priority, opt/pipeline_gpu.cuh), VSEARCH_L2_PAGES (0: no L2, the payload
+//      never passes through host RAM). XMEM_PART=A,B,...: several drives, each holding the whole range (vsearch's replicated
 //      layout), at FIRST or at its own offset (VSEARCH_FIRSTS); page r of the range is read from drive r % N (xcache_page).
 // Rules followed (docs/design.md): the cache picks one queue per warp (NVMe queues); cursors are let go before any
 // barrier and there is no L2 page held in place (Cursor); errors stop the run (a timed-out queue is dead).
@@ -176,7 +176,10 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     for (uint32_t d = 0; d < nd; d++)
         if (max_first + s.len > s.ns[d].bytes)
             throw std::runtime_error("xcache: with VSEARCH_FIRSTS every drive must hold max(FIRST) + LEN; " + s.dev[d] + " is smaller");
-    xmem::device hw(uint32_t(n1), 0, cache_pages, nullptr, s.o);
+    // VSEARCH_L2_PAGES: 0, no host-RAM tier (BaM's design: VRAM cache over the SSD); else xmem's L2, pinned host RAM
+    // that keeps pages evicted from L1 (a victim tier, cache.cuh), so a page used again comes from DRAM, not the SSD.
+    const uint64_t n2 = xmem::env_u64("VSEARCH_L2_PAGES", 0, 0, UINT32_MAX);
+    xmem::device hw(uint32_t(n1), uint32_t(n2), cache_pages, nullptr, s.o);
     if (hw.get().dev.nd != nd) throw std::logic_error("xcache: the cache's drive count differs from XMEM_PART's");
     if (xmem::page_bytes(hw.get()) != PAGE) throw std::runtime_error("xcache: XMEM_PAGE must be 4096");
     const xmem::cache& c = hw.get();
@@ -200,8 +203,8 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
         throw std::runtime_error("xcache: VSEARCH_FETCH_BLOCK too large: this kernel allows " +
                                  std::to_string(fetch_attr.maxThreadsPerBlock) + " threads per block");
     const unsigned fetch_blocks = unsigned((std::min<uint64_t>(s.cap, fetch_env ? fetch_env : s.cap) + fetch_block - 1) / fetch_block);
-    fprintf(stderr, "vsearch: xcache cache_pages=%llu dataset_pages=%llu two_pass=%d fetch_threads=%u fetch_block=%u fetch_regs=%d read_priority=%s\n",
-            (unsigned long long) n1, (unsigned long long) dpages, int(two_pass), fetch_blocks * fetch_block,
+    fprintf(stderr, "vsearch: xcache cache_pages=%llu l2_pages=%llu dataset_pages=%llu two_pass=%d fetch_threads=%u fetch_block=%u fetch_regs=%d read_priority=%s\n",
+            (unsigned long long) n1, (unsigned long long) n2, (unsigned long long) dpages, int(two_pass), fetch_blocks * fetch_block,
             fetch_block, fetch_attr.numRegs,
             read_priority_high() ? "high" : "normal");
 
@@ -588,8 +591,9 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     }
     const double secs = (now_ms() - metrics.start_ms) / 1e3;
     check_rt(xmem::counters(c, after), "xcache counters");
-    fprintf(stderr, "vsearch: xcache l1_hits=%llu ssd_reads=%llu ssd_writes=%llu retries=%llu\n",
-            after[xmem::L1_HITS] - first[xmem::L1_HITS], after[xmem::SSD_READS] - first[xmem::SSD_READS],
+    fprintf(stderr, "vsearch: xcache l1_hits=%llu l2_hits=%llu ssd_reads=%llu ssd_writes=%llu retries=%llu\n",
+            after[xmem::L1_HITS] - first[xmem::L1_HITS], after[xmem::L2_HITS] - first[xmem::L2_HITS],
+            after[xmem::SSD_READS] - first[xmem::SSD_READS],
             after[xmem::SSD_WRITES] - first[xmem::SSD_WRITES], retries);
 
     // End check, as check(): up to 8 candidates of the last batch, their vectors in the cache against the drive's bytes.
