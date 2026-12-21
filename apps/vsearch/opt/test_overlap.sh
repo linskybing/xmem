@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Host-only test of the VSEARCH_FETCH_OVERLAP schedule (opt/xcache.cuh): no GPU, no SSD, no CUDA. It cuts the real block
+# Host-only test of the VSEARCH_FETCH_OVERLAP schedule (opt/xcache.cuh), on both paths (two_pass 1: fetch, flush,
+# re-rank; 0: the fused re-rank of a GPU with RDMA write ordering): no GPU, no SSD, no CUDA. It cuts the real block
 # out of xcache.cuh and compiles it against a simulated GPU (one thread per stream, random delays, events as CUDA
 # defines them), with ThreadSanitizer. Every batch must be searched, fetched, flushed, re-ranked and scored with its own
 # data. Then it breaks the block on purpose (MUTANTS); each broken one must fail, or the test proves nothing.
@@ -89,7 +90,11 @@ static void xcache_rerank(Stream* s, xmem::cache, const float* q, unsigned, cons
     const uint64_t k = uint64_t(*q);
     s->push([=] { nap(50); for (int i = 0; i < B * R; i++) { EXPECT(c[i] == want(k, i)); EXPECT(visible[c[i] % PAGES]); }
         for (int i = 0; i < B * K; i++) top[i] = want(k, i) + 1, td[i] = float(k); if (int(k) == evict_at) ++*missed; }); }
-static uint64_t next_k;
+static void xcache_rerank_fused(Stream* s, xmem::cache, const float* q, unsigned, const int64_t* c, unsigned, xcache_map, unsigned, unsigned, int64_t* top, float* td, unsigned long long* failed) {
+    const uint64_t k = uint64_t(*q);  // with ordering, a lane reads the page its read brought in: no flush, nothing to check in visible[]
+    s->push([=] { for (int i = 0; i < B * R; i++) { if (i % 6 == 0) nap(120); EXPECT(c[i] == want(k, i)); if (!posted[c[i] % PAGES].exchange(1)) counts[2 + 4 * (i & 1)]++; }
+        nap(50); for (int i = 0; i < B * K; i++) top[i] = want(k, i) + 1, td[i] = float(k); if (int(k) == evict_at) ++*failed; }); }
+static uint64_t next_k; static bool two_pass_mode;
 static score collect_score(const matrix&, const truth&, result_dump&, uint64_t k, bool, uint64_t, uint64_t, double, const int64_t* c, const int64_t* top, const float* td) {
     EXPECT(k == next_k); next_k++; nap(40);
     for (int i = 0; i < B * R; i++) EXPECT(c[i] == want(k, i)); for (int i = 0; i < B * K; i++) EXPECT(top[i] == want(k, i) + 1 && td[i] == float(k)); return {}; }
@@ -113,13 +118,14 @@ if m == 3: cut('xmem::arbiter::check_cu(cuEventSynchronize(t.fetched.e), "xcache
 if m == 4: cut('xmem::arbiter::check_cu(cuEventSynchronize(t.copied.e), "top 10 and candidates to the host");')
 if m == 5: cut(relaunch); cut("xcache_slot& t = *slots[k % overlap];\n                // Every", relaunch + "\nxcache_slot& t = *slots[k % overlap];\n                // Every")
 if m == 6: body = body.replace("slots[k % overlap]", "slots[0]")
-body, n = re.subn(r"(xcache_fetch|xcache_rerank<false>)<<<(.*?), (t\.rt\(\))>>>\(", lambda x: x[1].replace("<false>", "") + "(" + x[3] + ", ", body)
-assert n == 2, n
+body, n = re.subn(r"(xcache_fetch|xcache_rerank<(?:false|true)>)<<<(.*?), (t\.rt\(\))>>>\(",
+                  lambda x: x[1].replace("<false>", "").replace("<true>", "_fused") + "(" + x[3] + ", ", body, flags=re.S)
+assert n == 3, n
 print('#include "mock.h"\n' + slot + '''
 static void go(uint64_t overlap, uint64_t warm, uint64_t batches) {
     for (auto& x : posted) x = 0; for (auto& x : visible) x = 0; for (auto& x : counts) x = 0; next_k = 0;
     setup s; layout l; matrix queries; truth gt; Index index; result_dump dump; Metrics metrics; xmem::cache c; xcache_map xm;
-    const uint64_t b = B, r = R; const double tol = 0; const unsigned per_page = 1, record = 1;
+    const uint64_t b = B, r = R; const double tol = 0; const unsigned per_page = 1, record = 1; const bool two_pass = two_pass_mode;
     std::vector<float> q(B * 1000); for (size_t i = 0; i < q.size(); i++) q[i] = float(i / B); const float* d_q = q.data();
     std::vector<int64_t> cand(s.cap); xmem::arbiter::StreamGuard fg; faiss_s = fg.s; cudaStream_t faiss_stream = fg.s;
 ''' + body + '''
@@ -127,10 +133,12 @@ static void go(uint64_t overlap, uint64_t warm, uint64_t batches) {
     EXPECT(metrics.at_start + metrics.pages == counts[2] + counts[6]);
     if (warm + batches) for (int i = 0; i < B * R; i++) EXPECT(cand[i] == want(warm + batches - 1, i));
 }
-int main() {
+int main(int argc, char** argv) {
+    two_pass_mode = argc > 1 && argv[1][0] == '1';
     for (uint64_t d = 2; d <= 3; d++) { for (int rep = 0; rep < 8; rep++) go(d, 5, 40); for (uint64_t w = 0; w < 4; w++) for (uint64_t n = 1; n < 5; n++) go(d, w, n); }
     if (faults) return 1;
-    for (int at : {0, 4, 7}) { evict_at = at; bool threw = false; try { go(3, 2, 12); } catch (const std::runtime_error&) { threw = true; } EXPECT(threw); EXPECT(next_k == uint64_t(at)); EXPECT(streams.empty()); }
+    for (int at : {0, 4, 7}) { evict_at = at; bool threw = false; try { go(3, 2, 12); } catch (const std::runtime_error& e) { threw = true;
+        EXPECT(std::string(e.what()).find(two_pass_mode ? "evicted before" : "not read") != std::string::npos); } EXPECT(threw); EXPECT(next_k == uint64_t(at)); EXPECT(streams.empty()); }
     return faults ? 1 : 0;
 }''')
 PY
@@ -138,14 +146,15 @@ build() { python3 "$T/cut.py" "$here/xcache.cuh" "$1" > "$T/m$1.cpp" && g++ -std
 pids=(); for m in 0 1 2 3 4 5 6; do build $m & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p"; done
 export TSAN_OPTIONS="halt_on_error=1 exitcode=66"
-go() { setarch "$(uname -m)" -R timeout "$1" "$T/m$2" > /dev/null 2> "$T/$2.err"; }  # -R: TSan needs ASLR off on some kernels
-go 300 0 || { tail -40 "$T/0.err"; echo "FAIL: the real schedule"; exit 1; }
-echo "real schedule: OK (2 and 3 batches in flight, no fault, no data race)"
-pids=(); for m in 1 2 3 4 5 6; do go 60 $m & pids+=($!); done
-for m in 1 2 3 4 5 6; do
-    rc=0; wait "${pids[$((m - 1))]}" || rc=$?
-    why=$(grep -m1 -oE 'FAULT line.*|WARNING: ThreadSanitizer: data race' "$T/$m.err" || true)
-    [ "$rc" != 0 ] && [ -n "$why" ] || { echo "FAIL: mutant $m not caught, exit $rc"; tail -5 "$T/$m.err"; exit 1; }
-    echo "mutant $m: caught ($why)"
+go() { setarch "$(uname -m)" -R timeout "$1" "$T/m$2" "$3" > /dev/null 2> "$T/$2-$3.err"; }  # -R: TSan needs ASLR off on some kernels
+for p in 1 0; do go 300 0 $p || { tail -40 "$T/0-$p.err"; echo "FAIL: the real schedule, two_pass $p"; exit 1; }; done
+echo "real schedule: OK (two_pass 1 and 0, 2 and 3 batches in flight, no fault, no data race)"
+cases="1:1 1:0 2:1 3:1 4:1 4:0 5:1 5:0 6:1 6:0"  # mutant:two_pass; 2 and 3 break the flush path, which only two_pass runs
+pids=(); for c in $cases; do go 60 ${c%:*} ${c#*:} & pids+=($!); done
+i=0; for c in $cases; do
+    rc=0; wait "${pids[$i]}" || rc=$?; i=$((i + 1))
+    why=$(grep -m1 -oE 'FAULT line.*|WARNING: ThreadSanitizer: data race' "$T/${c%:*}-${c#*:}.err" || true)
+    [ "$rc" != 0 ] && [ -n "$why" ] || { echo "FAIL: mutant ${c%:*}, two_pass ${c#*:}, not caught, exit $rc"; tail -5 "$T/${c%:*}-${c#*:}.err"; exit 1; }
+    echo "mutant ${c%:*}, two_pass ${c#*:}: caught ($why)"
 done
 echo PASS

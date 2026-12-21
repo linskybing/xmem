@@ -614,7 +614,7 @@ probe：兩段都是無負載 38.9 GB/s，8 執行緒時 13.8 / 13.7 GB/s（剩 
 
 - kernel 交接共約 0.1 ms，沒有什麼可省；可用的空間是「下一批已經算好，卻在等上一批讀完」。
 - fetch 比 SSD 全速（4,120 頁約 2.84 ms）多出的時間是每批收尾還是 warp 內互等，nsys 分不出來。
-- 對策（v20，結果見下一節）：`VSEARCH_FETCH_OVERLAP=2|3`，自己這批的 search 一算完就開始讀，不等上一批。每批有自己的 stream、緩衝區與 event；快取共用，兩批都缺的頁只讀一次。只支援兩步驟路徑（GeForce）；重疊時每批的頁數是近似值，總和仍正確；`read` 改為 GPU 上的時間，不能跟其他版本的 `read` 直接比。
+- 對策（v20，結果見下一節）：`VSEARCH_FETCH_OVERLAP=2|3`，自己這批的 search 一算完就開始讀，不等上一批。每批有自己的 stream、緩衝區與 event；快取共用，兩批都缺的頁只讀一次。原本只支援兩步驟路徑（GeForce）；分支 `xcache-overlap-one-pass` 讓有 RDMA 寫入順序的 GPU 也能用（每批在自己的 stream 上跑融合 re-rank）；重疊時每批的頁數是近似值，總和仍正確；`read` 改為 GPU 上的時間，不能跟其他版本的 `read` 直接比。
 
 ### 兩顆 SSD：10M 重疊讀取（v20 `9c44818`；3 輪中位數；12/19）
 

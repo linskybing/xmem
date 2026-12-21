@@ -27,11 +27,12 @@
 // fetched on a stream of ours (two candidate buffers); search_ms is then FAISS's GPU time (events), and a batch's
 // latency counts from its search's launch, so it includes waiting behind the batch before it.
 // VSEARCH_FETCH_OVERLAP=2 or 3 (with VSEARCH_PIPELINE=2; default 0: off): that many batches in flight, each with its own
-// stream and buffers; a batch's fetch starts as soon as its own search ends, also while the batch before it still
-// reads, so the SSD is not idle at a batch's end (nsys, 12/19, DEEP10M, two drives: the next search was ready a median
-// 0.4-0.5 ms before its fetch started). Each fetch has VSEARCH_FETCH_THREADS threads. Then read_ms is GPU time (fetch start to
-// the results copied), and a batch's pages are those read since the batch before it ended: their sum is exact, but a
-// read may be counted in the batch before its own.
+// stream and buffers; a batch's fetch (with ordering: its fused re-rank) starts as soon as its own search ends, also
+// while the batch before it still reads, so the SSD is not idle at a batch's end (nsys, 12/19, DEEP10M, two drives: the
+// next search was ready a median 0.4-0.5 ms before its fetch started). A two_pass fetch has VSEARCH_FETCH_THREADS
+// threads, a fused re-rank BATCH blocks. Then read_ms is GPU time (fetch start to the results copied), and a batch's
+// pages are those read since the batch before it ended: their sum is exact, but a read may be counted in the batch
+// before its own.
 #pragma once
 #include "xmem/default_cache.cuh"
 
@@ -212,7 +213,6 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
     if (overlap) {
         if (overlap == 1) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP must be 0 (off), 2 or 3");
         if (!pipelined || qps > 0) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP needs VSEARCH_PIPELINE=2 and VSEARCH_QPS=0");
-        if (!two_pass) throw std::runtime_error("xcache: VSEARCH_FETCH_OVERLAP is written for the fetch + flush + re-rank path only");
         if (n1 < 2 * overlap * s.cap)  // as above, for every batch in flight
             throw std::runtime_error("xcache: VSEARCH_CACHE_PAGES must be at least 2 x VSEARCH_FETCH_OVERLAP x BATCH x R");
     }
@@ -252,7 +252,11 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             xmem::arbiter::check_cu(cuStreamWaitEvent(t.stream.s, t.search1.e, 0), "xcache wait for search");
             xmem::arbiter::check_cu(cuEventRecord(t.fetch0.e, t.stream.s), "xcache fetch start event");
             check_rt(cudaMemsetAsync(t.cnt.ptr, 0, 2 * sizeof(unsigned long long), t.rt()), "xcache clear counters");
-            xcache_fetch<<<fetch_blocks, fetch_block, 0, t.rt()>>>(c, t.cand.ptr, s.cap, xm, per_page, t.cnt.ptr);
+            if (two_pass)
+                xcache_fetch<<<fetch_blocks, fetch_block, 0, t.rt()>>>(c, t.cand.ptr, s.cap, xm, per_page, t.cnt.ptr);
+            else  // one fused kernel; a page it could not read counts in cnt[0], as the fetch's
+                xcache_rerank<true><<<unsigned(b), threads, r * 13, t.rt()>>>(c, qblock(k), l.dim, t.cand.ptr, unsigned(r), xm,
+                                                                            per_page, record, t.top.ptr, t.top_d.ptr, t.cnt.ptr);
             check_rt(cudaGetLastError(), "xcache fetch launch");
             xmem::arbiter::check_cu(cuEventRecord(t.fetched.e, t.stream.s), "xcache fetch event");
         };
@@ -262,15 +266,17 @@ static int run_xcache(const setup& s, const layout& l, uint64_t ntotal, const ma
             for (uint64_t k = a; k < e && k < a + overlap; k++) launch(k);
             for (uint64_t k = a; k < e; k++) {
                 xcache_slot& t = *slots[k % overlap];
-                // Every page of batch k is in L1 once its own fetch ends, also one that another batch's fetch read: the
+                // Every page of batch k (two_pass) is in L1 once its own fetch ends, also one another batch's fetch read: the
                 // lane waits for where[] to say L1, which is set after that read's completion. So the flush here, after the
                 // fetch, covers them all, and the re-rank, a later kernel, reads what the SSD wrote.
-                xmem::arbiter::check_cu(cuEventSynchronize(t.fetched.e), "xcache fetch");
-                xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                                                   CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
-                xcache_rerank<false><<<unsigned(b), threads, r * 13, t.rt()>>>(c, qblock(k), l.dim, t.cand.ptr, unsigned(r), xm,
-                                                                             per_page, record, t.top.ptr, t.top_d.ptr, t.cnt.ptr + 1);
-                check_rt(cudaGetLastError(), "xcache re-rank launch");
+                if (two_pass) {
+                    xmem::arbiter::check_cu(cuEventSynchronize(t.fetched.e), "xcache fetch");
+                    xmem::arbiter::check_cu(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                                                       CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER), "xcache: flush peer writes");
+                    xcache_rerank<false><<<unsigned(b), threads, r * 13, t.rt()>>>(c, qblock(k), l.dim, t.cand.ptr, unsigned(r), xm,
+                                                                                 per_page, record, t.top.ptr, t.top_d.ptr, t.cnt.ptr + 1);
+                    check_rt(cudaGetLastError(), "xcache re-rank launch");
+                }
                 check_rt(cudaMemcpyAsync(t.h_top.ptr, t.top.ptr, b * K * 8, cudaMemcpyDeviceToHost, t.rt()), "top 10 to the host");
                 check_rt(cudaMemcpyAsync(t.h_top_d.ptr, t.top_d.ptr, b * K * 4, cudaMemcpyDeviceToHost, t.rt()), "top 10 to the host");
                 check_rt(cudaMemcpyAsync(t.h_cand.ptr, t.cand.ptr, s.cap * 8, cudaMemcpyDeviceToHost, t.rt()), "candidates (scoring)");
