@@ -28,6 +28,23 @@ from workloads import fixture
 HERE = Path(__file__).resolve().parent
 
 
+# A small DOM/canvas test double for the dashboard's embedded JS.
+DOM_HARNESS = """
+class Element {
+ constructor(){this.children=[];this.classList={toggle(){}};this.clientWidth=400;this.clientHeight=70}
+ append(...args){this.children.push(...args)}
+ replaceChildren(...args){this.children=args}
+ getContext(){return {scale(){},beginPath(){},moveTo(){},lineTo(){},stroke(){}}}
+}
+const elements={};
+global.document={getElementById:id=>elements[id]??=new Element(),createElement:()=>new Element()};
+global.window={devicePixelRatio:1};
+global.fetch=()=>new Promise(()=>{});
+const allText=e=>(e.textContent||'')+' '+e.children.map(allText).join(' ');
+function check(value, message){if(!value)throw Error(message)}
+"""
+
+
 def config(arm="uring", copy="records"):
     return dict(arm=arm, batch_size=100, candidates=60, nprobe=128, batches=1, copy=copy)
 
@@ -701,20 +718,6 @@ class ContinuousMonitoringTests(unittest.TestCase):
     def test_dashboard_idle_running_completed_dom(self):
         # Execute the actual embedded JS against a small DOM/canvas test double.
         js = (HERE/"index.html").read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
-        harness = """
-class Element {
- constructor(){this.children=[];this.classList={toggle(){}};this.clientWidth=400;this.clientHeight=70}
- append(...args){this.children.push(...args)}
- replaceChildren(...args){this.children=args}
- getContext(){return {scale(){},beginPath(){},moveTo(){},lineTo(){},stroke(){}}}
-}
-const elements={};
-global.document={getElementById:id=>elements[id]??=new Element(),createElement:()=>new Element()};
-global.window={devicePixelRatio:1};
-global.fetch=()=>new Promise(()=>{});
-const allText=e=>(e.textContent||'')+' '+e.children.map(allText).join(' ');
-function check(value, message){if(!value)throw Error(message)}
-"""
         idle = system_sample(self.hardware_sample(12, 10), None, "monitor")
         live = system_sample(self.hardware_sample(88, 11), None, "runner")
         after = system_sample(self.hardware_sample(4, 12), None, "monitor")
@@ -747,7 +750,114 @@ check(allText(elements['recorded-charts']).includes('88 %'),'recorded GPU kept')
 check(allText(elements.compare).includes('1,234'),'final comparison persists');
 check(elements.sim.hidden===true,'real samples not marked simulated');
 """
-        subprocess.run(["node", "-"], input=harness+js+assertions, encoding="utf-8", check=True, timeout=10)
+        subprocess.run(["node", "-"], input=DOM_HARNESS+js+assertions, encoding="utf-8", check=True, timeout=10)
+
+
+class L2CacheTests(unittest.TestCase):
+    """L1 256 MiB / L2 4 GiB; log lines as xcache.cuh prints them (xmem-opt 1ef478d)."""
+    START = ("vsearch: xcache cache_pages=65536 l2_pages=1048576 dataset_pages=3000000 two_pass=1 "
+             "fetch_threads=2048 fetch_block=128 fetch_regs=60 read_priority=normal")
+    FINAL = "vsearch: xcache l1_hits=90 l2_hits=15 ssd_reads=5 ssd_writes=0 retries=1"
+
+    def metrics(self, start=START, final=FINAL, l2_pages=1048576):
+        m = sample_metrics("xcache")
+        m.cache, m.config = {}, {**m.config, "warm": 1, "cache_pages": 65536, "l2_pages": l2_pages}
+        for line in (start, final):
+            m.diagnostic(line)
+        return m
+
+    def test_final_counters(self):
+        m = self.metrics()
+        self.assertEqual(m.validate(0, ""), "")
+        data = m.snapshot()
+        self.assertEqual(data["cache"], dict(l1_hits=90, l2_hits=15, ssd_reads=5, ssd_writes=0, retries=1))
+        self.assertEqual(data["l1_fills_incl_warmup"], 20)
+        self.assertEqual(data["l2_misses_incl_warmup"], 5)
+        self.assertEqual(data["l2_fill_share"], 75)
+        self.assertEqual(data["l2_to_gpu_bytes_incl_warmup"], 15 * 4096)
+        self.assertEqual(data["l2_to_gpu_per_query_incl_warmup"], 15 * 4096 / 200)
+        self.assertEqual(data["direct_bytes"], 20480)       # SSD reads still land in VRAM
+        self.assertEqual(data["host_staging_bytes"], 0)
+        for key in ("h2d_bytes", "h2d_per_query", "host_bytes", "host_bytes_per_query", "cache_hit_rate"):
+            self.assertIsNone(data[key], key)               # unknown with an L2, not zero
+
+    def test_live_counters_are_missing_not_zero(self):
+        m = self.metrics()
+        m.cache = {}
+        data = m.snapshot()
+        for key in ("l1_fills_incl_warmup", "l2_misses_incl_warmup", "l2_fill_share", "l2_to_gpu_bytes_incl_warmup"):
+            self.assertIsNone(data[key], key)
+
+    def test_no_l2_is_unchanged(self):
+        m = self.metrics(l2_pages=0)
+        data = m.snapshot()
+        self.assertEqual(m.validate(0, ""), "")
+        self.assertEqual(data["h2d_bytes"], 0)
+        self.assertEqual(data["host_cache_bytes"], 0)
+        self.assertNotIn("l2_fill_share", data)
+
+    def test_old_binary_or_other_capacity_fails(self):
+        old = "vsearch: xcache cache_pages=65536 dataset_pages=3000000 two_pass=1"
+        self.assertIn("old build", self.metrics(start=old).validate(0, ""))
+        self.assertIn("cache_pages", self.metrics(start=self.START.replace("65536", "1048576")).validate(0, ""))
+        self.assertIn("L2 hit", self.metrics(final=self.FINAL.replace("l2_hits=15 ", "")).validate(0, ""))
+
+    def test_configuration_and_environment(self):
+        with tempfile.TemporaryDirectory() as td:
+            dataset = DemoTests.fixture_dataset(self, Path(td))
+            base = ["--manifest", "unused", "--binary", sys.executable, "--batch-size", "1"]
+            default = configuration(parser().parse_args(base), dataset)
+            self.assertEqual((default["cache_pages"], default["l2_pages"]), (1048576, 0))
+            cfg = configuration(parser().parse_args(base + ["--cache-pages", "65536", "--l2-pages", "1048576"]), dataset)
+            _, argv, env = environment({**cfg, "raw_first": 0}, "xmem", dataset.queries, dataset.truth, "/dev/nvme1n1p5")
+            self.assertEqual(argv[3], "xcache")
+            self.assertEqual(int(env["VSEARCH_CACHE_PAGES"]) * int(env["XMEM_PAGE"]), 256 * 2**20)
+            self.assertEqual(int(env["VSEARCH_L2_PAGES"]) * int(env["XMEM_PAGE"]), 4 * 2**30)
+            self.assertEqual(env["VSEARCH_XCACHE_CHAIN"], "host")
+            self.assertEqual(env["VSEARCH_FETCH_OVERLAP"], "0")
+            for extra in (["--l2-pages", "-1"], ["--l2-pages", str(2**30)], ["--l2-pages", "1", "--xmem-arm", "gpu"]):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    configuration(parser().parse_args(base + extra), dataset)
+
+    def test_host_memory_preflight(self):
+        def check(mib, mode="xmem", l2=1048576):
+            text = f"MemTotal: 32000000 kB\nMemAvailable: {mib * 1024} kB\n" if mib else "MemTotal: 1 kB\n"
+            with patch("runner.Path") as path, redirect_stdout(io.StringIO()) as out:
+                path.return_value.read_text.return_value = text
+                runner.check_host_memory(SimpleNamespace(mode=mode, l2_pages=l2, cache_pages=65536))
+            return out.getvalue()
+        self.assertIn("L1 256 MiB VRAM, L2 4096 MiB pinned", check(12288))  # 4 GiB + 8 GiB reserve
+        for mib in (12287, 0):
+            with self.assertRaisesRegex(ValueError, "MemAvailable"):
+                check(mib)
+        self.assertEqual(check(1, mode="baseline"), "")
+        self.assertEqual(check(1, l2=0), "")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable for dashboard logic check")
+    def test_dashboard_l2_panels(self):
+        js = (HERE/"index.html").read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
+        with_l2, without = mock_state(40), mock_state(40)
+        app = without["runs"]["xmem"]["app"]
+        for key in [k for k in app if k.startswith(("l1_fills", "l2_"))]:
+            del app[key]
+        without["runs"]["xmem"]["config"].update(cache_pages=1048576, l2_pages=0)
+        app.update(h2d_bytes=0)
+        assertions = f"""
+const text=id=>allText(elements[id]);
+state={json.dumps(with_l2)};render();
+check(text('path').includes('Host L2 4 GiB'),'L2 capacity');
+check(text('path').includes('GPU cache 0.25 GiB'),'L1 capacity');
+check(text('movement').includes('0.25 GiB / 4 GiB'),'capacities metric');
+check(/L2 hits \\(pages, incl. warmup\\)\\s+200,000/.test(text('movement')),'L2 hits');
+check(/L2 share of L1 fills\\s+20 %/.test(text('movement')),'L2 share');
+check(/H2D vector payload\\s+N\\/A/.test(text('movement')),'H2D unknown with L2');
+check(/L1 hit rate\\s+N\\/A\\s+N\\/A/.test(text('compare')),'no L1 hit rate');
+state={json.dumps(without)};render();
+check(text('path').includes('Host L2 disabled'),'L2 off');
+check(/L2 hits \\(pages, incl. warmup\\)\\s+N\\/A/.test(text('movement')),'no L2 hits');
+check(/H2D vector payload\\s+0 MB/.test(text('movement')),'H2D zero without L2');
+"""
+        subprocess.run(["node", "-"], input=DOM_HARNESS+js+assertions, encoding="utf-8", check=True, timeout=10)
 
 
 if __name__ == "__main__":

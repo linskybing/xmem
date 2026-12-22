@@ -174,6 +174,22 @@ def check_gpu_memory(args, gpu_uuid):
     print(f"GPU {gpu_uuid}: {free_mib} / {total_mib} MiB free before initialization", flush=True)
 
 
+L2_HOST_RESERVE = 8 * 2**30  # left to the index, staging and the rest of the machine, as in opt/twossd.sh
+
+
+def check_host_memory(args):
+    """xcache's L2 is pinned host RAM (cudaHostAlloc): refuse it before launch when it does not fit."""
+    if args.mode == "baseline" or not args.l2_pages:
+        return
+    match = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+    require(match is not None, "MemAvailable unavailable; cannot size the pinned xcache L2")
+    available, wanted = int(match[1]) * 1024, args.l2_pages * 4096 + L2_HOST_RESERVE
+    require(available >= wanted, f"xcache L2 needs {wanted // 2**20} MiB MemAvailable "
+            f"(L2 plus 8 GiB reserve), found {available // 2**20} MiB")
+    print(f"xcache L1 {args.cache_pages * 4096 / 2**20:g} MiB VRAM, L2 {args.l2_pages * 4096 / 2**20:g} MiB pinned "
+          f"host RAM; MemAvailable {available // 2**20} MiB", flush=True)
+
+
 def controller_health(disk):
     controller = re.fullmatch(r"(nvme\d+)n\d+", disk)
     require(controller is not None, "expected a single NVMe namespace")
@@ -210,10 +226,11 @@ def raw_preflight(args):
 def configuration(args, dataset):
     for name, low, high in (("batch_size", 1, 1 << 18), ("batches", 1, 1 << 20),
                             ("warm", 0, 1 << 20), ("nprobe", 1, 2048), ("candidates", 10, 1024),
-                            ("cache_pages", 1, 2**32-1), ("threads", 1, 256)):
+                            ("cache_pages", 1, 2**32-1), ("l2_pages", 0, 2**30-1), ("threads", 1, 256)):
         positive_int(getattr(args, name), name, low, high)
     require(args.batch_size * args.candidates * 4096 <= 1 << 30, "BATCH x R exceeds buffer limit")
     require(args.cache_pages >= 2 * args.batch_size * args.candidates, "cache too small")
+    require(not args.l2_pages or args.xmem_arm == "xcache", "--l2-pages requires --xmem-arm xcache")
     require(.5 <= args.interval <= 10 and args.timeout > 0, "invalid sampling interval or timeout")
     require(args.gpu >= 0, "GPU index must be nonnegative")
     require(dataset.query_count >= args.batch_size, "batch exceeds query count")
@@ -228,7 +245,7 @@ def configuration(args, dataset):
                 binary=file_metadata(binary), batch_size=args.batch_size, batches=args.batches,
                 warm=args.warm, nprobe=args.nprobe, candidates=args.candidates, threads=args.threads,
                 copy=args.copy, pipeline=args.pipeline, xmem_arm=args.xmem_arm,
-                cache_pages=args.cache_pages, chain=args.chain, fetch_threads=2048, queue_depth=256,
+                cache_pages=args.cache_pages, l2_pages=args.l2_pages, chain=args.chain, fetch_threads=2048, queue_depth=256,
                 rings=1, chunk_pages=1024, fixed=0, offered_qps=0, xmem_queues=8,
                 gpu=args.gpu, interval=args.interval, query_count=dataset.query_count//args.batch_size*args.batch_size,
                 raw_device=args.raw_device, raw_first=args.raw_first, raw_length=args.raw_length,
@@ -246,7 +263,7 @@ def environment(config, mode, query, truth, device):
                   WARM=config["warm"], BATCHES=config["batches"], QPS=0, DEPTH=256, RINGS=1,
                   CHUNK=1024, FIXED=0, IOPOLL=0, SQPOLL=0, PIPELINE=config["pipeline"],
                   COPY=config["copy"] if mode == "baseline" else "pages",
-                  CACHE_PAGES=config["cache_pages"], FETCH_THREADS=2048, FETCH_OVERLAP=0,
+                  CACHE_PAGES=config["cache_pages"], L2_PAGES=config["l2_pages"], FETCH_THREADS=2048, FETCH_OVERLAP=0,
                   XCACHE_CHAIN=config["chain"])
     if device:
         env.update(XMEM_PART=Path(device).name, XMEM_QUEUES="8", XMEM_PAGE="4096")
@@ -359,7 +376,10 @@ def parser():
     p.add_argument("--copy", choices=["records", "pages"], default="records")
     p.add_argument("--pipeline", type=int, choices=[1, 2], default=2)
     p.add_argument("--xmem-arm", choices=["xcache", "gpu"], default="xcache")
-    p.add_argument("--cache-pages", type=int, default=1048576)
+    p.add_argument("--cache-pages", type=int, default=1048576,
+                   help="xcache L1 (GPU VRAM) in 4 KiB pages: 65536 = 256 MiB, 1048576 = 4 GiB (default)")
+    p.add_argument("--l2-pages", type=int, default=0,
+                   help="xcache L2 (pinned host RAM) in 4 KiB pages: 0 = no L2 (default), 1048576 = 4 GiB")
     p.add_argument("--chain", choices=["gpu", "host"], default="host")
     p.add_argument("--gpu", type=int, default=0, help="physical GPU index (single GPU host recommended)")
     p.add_argument("--allow-desktop-gpu", action="store_true",
@@ -413,6 +433,7 @@ def main(args):
         gpu_audit = check_gpu_processes(gpu_uuid, args.allow_desktop_gpu, output, session_name,
                                        "preflight" if args.preflight else modes[0])
         check_gpu_memory(args, gpu_uuid)
+        check_host_memory(args)
         device, disk = raw_preflight(args) if args.raw_device else (None, args.disk)
         if not device:
             require(disk and any(line.split()[2] == disk for line in Path("/proc/diskstats").read_text().splitlines()),
@@ -442,6 +463,7 @@ def main(args):
             if index:
                 gpu_audit = check_gpu_processes(gpu_uuid, args.allow_desktop_gpu, output, session_name, mode)
                 check_gpu_memory(args, gpu_uuid)
+                check_host_memory(args)
             if device:
                 require(raw_preflight(args) == (device, disk), "raw device identity changed since preflight")
             directory = session / mode
@@ -470,13 +492,16 @@ def main(args):
         if len(states) == 2 and all(s["status"] == "completed" for s in states):
             fields = ("achieved_qps", "p50_ms", "p99_ms", "cpu_seconds_per_10k_estimated",
                       "drive_bytes_per_query", "host_staging_per_query", "h2d_per_query",
-                      "direct_bytes", "cache_hit_rate", "recall_id", "recall_tie", "bad")
+                      "direct_bytes", "cache_hit_rate", "l1_fills_incl_warmup", "l2_misses_incl_warmup",
+                      "l2_fill_share", "l2_to_gpu_per_query_incl_warmup", "recall_id", "recall_tie", "bad")
             with (session / "comparison.csv").open("x", newline="", encoding="utf-8") as stream:
-                writer = csv.DictWriter(stream, fieldnames=["mode", *fields, "peak_device_vram",
+                writer = csv.DictWriter(stream, fieldnames=["mode", *fields, "l1_hits", "l2_hits", "ssd_reads",
+                                                            "peak_device_vram",
                                                             "peak_process_vram", "peak_rss", "peak_hwm"])
                 writer.writeheader()
                 for state in states:
                     writer.writerow(dict(mode=state["mode"], **{k: state["app"].get(k) for k in fields},
+                                         **{k: state["app"]["cache"].get(k) for k in ("l1_hits", "l2_hits", "ssd_reads")},
                                          peak_device_vram=state["peaks"]["vram_used"],
                                          peak_process_vram=state["peaks"]["process_vram"],
                                          peak_rss=state["peaks"]["rss"], peak_hwm=state["peaks"]["hwm"]))

@@ -17,6 +17,14 @@ Audit base `xmem-opt` / `0792c54a2d5614a6c184b44448d2da8780964b79`. Local Window
 | M11 | IMPLEMENTED | DEMO_SCRIPT.md timeline, command examples and claim/evidence matrix |
 | M12 | LOCAL TEST PASSED / PENDING REMOTE VALIDATION | Continuous idle hardware collection, running sampler reuse, same-boot monotonic counter handoff, independent completed live timeline, exact device selection, fallback and cleanup |
 | M13 | LOCAL TEST PASSED / PENDING REMOTE VALIDATION | Strict default GPU compute check, opt-in verified browser C+G subprocess handling, per-PID audit including refusals, per-arm metadata and preserved lock/capacity/raw checks |
+| M14 | LOCAL TEST PASSED / PENDING REMOTE VALIDATION | xcache L2 (VSEARCH_L2_PAGES) option, final L2 counters, old-binary and pinned-memory checks, dashboard L1/L2 panels; see M14_L2_CACHE.md |
+
+## M14 validation
+
+Audit base `xmem-opt` / `1ef478d17cea76b69cb4a9619bf32cb65ddd18af`. Changed: `metrics.py`, `runner.py`, `monitor.py` (mock only), `index.html`, `test_demo.py` and the documents. Defaults (4 GiB L1, no L2) are unchanged; `config.json` has a new `l2_pages` field, so a session started before M14 cannot be continued by the new runner.
+
+- `test_demo.py`: 31 passed (24 existing + 7 M14). apps/vsearch: 43 (40 passed, 3 FAISS skips). experiments: 12 (9 passed, 3 Linux-only skips).
+- On Windows, two API tests fail when `%TEMP%\vsearch-demo-<user>` cannot be written (its ACL refused access on this machine). They pass with TEMP set to another directory.
 
 ## M13 change list and validation
 

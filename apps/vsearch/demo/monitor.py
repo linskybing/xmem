@@ -223,19 +223,24 @@ def mock_state(seconds):
                                 latency_ms=16-i*2+math.sin(t), search_ms=3, pages_ms=0 if i else .4,
                                 read_ms=8-i, rerank_ms=0 if i else .2, recall_id=.9655,
                                 p50_ms=16-i*2, p99_ms=19-i*2, bad=0 if t == duration else None,
-                                drive_bytes=drive, host_bytes=0 if i else drive+3*h2d,
-                                host_staging_bytes=0 if i else drive, h2d_bytes=h2d,
+                                drive_bytes=drive, host_bytes=None if i else drive+3*h2d,
+                                host_staging_bytes=0 if i else drive, h2d_bytes=None if i else h2d,
                                 direct_bytes=drive if i else None, ssd_requests=drive//4096,
                                 drive_bytes_per_query=190000 if i else 240000,
-                                host_staging_per_query=0 if i else 240000, h2d_per_query=0 if i else 24000,
+                                host_staging_per_query=0 if i else 240000, h2d_per_query=None if i else 24000,
                                 cpu_seconds_per_10k_estimated=1.8-i*.9, cache_hit_rate=None,
-                                cache={"l1_hits": 190000, "ssd_reads": 800000, "ssd_writes": 0} if i and t == duration else {})}
+                                **(dict(cache={"l1_hits": 1900000, "l2_hits": 200000, "ssd_reads": 800000,
+                                               "ssd_writes": 0, "retries": 0},
+                                        l1_fills_incl_warmup=1000000, l2_misses_incl_warmup=800000, l2_fill_share=20,
+                                        l2_to_gpu_bytes_incl_warmup=200000*4096,
+                                        l2_to_gpu_per_query_incl_warmup=200000*4096/216500)
+                                   if i and t == duration else dict(cache={})))}
         current = point(elapsed)
         runs[mode] = dict(mode=mode, status="completed" if elapsed == duration else "running",
                           config=dict(dataset="DEEP30M", rows=30000000, dimension=96, length=12288000000,
                                       batch_size=100, batches=2160, warm=5, nprobe=128,
                                       candidates=60, offered_qps=0, threads=2, pipeline=2, copy="records",
-                                      arm="xcache" if i else "uring", cache_pages=1048576, chain="host",
+                                      arm="xcache" if i else "uring", cache_pages=65536, l2_pages=1048576, chain="host",
                                       disk="mock-nvme", query_count=10000),
                           **current, peaks={"vram_used": current["hardware"]["vram_used"], "rss": current["hardware"]["rss"]},
                           history=[point(t) for t in range(int(elapsed))]+[current], wall_seconds=elapsed)

@@ -1,5 +1,7 @@
 # Remote Linux operation
 
+For the L1 256 MiB / L2 4 GiB configuration in a separate checkout, follow [M14_L2_CACHE.md](M14_L2_CACHE.md).
+
 All paths below refer to your own checkout and the documented remote environment. Confirm remote paths with the team. This workflow uses a single registered raw partition and does not prepare or write datasets, modify drivers, or load kernel modules.
 
 ## 1. Deploy and build
@@ -185,7 +187,7 @@ sudo env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" "$PY" runner.py --mode xmem \
 
 Alternatively, run both sequentially under one lock with `--mode compare` and the same arguments. If using unprivileged device access, the script wrapper is `bash run_demo.sh` with identical arguments and an activated venv. A new session name starts a fresh comparison. The follow-live button selects the newest running mode, and the io_uring/xmem buttons select retained timelines.
 
-Controlled options: `--copy pages`, `--pipeline 1`, `--xmem-arm gpu` (uncached direct reads), `--chain gpu` (current source default). Create a new session when changing parameters. Keep both arms at the same batch/warm/query/SSD parameters. The host-chain default is selected for stability over longer runs; record that choice in the demo. File-backed baseline alone: remove all raw arguments and use `--mode baseline --disk <actual-namespace>` with the confirmed backing disk. It cannot be combined with raw xmem in a matched session.
+Controlled options: `--copy pages`, `--pipeline 1`, `--xmem-arm gpu` (uncached direct reads), `--chain gpu` (current source default), `--cache-pages N` and `--l2-pages N` (4 KiB pages). Create a new session when changing parameters. Keep both arms at the same batch/warm/query/SSD parameters. The host-chain default is selected for stability over longer runs; record that choice in the demo. File-backed baseline alone: remove all raw arguments and use `--mode baseline --disk <actual-namespace>` with the confirmed backing disk. It cannot be combined with raw xmem in a matched session.
 
 ## 6. Export and cleanup
 
